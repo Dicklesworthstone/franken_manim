@@ -1153,9 +1153,12 @@ pub struct CloudDot {
 /// where they are made. The CPU route compiles the true dots when it renders,
 /// with the job's other draws again, and refuses as the job of those draws
 /// would. The Metal route compiles them when it derives its frame, on its host
-/// threads, straight into the frame's tables, which are the true dots' tables
-/// scalar for scalar: no per-dot draw or row is held between the job and the
-/// frame, and the frame uploads what the true dots' frame uploads.
+/// threads, straight into the frame's tables, and draws the cloud as one draw
+/// of its dots' triangles, each shaded with its dot's own slab: the rows and
+/// slabs are the true dots' frame's scalar for scalar, and in every tile the
+/// kernel meets the same triangles in the same order. No per-dot draw or row
+/// is held between the job and the frame, and the frame bins, lists and
+/// uploads one draw where the true dots' frame has one a dot.
 ///
 /// Only a job draws a cloud: a retained projection (the retained frame
 /// renderer's camera cache) refuses one as a mismatched layout

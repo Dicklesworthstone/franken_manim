@@ -1411,7 +1411,7 @@ static bool three_d_shade_texture(
     device const float *draw_f32,
     device const uint *texture_u32,
     device const float *texels,
-    uint draw,
+    uint slab,
     uint row,
     ThreeDAttributes attributes,
     thread float4 *source
@@ -1426,7 +1426,7 @@ static bool three_d_shade_texture(
         wrap,
         attributes.uv
     );
-    uint base = draw * (uint)THREE_D_DRAW_F32_STRIDE;
+    uint base = slab * (uint)THREE_D_DRAW_F32_STRIDE;
     float3 shading = float3(
         draw_f32[base + 0u],
         draw_f32[base + 1u],
@@ -1489,7 +1489,7 @@ static bool three_d_shade(
     device const float *draw_f32,
     device const uint *texture_u32,
     device const float *texels,
-    uint draw,
+    uint slab,
     uint shader,
     uint texture_row,
     ThreeDAttributes attributes,
@@ -1505,7 +1505,7 @@ static bool three_d_shade(
             draw_f32,
             texture_u32,
             texels,
-            draw,
+            slab,
             texture_row,
             attributes,
             source
@@ -1513,7 +1513,7 @@ static bool three_d_shade(
     }
     if (shader != THREE_D_SHADER_DOT) return false;
 
-    uint base = draw * (uint)THREE_D_DRAW_F32_STRIDE;
+    uint base = slab * (uint)THREE_D_DRAW_F32_STRIDE;
     float r = length(attributes.uv);
     if (!isfinite(r) || r > 1.0f || r < 0.0f) return false;
     float glow_factor = draw_f32[base + 8u];
@@ -1596,12 +1596,15 @@ kernel void fmn_render_three_d(
     device const uint *tile_triangles [[buffer(10)]],
     device const uint *texture_u32 [[buffer(11)]],
     device const float *texels [[buffer(12)]],
+    device const uint *triangle_slabs [[buffer(13)]],
     uint2 group_id [[threadgroup_position_in_grid]],
     uint2 local_id [[thread_position_in_threadgroup]]
 ) {
     // Each tile command lists only its draw's triangles whose pixel bounds
     // meet this tile, in draw order; the rest fail
-    // three_d_pixel_in_triangle_bounds at every pixel here.
+    // three_d_pixel_in_triangle_bounds at every pixel here. A triangle is
+    // shaded with its own slab of draw_f32 (triangle_slabs): its draw's, or,
+    // in a dot cloud's draw, its dot's.
     uint width = params_u32[0];
     uint height = params_u32[1];
     uint tile = params_u32[2];
@@ -1672,6 +1675,7 @@ kernel void fmn_render_three_d(
                         triangles, triangle, px, py)) {
                     continue;
                 }
+                uint slab = triangle_slabs[triangle];
                 for (uint sample_y = 0u; sample_y < samples; sample_y++) {
                     for (uint sample_x = 0u; sample_x < samples; sample_x++) {
                         uint sample = sample_y * samples + sample_x;
@@ -1700,7 +1704,7 @@ kernel void fmn_render_three_d(
                                 draw_f32,
                                 texture_u32,
                                 texels,
-                                draw,
+                                slab,
                                 shader,
                                 texture_row,
                                 attributes,

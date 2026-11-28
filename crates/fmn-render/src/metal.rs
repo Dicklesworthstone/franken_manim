@@ -1224,6 +1224,7 @@ impl MetalRenderer {
             Table::U32(&flat.command_triangles),
             Table::U32(nonempty_u32(&flat.tile_triangles)),
             Table::U32(nonempty_u32(&flat.texture_u32)),
+            Table::U32(nonempty_u32(&flat.triangle_slabs)),
         ];
         for (slot, table) in self.resident_tables.iter_mut().zip(tables) {
             reside_table(self.gateway, slot, table)?;
@@ -1245,6 +1246,7 @@ impl MetalRenderer {
             command_triangles,
             tile_triangles,
             texture_u32,
+            triangle_slabs,
         ] = [
             table(0)?,
             table(1)?,
@@ -1256,6 +1258,7 @@ impl MetalRenderer {
             table(7)?,
             table(8)?,
             table(9)?,
+            table(10)?,
         ];
         let texels = &self
             .resident_texels
@@ -1291,8 +1294,14 @@ impl MetalRenderer {
         ]
         .map(|buffer| batch.input(buffer).read());
         let (surface_out, status_out) = (batch.output(surface), batch.output(&mut status));
-        let later = [command_triangles, tile_triangles, texture_u32, texels]
-            .map(|buffer| batch.input(buffer).read());
+        let later = [
+            command_triangles,
+            tile_triangles,
+            texture_u32,
+            texels,
+            triangle_slabs,
+        ]
+        .map(|buffer| batch.input(buffer).read());
         let mut arguments = inputs.to_vec();
         arguments.extend([surface_out.write(), status_out.write()]);
         arguments.extend(later);
@@ -2314,7 +2323,17 @@ struct FlatThreeDFrame<'a> {
     params_u32: Vec<u32>,
     params_f32: Vec<f32>,
     triangles: Vec<f32>,
+    /// Each triangle's slab of `draw_f32`, the one the kernel shades it
+    /// with: its draw's, or, in a dot cloud's draw, its dot's.
+    triangle_slabs: Vec<u32>,
+    /// One row a draw: its first triangle, its triangle count, its shader,
+    /// whether it depth-tests, and its texture row. A dot cloud is one draw
+    /// of every dot's triangles, in order.
     draw_u32: Vec<u32>,
+    /// The shading slabs, `THREE_D_DRAW_F32_STRIDE` scalars each, in draw
+    /// order: one a draw, and one a dot of a cloud's draw, the slab of the
+    /// dot's true dot. So a frame of true dots has one a draw, and a cloud's
+    /// frame has the slabs of its true dots' frame.
     draw_f32: Vec<f32>,
     tile_offsets: Vec<u32>,
     tile_draws: Vec<u32>,
@@ -2399,12 +2418,24 @@ impl<'a> FlatThreeDFrame<'a> {
             })
             .try_fold(0_usize, usize::checked_add)
             .ok_or(MetalError::SizeOverflow("3D triangles"))?;
-        // A cloud's dots are compiled here, each into the draw and rows of
-        // its true dot (DotCloudDraw), so the frame is the true dots' frame.
-        let clouds = compile_three_d_clouds(job, job_triangles, threads)?;
+        // A cloud's dots are compiled here, each into the slab and rows of
+        // its true dot (DotCloudDraw), and the cloud is one draw of them: at
+        // every pixel the kernel meets the true dots' frame's triangles, in
+        // its order, each shaded with its true dot's slab.
+        let mut clouds = compile_three_d_clouds(job, job_triangles, threads)?;
         let cloud_rows = |runs: &[CloudRun]| runs.iter().map(|run| run.rows.len()).sum::<usize>();
         let cloud_dots = |runs: &[CloudRun]| runs.iter().map(|run| run.counts.len()).sum::<usize>();
-        let draws = job
+        // Each run's dots' bounds, kept past the runs for the tile lists.
+        let dot_bounds = clouds
+            .iter_mut()
+            .map(|runs| {
+                runs.iter_mut()
+                    .map(|run| std::mem::take(&mut run.bounds))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let draws = job.prepared_draws().len();
+        let slabs = job
             .prepared_draws()
             .iter()
             .map(|draw| match &draw.primitive {
@@ -2413,8 +2444,8 @@ impl<'a> FlatThreeDFrame<'a> {
                 }
                 CompiledPrimitive::Triangles { .. } | CompiledPrimitive::Vector(_) => Some(1),
             })
-            .try_fold(0_usize, |sum, draws| sum.checked_add(draws?))
-            .ok_or(MetalError::SizeOverflow("3D draw count"))?;
+            .try_fold(0_usize, |sum, slabs| sum.checked_add(slabs?))
+            .ok_or(MetalError::SizeOverflow("3D slab count"))?;
         let draw_count =
             u32::try_from(draws).map_err(|_| MetalError::SizeOverflow("3D draw count"))?;
         let background = camera.background();
@@ -2427,8 +2458,9 @@ impl<'a> FlatThreeDFrame<'a> {
                 background.a as f32,
             ],
             triangles: Vec::new(),
+            triangle_slabs: Vec::new(),
             draw_u32: Vec::with_capacity(draws * THREE_D_DRAW_U32_STRIDE),
-            draw_f32: Vec::with_capacity(draws * THREE_D_DRAW_F32_STRIDE),
+            draw_f32: Vec::with_capacity(slabs * THREE_D_DRAW_F32_STRIDE),
             tile_offsets: Vec::new(),
             tile_draws: Vec::new(),
             command_triangles: Vec::new(),
@@ -2453,6 +2485,11 @@ impl<'a> FlatThreeDFrame<'a> {
         flat.triangles
             .try_reserve_exact(triangle_scalars)
             .map_err(|_| MetalError::SizeOverflow("3D triangles"))?;
+        flat.triangle_slabs
+            .try_reserve_exact(triangle_scalars / THREE_D_TRIANGLE_STRIDE)
+            .map_err(|_| MetalError::SizeOverflow("3D triangles"))?;
+        // Each cloud run's first slab and its dots' bounds.
+        let mut cloud_slabs = Vec::new();
 
         // Each draw's triangles and the row of the first, in draw order; the
         // rows are written once every draw's row is in place.
@@ -2460,35 +2497,43 @@ impl<'a> FlatThreeDFrame<'a> {
         let mut next_triangle = 0_usize;
         for (draw_index, draw) in job.prepared_draws().iter().enumerate() {
             if let CompiledPrimitive::DotCloud { cloud } = draw.primitive {
-                let runs = clouds
-                    .get(cloud)
-                    .ok_or(MetalError::Layout("3D dot cloud missing"))?;
-                for run in runs {
+                let (Some(runs), Some(bounds)) = (clouds.get(cloud), dot_bounds.get(cloud)) else {
+                    return Err(MetalError::Layout("3D dot cloud missing"));
+                };
+                let first_triangle = u32::try_from(next_triangle)
+                    .map_err(|_| MetalError::SizeOverflow("3D triangle index"))?;
+                // The draw's bounds are its dots' union: its tiles are every
+                // tile one of its true dots' draws is binned to, and more.
+                let mut cloud_bounds = None;
+                for (run, run_bounds) in runs.iter().zip(bounds) {
                     finite &= !run.non_finite;
                     pieces.push(TrianglePiece {
                         first: next_triangle,
                         rows: PieceRows::Kernel(&run.rows),
                     });
-                    for ((slab, &count), &bounds) in
-                        run.slabs.iter().zip(&run.counts).zip(&run.bounds)
+                    cloud_slabs.push((flat.slab_count(), run_bounds.as_slice()));
+                    for ((slab, &count), &dot) in run.slabs.iter().zip(&run.counts).zip(run_bounds)
                     {
-                        // As for a true dot's draw, below.
-                        let first_triangle = u32::try_from(next_triangle)
-                            .map_err(|_| MetalError::SizeOverflow("3D triangle index"))?;
-                        next_triangle += count as usize;
-                        u32::try_from(next_triangle)
-                            .map_err(|_| MetalError::SizeOverflow("3D triangle count"))?;
-                        flat.draw_u32.extend_from_slice(&[
-                            first_triangle,
-                            count,
-                            THREE_D_SHADER_DOT,
-                            u32::from(draw.depth_test),
-                            THREE_D_NO_TEXTURE,
-                        ]);
+                        let slab_index = u32::try_from(flat.slab_count())
+                            .map_err(|_| MetalError::SizeOverflow("3D slab index"))?;
                         flat.draw_f32.extend_from_slice(slab);
-                        draw_bounds.push(bounds);
+                        flat.triangle_slabs
+                            .extend(std::iter::repeat_n(slab_index, count as usize));
+                        next_triangle += count as usize;
+                        cloud_bounds = union_three_d_bounds(cloud_bounds, dot);
                     }
                 }
+                let triangle_count = u32::try_from(next_triangle)
+                    .map_err(|_| MetalError::SizeOverflow("3D triangle count"))?
+                    - first_triangle;
+                flat.draw_u32.extend_from_slice(&[
+                    first_triangle,
+                    triangle_count,
+                    THREE_D_SHADER_DOT,
+                    u32::from(draw.depth_test),
+                    THREE_D_NO_TEXTURE,
+                ]);
+                draw_bounds.push(cloud_bounds);
                 continue;
             }
             let CompiledPrimitive::Triangles { triangles, shader } = &draw.primitive else {
@@ -2525,9 +2570,13 @@ impl<'a> FlatThreeDFrame<'a> {
                 u32::from(draw.depth_test),
                 texture_row,
             ]);
+            let slab_index = u32::try_from(flat.slab_count())
+                .map_err(|_| MetalError::SizeOverflow("3D slab index"))?;
             let slab = three_d_shader_slab(*shader);
             finite &= scalars_finite(&slab);
             flat.draw_f32.extend_from_slice(&slab);
+            flat.triangle_slabs
+                .extend(std::iter::repeat_n(slab_index, triangle_count as usize));
             draw_bounds.push(draw.bounds);
         }
         // Within the reservation: `triangle_scalars` is every draw's rows.
@@ -2540,7 +2589,15 @@ impl<'a> FlatThreeDFrame<'a> {
 
         (flat.tile_offsets, flat.tile_draws) =
             stable_three_d_bins(&draw_bounds, width, height, tile, flat.threads)?;
-        (flat.command_triangles, flat.tile_triangles) = three_d_tile_triangles(
+        // A true dot's draw listed its triangles only in the tiles it was
+        // binned to; in its cloud's draw, its triangles keep to those tiles
+        // (`DotTiles`). The bins refused any dot's bounds that are not
+        // finite, through its cloud's.
+        let within = (!cloud_slabs.is_empty()).then_some(DotTiles {
+            triangle_slabs: &flat.triangle_slabs,
+            runs: &cloud_slabs,
+        });
+        (flat.command_triangles, flat.tile_triangles) = three_d_tile_triangles_within(
             &flat.triangles,
             &flat.draw_u32,
             &flat.tile_offsets,
@@ -2548,9 +2605,17 @@ impl<'a> FlatThreeDFrame<'a> {
             [width, height, tile],
             bins,
             flat.threads,
+            within,
         )?;
+        drop(cloud_slabs);
+        drop(dot_bounds);
         flat.validate_with(Some(finite))?;
         Ok(flat)
+    }
+
+    /// The shading slabs written so far.
+    fn slab_count(&self) -> usize {
+        self.draw_f32.len() / THREE_D_DRAW_F32_STRIDE
     }
 
     /// A textured draw's row, uploading each of its textures the first time
@@ -2670,10 +2735,18 @@ impl<'a> FlatThreeDFrame<'a> {
         }
         self.validate_textures()?;
         let draws = self.draw_u32.len() / THREE_D_DRAW_U32_STRIDE;
-        if self.draw_f32.len() / THREE_D_DRAW_F32_STRIDE != draws
-            || self.params_u32.get(5).copied() != u32::try_from(draws).ok()
-        {
+        if self.params_u32.get(5).copied() != u32::try_from(draws).ok() {
             return Err(MetalError::Layout("3D draw tables are not parallel"));
+        }
+        // Every triangle names a slab the kernel can read.
+        let slabs = self.slab_count();
+        if self.triangle_slabs.len() != self.triangles.len() / THREE_D_TRIANGLE_STRIDE
+            || self
+                .triangle_slabs
+                .iter()
+                .any(|&slab| slab as usize >= slabs)
+        {
+            return Err(MetalError::Layout("3D triangle slabs"));
         }
         let tile_count = self
             .cols()
@@ -2840,6 +2913,7 @@ impl<'a> FlatThreeDFrame<'a> {
             self.command_triangles.len(),
             self.tile_triangles.len(),
             self.texture_u32.len(),
+            self.triangle_slabs.len(),
             texels,
         ]
         .into_iter()
@@ -2858,9 +2932,9 @@ struct ResidentTexels {
 }
 
 /// The 3D route's tables: parameters (u32 and f32), triangles, draws (u32
-/// and f32), tile offsets, tile draws, command triangles, tile triangles and
-/// texture rows.
-const THREE_D_TABLES: usize = 10;
+/// and f32), tile offsets, tile draws, command triangles, tile triangles,
+/// texture rows and triangle slabs.
+const THREE_D_TABLES: usize = 11;
 
 /// A frame's table, as the kernel reads it.
 #[derive(Clone, Copy)]
@@ -3392,11 +3466,70 @@ fn three_d_tiles_of_triangle(
     }
 }
 
+/// The tiles each dot of a frame's clouds was binned to as its true dot's
+/// draw ([`FlatThreeDFrame::derive`]): every triangle's slab, and each cloud
+/// run's first slab and its dots' bounds, in slab order. A cloud's draw is
+/// binned to the union of its dots' tiles, and each dot's triangles keep to
+/// its own there, so every tile lists them as their true dots' draws did.
+#[derive(Debug, Clone, Copy)]
+struct DotTiles<'a> {
+    triangle_slabs: &'a [u32],
+    runs: &'a [(usize, &'a [Option<[f64; 4]>])],
+}
+
+/// The tiles a cloud triangle's dot was binned to (first and last column,
+/// then row; `None` for none), or `Err` for a triangle of no cloud.
+type DotBinned = Result<Option<[u32; 4]>, ()>;
+
+impl DotTiles<'_> {
+    /// The tiles triangle `triangle`'s dot was binned to ([`DotBinned`]); a
+    /// triangle of no cloud keeps to its draw's bins.
+    fn of(&self, triangle: usize, dims: [u32; 3]) -> DotBinned {
+        let slab = *self.triangle_slabs.get(triangle).ok_or(())? as usize;
+        let run = self.runs.partition_point(|&(first, _)| first <= slab);
+        let (first, bounds) = *self.runs.get(run.wrapping_sub(1)).ok_or(())?;
+        let dot = *bounds.get(slab - first).ok_or(())?;
+        // Bounds that are not finite were refused with their cloud's.
+        Ok(dot
+            .filter(|bounds| bounds.iter().all(|value| value.is_finite()))
+            .and_then(|bounds| three_d_bin_rectangle(bounds, dims[0], dims[1], dims[2])))
+    }
+}
+
+/// `tiles` within `binned`, the tiles of its triangle's dot: what its true
+/// dot's draw would list it in. A dot binned nowhere lists nothing, as its
+/// draw met no band, so a refused corner there refuses nothing.
+fn three_d_tiles_within(tiles: TriangleTiles, binned: Option<[u32; 4]>) -> TriangleTiles {
+    match (tiles, binned) {
+        (TriangleTiles::Meets([col_lo, col_hi, row_lo, row_hi]), Some(binned)) => {
+            let met = [
+                col_lo.max(binned[0]),
+                col_hi.min(binned[1]),
+                row_lo.max(binned[2]),
+                row_hi.min(binned[3]),
+            ];
+            if met[0] <= met[1] && met[2] <= met[3] {
+                TriangleTiles::Meets(met)
+            } else {
+                TriangleTiles::None
+            }
+        }
+        (TriangleTiles::Refused, Some(_)) => TriangleTiles::Refused,
+        (TriangleTiles::None, _) | (_, None) => TriangleTiles::None,
+    }
+}
+
 /// Every triangle's tiles, by triangle index, for each triangle the rows
-/// hold a part of, on `workers` runs of about equal triangle counts. The
-/// tile lists read a triangle's tiles here at both of their passes, in each
-/// band that lists its draw, rather than its corners from its row each time.
-fn three_d_triangle_tiles(triangles: &[f32], dims: [u32; 3], workers: usize) -> Vec<TriangleTiles> {
+/// hold a part of, on `workers` runs of about equal triangle counts; a dot
+/// cloud's triangles within their dots' tiles (`within`). The tile lists
+/// read a triangle's tiles here at both of their passes, in each band that
+/// lists its draw, rather than its corners from its row each time.
+fn three_d_triangle_tiles(
+    triangles: &[f32],
+    dims: [u32; 3],
+    workers: usize,
+    within: Option<DotTiles<'_>>,
+) -> Vec<TriangleTiles> {
     let count = triangles.len().div_ceil(THREE_D_TRIANGLE_STRIDE);
     let mut tiles = vec![TriangleTiles::None; count];
     let per_run = count.div_ceil(workers.max(1)).max(1);
@@ -3412,12 +3545,134 @@ fn three_d_triangle_tiles(triangles: &[f32], dims: [u32; 3], workers: usize) -> 
         let Some(run) = taken else {
             return;
         };
+        // A dot's triangles are consecutive: its tiles are found once.
+        let mut last: Option<(u32, DotBinned)> = None;
         for (offset, entry) in run.iter_mut().enumerate() {
-            *entry = three_d_tiles_of_triangle(triangles, index * per_run + offset, dims);
+            let triangle = index * per_run + offset;
+            *entry = three_d_tiles_of_triangle(triangles, triangle, dims);
+            let Some(within) = within else {
+                continue;
+            };
+            let slab = within.triangle_slabs.get(triangle).copied();
+            let binned = match (last, slab) {
+                (Some((seen, binned)), Some(slab)) if seen == slab => binned,
+                _ => {
+                    let binned = within.of(triangle, dims);
+                    last = slab.map(|slab| (slab, binned));
+                    binned
+                }
+            };
+            if let Ok(binned) = binned {
+                *entry = three_d_tiles_within(*entry, binned);
+            }
         }
     });
     drop(slots);
     tiles
+}
+
+/// A draw of at least this many triangles is listed from each band's own
+/// triangles ([`BandTriangles`]) rather than from all of its own: a dot
+/// cloud's draw, met by every band, holds every dot's triangles.
+const LISTED_DRAW_TRIANGLES: u32 = 1024;
+
+/// A tile-list band's triangles of the frame's long draws (each of at least
+/// [`LISTED_DRAW_TRIANGLES`]): those whose tiles meet its rows, in triangle
+/// order, as one list a triangle worker; and the long draws that refuse, a
+/// corner missing or not finite, in draw order.
+struct BandTriangles<'a> {
+    lists: Vec<&'a [u32]>,
+    refused: &'a [usize],
+}
+
+/// Each worker's lists of the long draws' triangles, band by band, and the
+/// long draws that refuse ([`BandTriangles`]), on up to `workers` runs of
+/// about equal triangle counts.
+fn three_d_band_triangles(
+    tiles: &[TriangleTiles],
+    ranges: &[[u32; THREE_D_DRAW_U32_STRIDE]],
+    bands: &[std::ops::Range<usize>],
+    cols: usize,
+    workers: usize,
+) -> (Vec<Vec<Vec<u32>>>, Vec<usize>) {
+    // Each long draw and its triangles in the rows; the frame's triangle
+    // ranges ascend. A draw past the rows refuses, a corner missing.
+    let mut beyond = Vec::new();
+    let long = ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, range)| range[1] >= LISTED_DRAW_TRIANGLES)
+        .map(|(draw, range)| {
+            let last = range[0].saturating_add(range[1]);
+            if last as usize > tiles.len() {
+                beyond.push(draw);
+            }
+            let held = |index: u32| index.min(u32::try_from(tiles.len()).unwrap_or(u32::MAX));
+            (draw, held(range[0]), held(last))
+        })
+        .collect::<Vec<_>>();
+    if long.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut band_of_row = Vec::new();
+    for (band, tiles) in bands.iter().enumerate() {
+        let rows = tiles.end.div_ceil(cols.max(1)) - tiles.start / cols.max(1);
+        band_of_row.extend(std::iter::repeat_n(band, rows));
+    }
+    // A long draw's triangle `at` of all theirs, counted in draw order.
+    let mut ends = Vec::with_capacity(long.len());
+    let mut total = 0_usize;
+    for &(_, first, last) in &long {
+        total += (last - first) as usize;
+        ends.push(total);
+    }
+    let per_run = total.div_ceil(workers.max(1)).max(1);
+    let runs = total.div_ceil(per_run);
+    let made = on_host_workers(runs, |run| {
+        let mut lists = vec![Vec::new(); bands.len()];
+        let mut refused = Vec::new();
+        let (start, end) = (run * per_run, total.min((run + 1) * per_run));
+        let mut draw = ends.partition_point(|&end| end <= start);
+        let mut at = start;
+        while at < end && draw < long.len() {
+            let (index, first, last) = long[draw];
+            let before = ends[draw] - (last - first) as usize;
+            let to = end.min(ends[draw]);
+            for triangle in first + (at - before) as u32..first + (to - before) as u32 {
+                match tiles.get(triangle as usize) {
+                    Some(&TriangleTiles::Meets([_, _, row_lo, row_hi])) => {
+                        let (Some(&lo), Some(&hi)) = (
+                            band_of_row.get(row_lo as usize),
+                            band_of_row.get(row_hi as usize),
+                        ) else {
+                            continue;
+                        };
+                        for list in &mut lists[lo..=hi] {
+                            list.push(triangle);
+                        }
+                    }
+                    Some(TriangleTiles::None) => {}
+                    Some(TriangleTiles::Refused) | None => {
+                        if refused.last() != Some(&index) {
+                            refused.push(index);
+                        }
+                    }
+                }
+            }
+            at = to;
+            draw += 1;
+        }
+        (lists, refused)
+    });
+    let mut lists = Vec::with_capacity(made.len());
+    let mut refused = beyond;
+    for (run_lists, run_refused) in made {
+        lists.push(run_lists);
+        refused.extend(run_refused);
+    }
+    refused.sort_unstable();
+    refused.dedup();
+    (lists, refused)
 }
 
 /// Each tile command's triangle list (see [`FlatThreeDFrame`]).
@@ -3445,6 +3700,7 @@ fn three_d_triangle_tiles(triangles: &[f32], dims: [u32; 3], workers: usize) -> 
 /// of a draw's refusals, which every band listing the draw meets alike; then
 /// an offset past `u32`. The arrays and every refusal do not depend on the
 /// threads.
+#[cfg(test)]
 fn three_d_tile_triangles(
     triangles: &[f32],
     draw_u32: &[u32],
@@ -3453,6 +3709,33 @@ fn three_d_tile_triangles(
     dims: [u32; 3],
     bins: TriangleBins,
     threads: usize,
+) -> Result<(Vec<u32>, Vec<u32>), MetalError> {
+    three_d_tile_triangles_within(
+        triangles,
+        draw_u32,
+        tile_offsets,
+        tile_draws,
+        dims,
+        bins,
+        threads,
+        None,
+    )
+}
+
+/// [`three_d_tile_triangles`], with a frame's dot clouds' triangles each
+/// within its dot's tiles (`within`, [`DotTiles`]). A band lists a long draw
+/// (a cloud's) from its own triangles of it ([`BandTriangles`]): the same
+/// lists, and the same refusals, as visiting all of the draw's.
+#[allow(clippy::too_many_arguments)]
+fn three_d_tile_triangles_within(
+    triangles: &[f32],
+    draw_u32: &[u32],
+    tile_offsets: &[u32],
+    tile_draws: &[u32],
+    dims: [u32; 3],
+    bins: TriangleBins,
+    threads: usize,
+    within: Option<DotTiles<'_>>,
 ) -> Result<(Vec<u32>, Vec<u32>), MetalError> {
     let ranges = draw_u32.as_chunks::<THREE_D_DRAW_U32_STRIDE>().0;
     let tile_count = tile_offsets.len().saturating_sub(1);
@@ -3474,10 +3757,22 @@ fn three_d_tile_triangles(
     let workers = threads
         .min(triangle_count / TRIANGLES_PER_TILE_WORKER)
         .min(MAX_HOST_WORKERS);
-    let bands = three_d_tile_bands(tile_offsets, dims[0].div_ceil(dims[2]) as usize, workers);
+    let cols = dims[0].div_ceil(dims[2]) as usize;
+    let bands = three_d_tile_bands(tile_offsets, cols, workers);
     let tiles = match bins {
-        TriangleBins::PerTile => three_d_triangle_tiles(triangles, dims, workers),
+        TriangleBins::PerTile => three_d_triangle_tiles(triangles, dims, workers, within),
         TriangleBins::Whole => Vec::new(),
+    };
+    let (band_lists, long_refused) = match bins {
+        TriangleBins::PerTile => three_d_band_triangles(&tiles, ranges, &bands, cols, workers),
+        TriangleBins::Whole => (Vec::new(), Vec::new()),
+    };
+    let band_triangles = |band: usize| BandTriangles {
+        lists: band_lists
+            .iter()
+            .filter_map(|lists| lists.get(band).map(Vec::as_slice))
+            .collect(),
+        refused: &long_refused,
     };
 
     // Each band's per-command counts and their total; a refusal with its
@@ -3486,9 +3781,16 @@ fn three_d_tile_triangles(
     let counted = on_host_workers(bands.len(), |index| -> Counted {
         let band = TileBand::new(tile_offsets, tile_draws, bands[index].clone());
         let mut counts = vec![0_usize; band.commands.len()];
-        band.visit(&tiles, ranges, dims, bins, |command, span| {
-            counts[command] = counts[command].saturating_add(span.len());
-        })?;
+        band.visit(
+            &tiles,
+            &band_triangles(index),
+            ranges,
+            dims,
+            bins,
+            |command, span| {
+                counts[command] = counts[command].saturating_add(span.len());
+            },
+        )?;
         let total = counts
             .iter()
             .fold(0_usize, |sum, &count| sum.saturating_add(count));
@@ -3552,13 +3854,20 @@ fn three_d_tile_triangles(
                 end += count;
                 *offset = (base + end) as u32;
             }
-            band.visit(&tiles, ranges, dims, bins, |command, span| {
-                let cursor = &mut cursors[command];
-                for triangle in span {
-                    band_flat[*cursor] = triangle;
-                    *cursor += 1;
-                }
-            })
+            band.visit(
+                &tiles,
+                &band_triangles(index),
+                ranges,
+                dims,
+                bins,
+                |command, span| {
+                    let cursor = &mut cursors[command];
+                    for triangle in span {
+                        band_flat[*cursor] = triangle;
+                        *cursor += 1;
+                    }
+                },
+            )
             .map_err(|(_, error)| error)
         })
         .into_iter()
@@ -3628,10 +3937,13 @@ impl TileBand {
     /// unread). A command gets each triangle once, in order, as it would
     /// visited one at a time. A command is named counting from
     /// `commands.start`. A refusal names its draw, the first in draw order
-    /// the band lists; a draw refuses alike in every band.
+    /// the band lists; a draw refuses alike in every band. A long draw's
+    /// triangles are the band's own of it (`band`): the ones whose tiles
+    /// meet its rows, the only ones visiting them all would list here.
     fn visit(
         &self,
         tiles: &[TriangleTiles],
+        band: &BandTriangles<'_>,
         ranges: &[[u32; THREE_D_DRAW_U32_STRIDE]],
         [width, _, tile]: [u32; 3],
         bins: TriangleBins,
@@ -3664,30 +3976,19 @@ impl TileBand {
                 }
                 continue;
             }
+            let long = count >= LISTED_DRAW_TRIANGLES;
+            if long && band.refused.binary_search(&draw).is_ok() {
+                // As visiting all of its triangles meets the refused one.
+                return Err((draw, MetalError::Layout("3D triangle corner")));
+            }
             for &pair in pairs {
                 command_of_tile[self.tile_of_command[command(pair)]] = command(pair);
             }
-            let mut triangle = first;
-            while triangle < last {
-                // A triangle past the rows has a corner missing from them.
-                let range = match tiles.get(triangle as usize) {
-                    Some(&TriangleTiles::Meets(range)) => range,
-                    Some(TriangleTiles::None) => {
-                        triangle += 1;
-                        continue;
-                    }
-                    Some(TriangleTiles::Refused) | None => {
-                        return Err((draw, MetalError::Layout("3D triangle corner")));
-                    }
-                };
-                // The run of the draw's triangles from this one that meet
-                // the same tiles (a billboard's two, a grid quad's): each of
-                // their commands lists the run's triangles in order, as
-                // visiting them one at a time would.
-                let mut end = triangle + 1;
-                while end < last && tiles.get(end as usize) == Some(&TriangleTiles::Meets(range)) {
-                    end += 1;
-                }
+            // The run `run` of the draw's triangles, which meet the same
+            // tiles `range` (a billboard's two, a grid quad's): each of
+            // their commands lists the run's triangles in order, as visiting
+            // them one at a time would.
+            let mut visit_run = |range: [u32; 4], run: std::ops::Range<u32>| {
                 let [col_lo, col_hi, row_lo, row_hi] = range.map(|index| index as usize);
                 for row in row_lo.max(rows.start)..(row_hi + 1).min(rows.end) {
                     let row_base = row * cols - self.tiles.start;
@@ -3696,11 +3997,60 @@ impl TileBand {
                             continue;
                         };
                         if command != usize::MAX {
-                            visit(command, triangle..end);
+                            visit(command, run.clone());
                         }
                     }
                 }
-                triangle = end;
+            };
+            if long {
+                // The band's own triangles of the draw, every one meeting
+                // tiles: a run is of consecutive triangles.
+                for list in &band.lists {
+                    let lo = list.partition_point(|&triangle| triangle < first);
+                    let hi = list.partition_point(|&triangle| triangle < last);
+                    let listed = &list[lo..hi];
+                    let mut at = 0;
+                    while at < listed.len() {
+                        let triangle = listed[at];
+                        let Some(&TriangleTiles::Meets(range)) = tiles.get(triangle as usize)
+                        else {
+                            at += 1;
+                            continue;
+                        };
+                        let mut end = at + 1;
+                        while end < listed.len()
+                            && listed[end] == listed[end - 1] + 1
+                            && tiles.get(listed[end] as usize) == Some(&TriangleTiles::Meets(range))
+                        {
+                            end += 1;
+                        }
+                        visit_run(range, triangle..listed[end - 1] + 1);
+                        at = end;
+                    }
+                }
+            } else {
+                let mut triangle = first;
+                while triangle < last {
+                    // A triangle past the rows has a corner missing from them.
+                    let range = match tiles.get(triangle as usize) {
+                        Some(&TriangleTiles::Meets(range)) => range,
+                        Some(TriangleTiles::None) => {
+                            triangle += 1;
+                            continue;
+                        }
+                        Some(TriangleTiles::Refused) | None => {
+                            return Err((draw, MetalError::Layout("3D triangle corner")));
+                        }
+                    };
+                    let mut end = triangle + 1;
+                    while end < last
+                        && tiles.get(end as usize) == Some(&TriangleTiles::Meets(range))
+                    {
+                        end += 1;
+                    }
+                    visit_run(range, triangle..end);
+                    triangle = end;
+                }
             }
             for &pair in pairs {
                 command_of_tile[self.tile_of_command[command(pair)]] = usize::MAX;
@@ -4006,6 +4356,60 @@ fn visit_three_d_tiles(
         }
     }
     Ok(())
+}
+
+/// The tiles finite `bounds` (`[x_lo, y_lo, x_hi, y_hi]` pixels) are binned
+/// to ([`visit_three_d_tiles`]): every tile whose closed pixel rectangle
+/// meets them, as the first and last (inclusive) column, then row; `None`
+/// for none. A tile is met when both its column's span and its row's are,
+/// and each axis's met spans are consecutive (a later tile's span starts and
+/// ends no earlier), so the tiles met are one rectangle.
+fn three_d_bin_rectangle(bounds: [f64; 4], width: u32, height: u32, tile: u32) -> Option<[u32; 4]> {
+    let axis = |minimum: f64, maximum: f64, extent: u32| {
+        let cells = extent.div_ceil(tile) as usize;
+        let scale = f64::from(tile);
+        let lo = (minimum / scale).floor() - 1.0;
+        let hi = (maximum / scale).ceil() + 1.0;
+        let clamp = |value: f64| {
+            if value <= 0.0 {
+                0
+            } else if value >= cells as f64 {
+                cells
+            } else {
+                value as usize
+            }
+        };
+        let mut met = (clamp(lo)..clamp(hi)).filter(|&cell| {
+            let start = (cell as u32).saturating_mul(tile);
+            let end = start.saturating_add(tile).min(extent);
+            maximum >= f64::from(start) && minimum <= f64::from(end)
+        });
+        let first = met.next()?;
+        Some([first, met.next_back().unwrap_or(first)].map(|cell| cell as u32))
+    };
+    let [col_lo, col_hi] = axis(bounds[0], bounds[2], width)?;
+    let [row_lo, row_hi] = axis(bounds[1], bounds[3], height)?;
+    Some([col_lo, col_hi, row_lo, row_hi])
+}
+
+/// The union of two draws' bounds; bounds that are not finite stay so, for
+/// the bins to refuse.
+fn union_three_d_bounds(a: Option<[f64; 4]>, b: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    match (a, b) {
+        (None, bounds) | (bounds, None) => bounds,
+        (Some(a), Some(b)) => {
+            if a.iter().chain(&b).all(|value| value.is_finite()) {
+                Some([
+                    a[0].min(b[0]),
+                    a[1].min(b[1]),
+                    a[2].max(b[2]),
+                    a[3].max(b[3]),
+                ])
+            } else {
+                Some([f64::NAN; 4])
+            }
+        }
+    }
 }
 
 fn push_segment(
@@ -4427,8 +4831,34 @@ mod tests {
             .or_else(|| a.iter().zip(b).position(|(a, b)| a != b))
     }
 
-    /// Every table of two frames, scalar for scalar (f32 by bits).
-    fn assert_same_three_d_tables(a: &FlatThreeDFrame<'_>, b: &FlatThreeDFrame<'_>, label: &str) {
+    /// What the kernel reads of a frame in each tile, in its order: every
+    /// listed triangle of every command, with its command's shader, depth
+    /// test and texture row. With the frame's rows, slabs, triangle slabs,
+    /// texture rows and parameters it is all the kernel reads.
+    fn kernel_visits(flat: &FlatThreeDFrame<'_>) -> Vec<Vec<[u32; 4]>> {
+        let ranges = flat.draw_u32.as_chunks::<THREE_D_DRAW_U32_STRIDE>().0;
+        flat.tile_offsets
+            .windows(2)
+            .map(|tile| {
+                (tile[0] as usize..tile[1] as usize)
+                    .flat_map(|command| {
+                        let draw = ranges[flat.tile_draws[command] as usize];
+                        let listed = flat.command_triangles[command] as usize
+                            ..flat.command_triangles[command + 1] as usize;
+                        flat.tile_triangles[listed]
+                            .iter()
+                            .map(move |&triangle| [triangle, draw[2], draw[3], draw[4]])
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Two frames the kernel draws alike, tile for tile: the same parameters
+    /// but the draw count, the same rows, slabs, triangle slabs, texture rows
+    /// and texels (f32 by bits), and the same visits in every tile
+    /// ([`kernel_visits`]).
+    fn assert_same_kernel_frames(a: &FlatThreeDFrame<'_>, b: &FlatThreeDFrame<'_>, label: &str) {
         let bits = |values: &[f32]| {
             values
                 .iter()
@@ -4436,16 +4866,8 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         for (name, left, right) in [
-            ("params_u32", &a.params_u32, &b.params_u32),
-            ("draw_u32", &a.draw_u32, &b.draw_u32),
-            ("tile_offsets", &a.tile_offsets, &b.tile_offsets),
-            ("tile_draws", &a.tile_draws, &b.tile_draws),
-            (
-                "command_triangles",
-                &a.command_triangles,
-                &b.command_triangles,
-            ),
-            ("tile_triangles", &a.tile_triangles, &b.tile_triangles),
+            ("params_u32", &a.params_u32[..5], &b.params_u32[..5]),
+            ("triangle_slabs", &a.triangle_slabs, &b.triangle_slabs),
             ("texture_u32", &a.texture_u32, &b.texture_u32),
         ] {
             assert_eq!(first_difference(left, right), None, "{label}: {name}");
@@ -4460,6 +4882,11 @@ mod tests {
                 None,
                 "{label}: {name}"
             );
+        }
+        let (ours, theirs) = (kernel_visits(a), kernel_visits(b));
+        assert_eq!(ours.len(), theirs.len(), "{label}: tiles");
+        for (tile, (ours, theirs)) in ours.iter().zip(&theirs).enumerate() {
+            assert_eq!(first_difference(ours, theirs), None, "{label}: tile {tile}");
         }
         assert_eq!(a.texel_count, b.texel_count, "{label}: texels");
         assert_eq!(a.bloom, b.bloom, "{label}: bloom");
@@ -4531,10 +4958,13 @@ mod tests {
     }
 
     #[test]
-    fn a_dot_clouds_frame_is_its_true_dots_frame_table_for_table() {
-        // FrankenLife FL-033: the derive compiles a cloud's dots into the
-        // draws and rows of their true dots, so the frame's tables are the
-        // true dots' frame's, scalar for scalar, on any number of threads.
+    fn a_dot_clouds_frame_is_its_true_dots_frame_to_the_kernel() {
+        // FrankenLife FL-033, FL-034: the derive compiles a cloud's dots
+        // into the slabs and rows of their true dots and draws the cloud as
+        // one draw of them. The frame's rows, slabs and triangle slabs are
+        // the true dots' frame's, scalar for scalar, and in every tile the
+        // kernel visits the same triangles in the same order with the same
+        // shader, depth test and texture row, on any number of threads.
         for (case, (camera, backdrop, plain, lit, fine)) in cloud_frames().iter().enumerate() {
             let draws = cloud_draws(backdrop, plain, lit);
             let true_dots = clouds_as_true_dots(&draws);
@@ -4571,7 +5001,13 @@ mod tests {
             for threads in [1, 2, 8] {
                 let flat = FlatThreeDFrame::derive_on(&job, TriangleBins::PerTile, threads)
                     .expect("cloud frame");
-                assert_same_three_d_tables(&flat, &expected, &format!("case {case}, {threads}"));
+                assert_same_kernel_frames(&flat, &expected, &format!("case {case}, {threads}"));
+                // A draw a job draw: each cloud is one.
+                assert_eq!(flat.draw_u32.len(), draws.len() * THREE_D_DRAW_U32_STRIDE);
+                assert!(
+                    flat.tile_draws.len() < expected.tile_draws.len() / 4,
+                    "case {case}"
+                );
             }
             // The bloom is the job's, as for the true dots.
             let bloom = crate::bloom::Bloom::new(0.3, 2.0).expect("bloom");
@@ -5049,6 +5485,136 @@ mod tests {
     }
 
     #[test]
+    fn a_draws_bin_rectangle_is_the_tiles_it_is_binned_to() {
+        // FL-034: a cloud's dot keeps its triangles to the tiles its true
+        // dot's draw is binned to, as `three_d_bin_rectangle` gives them:
+        // exactly the tiles `visit_three_d_tiles` visits, for bounds inside,
+        // across and outside the frame, on and a hair off tile edges, points
+        // and spans, at several frame and tile sizes.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let mut met = 0_usize;
+        for [width, height, tile] in [[64_u32, 48, 8], [100, 37, 16], [33, 70, 4], [8, 8, 16]] {
+            let edge = |unit: f64, extent: u32| {
+                let at = (unit * f64::from(extent / tile + 2)).floor() * f64::from(tile);
+                [at, at - 1e-9, at + 1e-9, at - 0.5, f64::from(extent)][(unit * 5e3) as usize % 5]
+            };
+            for case in 0..4000 {
+                let (x, y) = (
+                    unit() * f64::from(width + 2 * tile) - f64::from(tile),
+                    unit() * f64::from(height + 2 * tile) - f64::from(tile),
+                );
+                let bounds = match case % 4 {
+                    0 => [x, y, x, y],
+                    1 => [x, y, x + unit() * 3.0 * f64::from(tile), y + unit() * 20.0],
+                    2 => {
+                        let (x, y) = (edge(unit(), width), edge(unit(), height));
+                        [
+                            x,
+                            y,
+                            edge(unit(), width).max(x),
+                            edge(unit(), height).max(y),
+                        ]
+                    }
+                    _ => [x - 1e3, y, x + 1e3, y + unit()],
+                };
+                let mut visited = Vec::new();
+                visit_three_d_tiles(Some(bounds), width, height, tile, |index| {
+                    visited.push(index);
+                    Ok(())
+                })
+                .expect("finite bounds");
+                let cols = width.div_ceil(tile) as usize;
+                let rectangle = three_d_bin_rectangle(bounds, width, height, tile).map_or(
+                    Vec::new(),
+                    |[col_lo, col_hi, row_lo, row_hi]| {
+                        (row_lo as usize..=row_hi as usize)
+                            .flat_map(|row| {
+                                (col_lo as usize..=col_hi as usize).map(move |col| row * cols + col)
+                            })
+                            .collect()
+                    },
+                );
+                assert_eq!(rectangle, visited, "{width}x{height}/{tile}: {bounds:?}");
+                met += usize::from(!visited.is_empty());
+            }
+        }
+        assert!(met > 8000, "{met} bounds met tiles");
+    }
+
+    #[test]
+    fn a_clouds_triangle_keeps_to_its_dots_tiles() {
+        // Within its dot's tiles: the overlap of the two rectangles, none
+        // when they miss, and none for a dot binned nowhere, whose true
+        // dot's draw no band lists (so not even a refused corner refuses).
+        let meets = TriangleTiles::Meets([1, 4, 2, 6]);
+        assert_eq!(
+            three_d_tiles_within(meets, Some([3, 9, 0, 3])),
+            TriangleTiles::Meets([3, 4, 2, 3])
+        );
+        assert_eq!(
+            three_d_tiles_within(meets, Some([1, 4, 2, 6])),
+            meets,
+            "its own tiles"
+        );
+        assert_eq!(
+            three_d_tiles_within(meets, Some([5, 9, 0, 9])),
+            TriangleTiles::None
+        );
+        assert_eq!(
+            three_d_tiles_within(meets, Some([0, 9, 7, 9])),
+            TriangleTiles::None
+        );
+        assert_eq!(three_d_tiles_within(meets, None), TriangleTiles::None);
+        assert_eq!(
+            three_d_tiles_within(TriangleTiles::Refused, Some([0, 0, 0, 0])),
+            TriangleTiles::Refused
+        );
+        assert_eq!(
+            three_d_tiles_within(TriangleTiles::Refused, None),
+            TriangleTiles::None
+        );
+        assert_eq!(
+            three_d_tiles_within(TriangleTiles::None, Some([0, 9, 0, 9])),
+            TriangleTiles::None
+        );
+        // A triangle's dot, by its slab: slabs 1 to 3 are a run's dots (the
+        // second binned nowhere), slab 0 and 4 are draws' own.
+        let bounds = [
+            Some([0.0, 0.0, 3.0, 3.0]),
+            None,
+            Some([20.0, 9.0, 30.0, 12.0]),
+        ];
+        let runs = [(1_usize, bounds.as_slice())];
+        let within = DotTiles {
+            triangle_slabs: &[0, 1, 1, 2, 3, 3, 4],
+            runs: &runs,
+        };
+        let dims = [64, 48, 8];
+        let of = (0..8)
+            .map(|triangle| within.of(triangle, dims))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            of,
+            [
+                Err(()),
+                Ok(Some([0, 0, 0, 0])),
+                Ok(Some([0, 0, 0, 0])),
+                Ok(None),
+                Ok(Some([2, 3, 1, 1])),
+                Ok(Some([2, 3, 1, 1])),
+                Err(()),
+                Err(()),
+            ]
+        );
+    }
+
+    #[test]
     fn a_frames_tile_commands_are_refused_alike_on_any_number_of_threads() {
         // FrankenLife FL-033: `validate` checks the tile commands in runs on
         // the host workers. A frame's tables pass on any number; a fault is
@@ -5056,8 +5622,9 @@ mod tests {
         // in different runs, a command naming no draw is refused before
         // descending triangle offsets, and those before a triangle outside
         // its draw, as one thread checks them.
+        // A frame of true dots: thousands of commands (a cloud is one draw).
         let (camera, backdrop, plain, lit, fine) = cloud_frames().swap_remove(0);
-        let draws = cloud_draws(&backdrop, &plain, &lit);
+        let draws = clouds_as_true_dots(&cloud_draws(&backdrop, &plain, &lit));
         let tiling = crate::bin::Tiling {
             macro_tile: 32,
             fine_tile: fine,
@@ -5374,6 +5941,7 @@ mod tests {
             flat.command_triangles.clone(),
             flat.tile_triangles.clone(),
             flat.texture_u32.clone(),
+            flat.triangle_slabs.clone(),
             vec![u32::try_from(flat.texel_count).expect("texels")],
         ]
     }
@@ -5909,10 +6477,12 @@ mod tests {
             assert!((&flat.command_triangles, &flat.tile_triangles) == (&lists.0, &lists.1));
             // The job's one thread offers no runs; a frame on 8 threads lists
             // on them, offering 7 runs to workers for the counts and 7 for
-            // the lists, and 7 for the triangles' tiles when its lists are
-            // per tile, and its tables are the same. It also bins its draws
-            // in runs (counts, then lists), lays the bins out in as many bands,
-            // and checks its tile commands in runs.
+            // the lists, and when its lists are per tile, 7 for the
+            // triangles' tiles and 7 for the bands' own triangles of its long
+            // draws (the mesh's), and its tables are the same. It also bins
+            // its draws in runs (counts, then lists), lays the bins out in as
+            // many bands, and checks its tile commands in runs.
+            assert!(ranges.iter().any(|range| range[1] >= LISTED_DRAW_TRIANGLES));
             assert_eq!(flat.threads, 1);
             HOST_RUNS_OFFERED.set(0);
             drop(FlatThreeDFrame::derive_with(&job, bins).expect("one thread"));
@@ -5924,7 +6494,7 @@ mod tests {
             assert_eq!(layout_bands, bin_runs, "{bins:?}");
             let threaded = FlatThreeDFrame::derive_on(&job, bins, 8).expect("8 threads");
             let tile_passes = match bins {
-                TriangleBins::PerTile => 3,
+                TriangleBins::PerTile => 4,
                 TriangleBins::Whole => 2,
             };
             assert_eq!(
@@ -6250,6 +6820,7 @@ mod tests {
                 flat.command_triangles.len(),
                 flat.tile_triangles.len().max(1),
                 flat.texture_u32.len().max(1),
+                flat.triangle_slabs.len().max(1),
             ];
             for (bytes, scalars) in model.iter_mut().zip(scalars) {
                 if *bytes >= scalars * 4 {
@@ -6675,6 +7246,7 @@ mod tests {
             flat.command_triangles.len(),
             flat.tile_triangles.len(),
             flat.texture_u32.len(),
+            flat.triangle_slabs.len(),
             texels.len(),
         ];
         assert_eq!(
