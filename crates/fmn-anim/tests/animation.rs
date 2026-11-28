@@ -87,6 +87,80 @@ fn time_spanned_alpha_matches_the_reference_corpus() {
     }
 }
 
+#[test]
+fn missing_later_exact_rate_keeps_every_lagged_child_at_its_last_good_pose() {
+    // Ordinary trait-based animations use Animation::interpolate, rather than
+    // the specialized atomic Homotopy route. A late lookup failure must not
+    // publish a valid earlier child, including through rate combinators.
+    struct LaggedProbe {
+        state: AnimState,
+        calls: Rc<RefCell<Vec<Mob>>>,
+    }
+
+    impl Animation for LaggedProbe {
+        fn state(&self) -> &AnimState {
+            &self.state
+        }
+
+        fn state_mut(&mut self) -> &mut AnimState {
+            &mut self.state
+        }
+
+        fn interpolate_submobject(&mut self, stage: &mut Stage, mobs: &[Mob], alpha: f64) {
+            let Some(&mob) = mobs.first() else {
+                return;
+            };
+            self.calls.borrow_mut().push(mob);
+            stage.shift(mob, [alpha, 0.0, 0.0]);
+        }
+    }
+
+    for wrapped in [false, true] {
+        let mut stage = Stage::new();
+        let root = stage.add(Mobject::new());
+        for x in [1.0, 2.0] {
+            let child = stage.add(Mobject::from_points(&[[x, 0.0, 0.0]]));
+            stage.attach(root, child).unwrap();
+        }
+        let sampler = fmn_anim::rate_table::RateSampler::new(3, Ok);
+        let preparing = RateFunc::Preparing(sampler.clone());
+        for t in [0.0, 1.0] {
+            assert_eq!(preparing.eval(t), t);
+        }
+        let exact = sampler.finish().unwrap();
+        let rate_func = if wrapped {
+            exact.squish(0.0, 1.0).not_quite_there(1.0)
+        } else {
+            exact
+        };
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let mut anim = LaggedProbe {
+            state: AnimState::new(
+                root,
+                AnimConfig {
+                    lag_ratio: 0.5,
+                    rate_func,
+                    ..AnimConfig::default()
+                },
+            ),
+            calls: Rc::clone(&calls),
+        };
+        anim.begin(&mut stage).unwrap();
+        let before = stage.snapshot_bytes().unwrap();
+        let calls_before = calls.borrow().len();
+
+        // Three members at alpha=.5 sample 1, .5, 0 in order. 1 and 0
+        // are available, but the middle member's .5 is deliberately absent.
+        anim.interpolate(&mut stage, 0.5);
+        assert!(
+            matches!(anim.deferred_error(), Some(AnimError::UpdateFailed { .. })),
+            "missing exact sample must be a named refusal"
+        );
+        assert_eq!(stage.snapshot_bytes().unwrap(), before);
+        assert_eq!(calls.borrow().len(), calls_before);
+    }
+}
+
 // ------------------------------------------- pipeline composition properties
 
 #[test]

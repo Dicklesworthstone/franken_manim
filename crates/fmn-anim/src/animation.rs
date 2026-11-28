@@ -299,6 +299,21 @@ impl RateFunc {
         }
     }
 
+    /// Whether interpolation can fail on a missing precomputed rate sample.
+    ///
+    /// Unlike owner-side preparation, exact tables execute no callbacks.
+    /// Callers can therefore preflight every family member before publishing
+    /// the first one, without reordering authored rate-function side effects.
+    pub(crate) fn has_exact_samples(&self) -> bool {
+        match self {
+            Self::Exact(_) => true,
+            Self::Squish { inner, .. } | Self::Scaled { inner, .. } => {
+                inner.has_exact_samples()
+            }
+            _ => false,
+        }
+    }
+
     /// A preparation failure or violated exact-table sampling contract.
     #[must_use]
     pub fn error(&self) -> Option<AnimError> {
@@ -1156,6 +1171,20 @@ pub trait Animation: std::any::Any {
         let rate_func = state.config.rate_func.clone();
         let num = families.len();
         let spanned = time_spanned_alpha(alpha, run_time, time_span);
+        if rate_func.has_exact_samples() {
+            // A missing rate at a *later* lagged child used to leave earlier
+            // children at the new pose even though the frame was refused.
+            // Exact tables (including squish/scale wrappers) contain no user
+            // callbacks, so sampling the whole schedule first is safe and
+            // allocates no per-frame scratch. Plain authored rates retain
+            // their original per-child evaluation/publication ordering.
+            for index in 0..num {
+                let _ = sub_alpha(spanned, index, num, lag_ratio, &rate_func);
+                if rate_func.error().is_some() {
+                    return;
+                }
+            }
+        }
         for (index, mobs) in families.iter().enumerate() {
             let sa = sub_alpha(spanned, index, num, lag_ratio, &rate_func);
             if rate_func.error().is_some() {
