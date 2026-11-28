@@ -340,6 +340,24 @@ impl Mixer {
         }
     }
 
+    /// Append a tile command word. Indices and flags usually fit in a byte,
+    /// and identity/axis-aligned placement coefficients usually have six zero
+    /// low bytes. A run of n zero bytes multiplies the FNV state by prime^n.
+    /// Fold these runs exactly; keep the ordinary byte loop for dense words.
+    #[inline]
+    pub(crate) fn write_command_word(&mut self, value: u64) {
+        if value <= u64::from(u8::MAX) {
+            self.state = (self.state ^ value).wrapping_mul(MIX_PRIME.wrapping_pow(8));
+        } else if value.trailing_zeros() >= 48 {
+            let [_, _, _, _, _, _, low, high] = value.to_le_bytes();
+            let prefix = self.state.wrapping_mul(MIX_PRIME.wrapping_pow(6));
+            let prefix = (prefix ^ u64::from(low)).wrapping_mul(MIX_PRIME);
+            self.state = (prefix ^ u64::from(high)).wrapping_mul(MIX_PRIME);
+        } else {
+            self.write_u64(value);
+        }
+    }
+
     /// Finish the stream.
     #[must_use]
     pub(crate) const fn finish(self) -> u64 {
@@ -455,6 +473,19 @@ mod tests {
     use fmn_mobject::{
         ImageColorSpace, ImageResource, ImageSampler, Mobject, RecordBuffer, RecordSchema, Stage,
     };
+
+    #[test]
+    fn sparse_command_words_preserve_every_fnv_prefix() {
+        let mut plain = Mixer::new();
+        let mut optimized = Mixer::new();
+        for value in 0..=u64::from(u16::MAX) {
+            for word in [value, value << 48, value.wrapping_mul(MIX_PRIME)] {
+                plain.write_u64(word);
+                optimized.write_command_word(word);
+                assert_eq!(optimized.finish(), plain.finish());
+            }
+        }
+    }
 
     /// A stage with one VMobject-shaped mobject holding a triangle.
     fn vmobject(points: &[[f64; 3]]) -> Mobject {

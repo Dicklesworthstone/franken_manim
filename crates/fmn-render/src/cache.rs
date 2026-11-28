@@ -66,6 +66,7 @@ use crate::revision::{Mixer, Revisions, mix};
 use crate::table::Instance;
 use fmn_frame::{FrameBuffer, PixelFormat};
 use fmn_hash::Digest;
+use fmn_mobject::stage::IdBuildHasher;
 use std::collections::HashMap;
 
 mod camera;
@@ -234,7 +235,7 @@ impl TileKey {
             // Shape/style rows remain stable within the retained-table epoch.
             let words = command_words(instance, *flags.get(index)?);
             for word in words {
-                commands.write_u64(word);
+                commands.write_command_word(word);
             }
             revisions.write_u64(instance.revisions.fold());
             key.command_words.push(words);
@@ -247,21 +248,6 @@ impl TileKey {
         key.output_words = output.words();
         key.epoch = plan.epoch().get();
         Some(key)
-    }
-
-    /// Compare borrowed inputs directly: a warm hit allocates and hashes nothing.
-    fn matches_inputs(
-        &self,
-        binning: &Binning,
-        plan: &RenderPlan,
-        tile: usize,
-        camera: u64,
-        output: OutputTransform,
-    ) -> bool {
-        binning.tile(tile).is_some_and(|draws| {
-            draws.len() == self.command_words.len()
-                && self.common_prefix_len(binning, plan, tile, camera, output) == Some(draws.len())
-        })
     }
 
     /// Exact unchanged leading commands, or no common rendering closure.
@@ -373,7 +359,7 @@ impl CacheStats {
 pub struct TileCache<T> {
     // A dirty tile lends its key buffers to pending work. Its old payload may
     // be recycled, but cannot hit again until a completed raster is stored.
-    entries: HashMap<usize, (Option<TileKey>, T)>,
+    entries: HashMap<usize, (Option<TileKey>, T), IdBuildHasher>,
     stats: CacheStats,
 }
 
@@ -417,7 +403,7 @@ impl<T> TileCache<T> {
     #[must_use]
     pub fn new() -> TileCache<T> {
         TileCache {
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             stats: CacheStats::default(),
         }
     }
@@ -481,24 +467,25 @@ impl<T> TileCache<T> {
             self.stats.poisoned += 1;
             return Ok((TileWork::RasterizeUncached, None));
         }
-        if self.entries.get(&tile).is_some_and(|(cached, _)| {
-            cached.as_ref().is_some_and(|key| {
-                key.retained_bytes() <= max_key_bytes
-                    && key.matches_inputs(binning, plan, tile, camera, output)
-            })
-        }) {
+        // The exact prefix scan decides both whole-tile reuse and where a
+        // dirty tile can resume. Do it once, including on late mismatches.
+        let slot = self.entries.get_mut(&tile).map(|(key, _)| key);
+        let cached = slot
+            .as_deref()
+            .and_then(Option::as_ref)
+            .filter(|key| key.retained_bytes() <= max_key_bytes);
+        let unchanged_prefix =
+            cached.and_then(|key| key.common_prefix_len(binning, plan, tile, camera, output));
+        if unchanged_prefix == Some(draws.len())
+            && cached.is_some_and(|key| key.command_words.len() == draws.len())
+        {
             self.stats.hits += 1;
             return Ok((TileWork::Reuse, None));
         }
 
-        let previous = self
-            .entries
-            .get_mut(&tile)
-            .and_then(|(key, _)| key.take())
+        let previous = slot
+            .and_then(Option::take)
             .filter(|key| key.retained_bytes() <= max_key_bytes);
-        let unchanged_prefix = previous
-            .as_ref()
-            .and_then(|key| key.common_prefix_len(binning, plan, tile, camera, output));
         let Some(key) = TileKey::build_reusing(previous, binning, plan, tile, camera, output)
             .filter(|key| key.retained_bytes() <= max_key_bytes)
         else {
