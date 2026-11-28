@@ -702,6 +702,11 @@ pub struct MetalRenderer {
     /// `dispatch_three_d` lists them, kept between frames (FL-033;
     /// [`reside_table`]).
     resident_tables: [Option<SharedBuffer>; THREE_D_TABLES],
+    /// The last 3D frame's triangle rows on the host, which the next frame
+    /// writes over rather than allocating and zeroing its own (FL-034;
+    /// [`FlatThreeDFrame::derive_reusing`]). A frame holds them in place of
+    /// these, never beside them.
+    spare_triangles: Vec<f32>,
     device: String,
     unified_memory: bool,
     kernel_digest: Digest,
@@ -727,6 +732,7 @@ impl fmt::Debug for MetalRenderer {
             .field("resident_texel_bytes", &self.resident_texel_bytes())
             .field("bloom_scratch_bytes", &self.bloom_scratch_bytes())
             .field("resident_table_bytes", &self.resident_table_bytes())
+            .field("spare_triangle_bytes", &self.spare_triangle_bytes())
             .finish_non_exhaustive()
     }
 }
@@ -767,6 +773,7 @@ impl MetalRenderer {
             bloom_band_rows: BLOOM_BAND_ROWS,
             resident_texels: None,
             resident_tables: Default::default(),
+            spare_triangles: Vec::new(),
             device: gateway.device_name(),
             unified_memory: gateway.has_unified_memory(),
             kernel_digest: sha256(KERNEL_SOURCE.as_bytes()),
@@ -806,6 +813,17 @@ impl MetalRenderer {
             .flatten()
             .map(SharedBuffer::len_bytes)
             .sum()
+    }
+
+    /// The bytes the renderer keeps on the host between 3D frames for the
+    /// next frame's triangle rows (FL-034): the last frame's rows, which a
+    /// frame takes in place of allocating its own, so they are never held
+    /// beside a frame's. A frame with more rows than they have room for, or
+    /// fewer than half as many, lets them go and keeps its own instead. Zero
+    /// before a 3D frame.
+    #[must_use]
+    pub fn spare_triangle_bytes(&self) -> usize {
+        self.spare_triangles.capacity() * std::mem::size_of::<f32>()
     }
 
     /// Render the annex's linear-light Rgba16F comparison surface.
@@ -890,10 +908,12 @@ impl MetalRenderer {
         job: &ThreeDJob<'_>,
     ) -> Result<(FrameBuffer, MetalReport), MetalError> {
         let started = Instant::now();
-        let flat = FlatThreeDFrame::derive(job)?;
+        let flat = FlatThreeDFrame::derive_reusing(job, std::mem::take(&mut self.spare_triangles))?;
         let prepare = started.elapsed();
         let raw_layout = job.layout()?;
         let dispatch = self.dispatch_three_d(&flat, raw_layout.total_bytes())?;
+        let tile = flat.tile();
+        self.spare_triangles = flat.triangles;
         let mut frame = FrameBuffer::new(raw_layout);
         self.raw_surface
             .as_ref()
@@ -902,7 +922,7 @@ impl MetalRenderer {
             .read_u8(frame.as_bytes_mut())?;
         let mut report = self.report(
             &self.three_d,
-            flat.tile().saturating_mul(flat.tile()),
+            tile.saturating_mul(tile),
             dispatch.upload_bytes,
             frame.as_bytes().len(),
             dispatch.raw_reused,
@@ -976,16 +996,18 @@ impl MetalRenderer {
         job: &ThreeDJob<'_>,
     ) -> Result<Rgba8SurfaceDispatch, MetalError> {
         let started = Instant::now();
-        let flat = FlatThreeDFrame::derive(job)?;
+        let flat = FlatThreeDFrame::derive_reusing(job, std::mem::take(&mut self.spare_triangles))?;
         let prepare = started.elapsed();
         let layout = job.layout()?;
         let dispatch = self.dispatch_three_d(&flat, layout.total_bytes())?;
+        let tile = flat.tile();
+        self.spare_triangles = flat.triangles;
         let (output_surface_reused, transfer_upload_bytes) =
             self.transfer_rgba8_surface(layout.width(), layout.height())?;
         Ok(Rgba8SurfaceDispatch {
             width: layout.width(),
             height: layout.height(),
-            threads_per_threadgroup: flat.tile().saturating_mul(flat.tile()),
+            threads_per_threadgroup: tile.saturating_mul(tile),
             upload_bytes: dispatch
                 .upload_bytes
                 .checked_add(transfer_upload_bytes)
@@ -2381,20 +2403,46 @@ enum TriangleBins {
 }
 
 impl<'a> FlatThreeDFrame<'a> {
+    #[cfg(test)]
     fn derive(job: &ThreeDJob<'a>) -> Result<Self, MetalError> {
         Self::derive_with(job, TriangleBins::PerTile)
     }
 
+    #[cfg(test)]
     fn derive_with(job: &ThreeDJob<'a>, bins: TriangleBins) -> Result<Self, MetalError> {
         Self::derive_on(job, bins, job.preparation_threads())
     }
 
-    /// The frame on up to `threads` host threads: the same tables, and the
-    /// same error, on any number.
+    /// The frame on up to `threads` host threads, its rows freshly allocated.
+    #[cfg(test)]
     fn derive_on(
         job: &ThreeDJob<'a>,
         bins: TriangleBins,
         threads: usize,
+    ) -> Result<Self, MetalError> {
+        Self::derive_over(job, bins, threads, Vec::new())
+    }
+
+    /// The frame on the job's threads with per-tile bins, as the renderer
+    /// draws it ([`FlatThreeDFrame::derive_over`]), its triangle rows
+    /// written over `spare`, the rows of an earlier frame (FL-034).
+    fn derive_reusing(job: &ThreeDJob<'a>, spare: Vec<f32>) -> Result<Self, MetalError> {
+        Self::derive_over(job, TriangleBins::PerTile, job.preparation_threads(), spare)
+    }
+
+    /// The frame on up to `threads` host threads, its triangle rows written
+    /// over `spare`: the same tables, and the same error, on any number of
+    /// threads and over any spare. Every row is written before it is read,
+    /// so a spare with room for the frame's rows is written over, only rows
+    /// past its own zeroed first (FL-034). A spare without room, or with
+    /// room for more than twice the frame's rows, is let go, so a frame
+    /// never holds a spare beside its rows and a smaller frame does not keep
+    /// a larger one's memory.
+    fn derive_over(
+        job: &ThreeDJob<'a>,
+        bins: TriangleBins,
+        threads: usize,
+        spare: Vec<f32>,
     ) -> Result<Self, MetalError> {
         let camera = job.camera();
         let width = camera.pixel_width();
@@ -2457,7 +2505,7 @@ impl<'a> FlatThreeDFrame<'a> {
                 background.b as f32,
                 background.a as f32,
             ],
-            triangles: Vec::new(),
+            triangles: spare,
             triangle_slabs: Vec::new(),
             draw_u32: Vec::with_capacity(draws * THREE_D_DRAW_U32_STRIDE),
             draw_f32: Vec::with_capacity(slabs * THREE_D_DRAW_F32_STRIDE),
@@ -2482,8 +2530,15 @@ impl<'a> FlatThreeDFrame<'a> {
             .try_fold(job_triangles, usize::checked_add)
             .and_then(|triangles| triangles.checked_mul(THREE_D_TRIANGLE_STRIDE))
             .ok_or(MetalError::SizeOverflow("3D triangles"))?;
+        // A spare too small is let go before the rows are reserved, rather
+        // than grown: growing would copy its stale rows and hold both.
+        let capacity = flat.triangles.capacity();
+        if capacity < triangle_scalars || capacity / 2 > triangle_scalars {
+            flat.triangles = Vec::new();
+        }
+        flat.triangles.truncate(triangle_scalars);
         flat.triangles
-            .try_reserve_exact(triangle_scalars)
+            .try_reserve_exact(triangle_scalars - flat.triangles.len())
             .map_err(|_| MetalError::SizeOverflow("3D triangles"))?;
         flat.triangle_slabs
             .try_reserve_exact(triangle_scalars / THREE_D_TRIANGLE_STRIDE)
@@ -2578,6 +2633,16 @@ impl<'a> FlatThreeDFrame<'a> {
             flat.triangle_slabs
                 .extend(std::iter::repeat_n(slab_index, triangle_count as usize));
             draw_bounds.push(draw.bounds);
+        }
+        // The pieces hold every row once, in order, so the flatten writes
+        // every scalar, a spare's included.
+        let covered = pieces.iter().try_fold(0_usize, |row, piece| {
+            (piece.first == row).then(|| row + piece.rows.len())
+        });
+        if covered.and_then(|rows| rows.checked_mul(THREE_D_TRIANGLE_STRIDE))
+            != Some(triangle_scalars)
+        {
+            return Err(MetalError::Layout("3D triangle rows not covered once"));
         }
         // Within the reservation: `triangle_scalars` is every draw's rows.
         flat.triangles.resize(triangle_scalars, 0.0);
@@ -3467,7 +3532,7 @@ fn three_d_tiles_of_triangle(
 }
 
 /// The tiles each dot of a frame's clouds was binned to as its true dot's
-/// draw ([`FlatThreeDFrame::derive`]): every triangle's slab, and each cloud
+/// draw ([`FlatThreeDFrame::derive_over`]): every triangle's slab, and each cloud
 /// run's first slab and its dots' bounds, in slab order. A cloud's draw is
 /// binned to the union of its dots' tiles, and each dot's triangles keep to
 /// its own there, so every tile lists them as their true dots' draws did.
@@ -5049,17 +5114,21 @@ mod tests {
                 fits
             );
             let job = ThreeDJob::new_with_limits(&camera, &draws, tiling, limits).expect("job");
-            match FlatThreeDFrame::derive_on(&job, TriangleBins::PerTile, 4) {
-                Ok(flat) => {
-                    assert!(fits);
-                    assert_eq!(flat.triangles.len(), rows * THREE_D_TRIANGLE_STRIDE);
-                }
-                Err(error) => {
-                    assert!(!fits);
-                    assert!(
-                        matches!(error, MetalError::Frame(FrameError::TooLarge)),
-                        "{error:?}"
-                    );
+            // Fresh, and over a spare of stale rows (FL-034).
+            let stale = vec![f32::from_bits(0x7FC0_BEEF); rows * THREE_D_TRIANGLE_STRIDE];
+            for spare in [Vec::new(), stale] {
+                match FlatThreeDFrame::derive_over(&job, TriangleBins::PerTile, 4, spare) {
+                    Ok(flat) => {
+                        assert!(fits);
+                        assert_eq!(flat.triangles.len(), rows * THREE_D_TRIANGLE_STRIDE);
+                    }
+                    Err(error) => {
+                        assert!(!fits);
+                        assert!(
+                            matches!(error, MetalError::Frame(FrameError::TooLarge)),
+                            "{error:?}"
+                        );
+                    }
                 }
             }
         }
@@ -5888,6 +5957,197 @@ mod tests {
             rows += expected / THREE_D_TRIANGLE_STRIDE;
         }
         assert!(rows > 5_000, "{rows} triangle rows");
+    }
+
+    /// Derive `job` over spares of stale rows (a NaN no row holds), as
+    /// (rows, room) in scalars: none; shorter than its rows without room
+    /// and with it; as long; a little longer; with room for just over twice
+    /// as many, and three times as long; on one thread and on eight. Every
+    /// table must be the frame derived fresh, bit for bit. A spare with room
+    /// for the rows and at most twice them is written over in place; any
+    /// other is let go for rows of their exact count. Returns the frame's
+    /// triangle scalars.
+    fn assert_frames_over_spares(job: &ThreeDJob<'_>, label: &str) -> usize {
+        let stale = f32::from_bits(0x7FC0_BEEF);
+        let fresh = FlatThreeDFrame::derive_on(job, TriangleBins::PerTile, 1).expect("fresh frame");
+        let scalars = fresh.triangles.len();
+        let spares = [
+            (0, 0),
+            (scalars / 3, scalars / 3),
+            (scalars / 3, scalars + 3 * THREE_D_TRIANGLE_STRIDE),
+            (scalars, scalars),
+            (
+                scalars + 7 * THREE_D_TRIANGLE_STRIDE,
+                scalars + 7 * THREE_D_TRIANGLE_STRIDE,
+            ),
+            (scalars, 2 * scalars + 1),
+            (3 * scalars, 3 * scalars),
+        ];
+        for (length, room) in spares {
+            for threads in [1, 8] {
+                let mut spare = Vec::with_capacity(room);
+                spare.resize(length, stale);
+                assert_eq!(spare.capacity(), room, "{label}");
+                let place = spare.as_ptr();
+                let flat = FlatThreeDFrame::derive_over(job, TriangleBins::PerTile, threads, spare)
+                    .expect("frame over a spare");
+                assert!(
+                    frame_tables(&flat) == frame_tables(&fresh),
+                    "{label}: a spare of {length} in {room}, {threads} threads"
+                );
+                if (scalars..=2 * scalars + 1).contains(&room) {
+                    assert_eq!(
+                        flat.triangles.as_ptr(),
+                        place,
+                        "{label}: {length} in {room}"
+                    );
+                    assert_eq!(
+                        flat.triangles.capacity(),
+                        room,
+                        "{label}: {length} in {room}"
+                    );
+                } else {
+                    assert_eq!(
+                        flat.triangles.capacity(),
+                        scalars,
+                        "{label}: {length} in {room}"
+                    );
+                }
+            }
+        }
+        scalars
+    }
+
+    #[test]
+    fn a_three_d_frame_over_a_spare_is_the_fresh_frame_and_keeps_only_a_spare_that_fits() {
+        // FL-034: the renderer keeps a frame's triangle rows for the next,
+        // which writes over them rather than allocating and zeroing its own.
+        // Cloud frames (clipped, empty and plain dots, several flatten
+        // workers) and every tile-list job (surfaces and true dots).
+        let mut scalars = 0;
+        for (case, (camera, backdrop, plain, lit, fine)) in cloud_frames().iter().enumerate() {
+            let draws = cloud_draws(backdrop, plain, lit);
+            let tiling = crate::bin::Tiling {
+                macro_tile: 32,
+                fine_tile: *fine,
+            };
+            let job = ThreeDJob::new(camera, &draws, tiling).expect("cloud job");
+            scalars += assert_frames_over_spares(&job, &format!("cloud case {case}"));
+        }
+        for (case, (camera, meshes, dots, fine)) in tile_list_jobs().into_iter().enumerate() {
+            let draws = tile_list_draws(&meshes, &dots, case);
+            let tiling = crate::bin::Tiling {
+                macro_tile: 32,
+                fine_tile: fine,
+            };
+            let job = ThreeDJob::new(&camera, &draws, tiling).expect("job");
+            scalars += assert_frames_over_spares(&job, &format!("tile-list case {case}"));
+        }
+        assert!(
+            scalars / THREE_D_TRIANGLE_STRIDE > 10_000,
+            "{scalars} triangle scalars"
+        );
+    }
+
+    #[test]
+    fn a_renderer_writing_over_its_last_frames_rows_draws_each_frame_as_a_new_renderer() {
+        // FL-034: one renderer draws, for each cloud frame, the frame, the
+        // frame with a quarter of its plain dots gone, the frame again and
+        // its backdrop alone, each raw and then as RGBA8. Its spare rows are
+        // written over as long (RGBA8 after raw), longer (fewer dots) and
+        // shorter (the frame again, after fewer dots) than the frame's, and
+        // let go (after the backdrop, and for it). Every raw and RGBA8 frame
+        // is a new renderer's, byte for byte, and the rows it keeps between
+        // frames are the last frame's, in at most twice their room.
+        if !MetalRenderer::is_available() {
+            return;
+        }
+        let frames = cloud_frames();
+        let mut sequence = Vec::new();
+        for (camera, backdrop, plain, lit, fine) in &frames {
+            let fewer = &plain[..plain.len() * 3 / 4];
+            let whole = cloud_draws(backdrop, plain, lit).to_vec();
+            sequence.push((camera, whole.clone(), *fine));
+            sequence.push((camera, cloud_draws(backdrop, fewer, lit).to_vec(), *fine));
+            sequence.push((camera, whole, *fine));
+            sequence.push((
+                camera,
+                vec![ThreeDDraw::Surface(SurfaceDraw::new(backdrop))],
+                *fine,
+            ));
+        }
+        let mut renderer = MetalRenderer::new().expect("Metal renderer");
+        // Frames written over a spare longer than, as long as and shorter
+        // than their rows, and frames whose spare was let go.
+        let (mut longer, mut as_long, mut shorter, mut let_go) = (0, 0, 0, 0);
+        for (step, (camera, draws, fine)) in sequence.iter().enumerate() {
+            let tiling = crate::bin::Tiling {
+                macro_tile: 32,
+                fine_tile: *fine,
+            };
+            let job = ThreeDJob::new(camera, draws, tiling).expect("job");
+            let scalars = FlatThreeDFrame::derive_on(&job, TriangleBins::PerTile, 1)
+                .expect("rows")
+                .triangles
+                .len();
+            let mut frame = |rgba8: bool| {
+                let (place, room, rows) = (
+                    renderer.spare_triangles.as_ptr(),
+                    renderer.spare_triangles.capacity(),
+                    renderer.spare_triangles.len(),
+                );
+                let (bytes, _) = if rgba8 {
+                    renderer.render_three_d_rgba8(&job)
+                } else {
+                    renderer.render_three_d_raw(&job)
+                }
+                .expect("frame");
+                let spare = &renderer.spare_triangles;
+                assert_eq!(spare.len(), scalars, "step {step}");
+                if (scalars..=2 * scalars + 1).contains(&room) {
+                    assert_eq!(
+                        (spare.as_ptr(), spare.capacity()),
+                        (place, room),
+                        "step {step}"
+                    );
+                    match rows.cmp(&scalars) {
+                        std::cmp::Ordering::Greater => longer += 1,
+                        std::cmp::Ordering::Equal => as_long += 1,
+                        std::cmp::Ordering::Less => shorter += 1,
+                    }
+                } else {
+                    assert_eq!(spare.capacity(), scalars, "step {step}");
+                    let_go += 1;
+                }
+                assert_eq!(
+                    renderer.spare_triangle_bytes(),
+                    spare.capacity() * size_of::<f32>()
+                );
+                bytes
+            };
+            let raw = frame(false);
+            let rgba8 = frame(true);
+            let mut new = MetalRenderer::new().expect("Metal renderer");
+            let (new_raw, _) = new.render_three_d_raw(&job).expect("new raw frame");
+            let (new_rgba8, _) = new.render_three_d_rgba8(&job).expect("new rgba8 frame");
+            assert_eq!(
+                first_difference(raw.as_bytes(), new_raw.as_bytes()),
+                None,
+                "step {step}"
+            );
+            assert_eq!(
+                first_difference(rgba8.as_bytes(), new_rgba8.as_bytes()),
+                None,
+                "step {step}"
+            );
+        }
+        let cases = frames.len();
+        assert_eq!(
+            (longer, shorter, let_go),
+            (cases, cases, 2 * cases),
+            "{as_long} as long"
+        );
+        assert_eq!(as_long, 4 * cases);
     }
 
     /// The triangle rows as the frame wrote them before threads, verbatim:
