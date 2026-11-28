@@ -3878,6 +3878,19 @@ fn compile_surface<'a>(
     draw: SurfaceDraw<'a>,
     budget: &mut PreparationBudget,
 ) -> Result<CompiledDraw<'a>, ThreeDError> {
+    compile_surface_on(camera, projection, draw, budget, 1)
+}
+
+/// [`compile_surface`], its faces compiled on up to `threads` threads when
+/// it has at least [`PARALLEL_SURFACE_FACES`] ([`compile_faces_round`]):
+/// every row, every charge and any error are the one-thread compile's.
+fn compile_surface_on<'a>(
+    camera: &'a Camera,
+    projection: &Projection,
+    draw: SurfaceDraw<'a>,
+    budget: &mut PreparationBudget,
+    threads: usize,
+) -> Result<CompiledDraw<'a>, ThreeDError> {
     if !draw.is_fixed_in_frame.is_finite()
         || !finite3(draw.shading)
         || draw
@@ -3891,52 +3904,17 @@ fn compile_surface<'a>(
     let light = camera.light_source_position();
     let camera_position = camera.location();
     let face_order = surface_face_order(draw.mesh, camera_position, budget)?;
-    let faces = draw.mesh.indices.as_chunks::<3>().0;
+    let faces = SurfaceFaces {
+        camera,
+        projection,
+        draw: &draw,
+        faces: draw.mesh.indices.as_chunks::<3>().0,
+        face_order: &face_order,
+        light,
+        camera_position,
+    };
     let mut triangles = Vec::new();
-    for index in 0..faces.len() {
-        let triangle = &faces[face_order.get(index).map_or(index, |&(_, ordinal)| ordinal)];
-        let vertices = [
-            draw.mesh.vertices[triangle[0] as usize],
-            draw.mesh.vertices[triangle[1] as usize],
-            draw.mesh.vertices[triangle[2] as usize],
-        ];
-        let world = vertices.map(|vertex| {
-            // Both surface vertex shaders normalize `d_normal_point - point`
-            // before emitting the varying. TexturedSurface then interpolates
-            // that varying without normalizing it again in the fragment
-            // shader, which is subtle but visible on coarse curved grids.
-            let unit_normal = normalize(vertex.normal).unwrap_or([0.0, -1.0, 0.0]);
-            let color = match draw.material {
-                SurfaceMaterial::VertexColor => finalize_color(
-                    vertex.color,
-                    vertex.point,
-                    unit_normal,
-                    draw.shading,
-                    light,
-                    camera_position,
-                ),
-                SurfaceMaterial::Texture(_) => vertex.color,
-            };
-            WorldVertex {
-                attributes: Attributes {
-                    world: vertex.point,
-                    normal: unit_normal,
-                    color: rgba_array(color),
-                    uv: vertex.uv,
-                    opacity: vertex.opacity,
-                },
-            }
-        });
-        append_clipped_triangle(
-            camera,
-            projection,
-            &world,
-            draw.is_fixed_in_frame,
-            draw.clip_planes,
-            &mut triangles,
-            budget,
-        )?;
-    }
+    compile_faces_round(&faces, &mut triangles, budget, threads)?;
     let shader = match draw.material {
         SurfaceMaterial::VertexColor => Shader::Gouraud,
         SurfaceMaterial::Texture(material) => Shader::Texture {
@@ -3954,6 +3932,203 @@ fn compile_surface<'a>(
         },
         depth_test: draw.depth_test,
     })
+}
+
+/// A surface draw's faces as [`compile_surface_on`] compiles them, with
+/// what every face needs, found once for the draw.
+struct SurfaceFaces<'s, 'a> {
+    camera: &'a Camera,
+    projection: &'s Projection,
+    draw: &'s SurfaceDraw<'a>,
+    faces: &'s [[u32; 3]],
+    /// The painter order, when the mesh sorts its faces to the camera.
+    face_order: &'s [(f64, usize)],
+    light: Vec3,
+    camera_position: Vec3,
+}
+
+impl SurfaceFaces<'_, '_> {
+    /// Append the face at `index` in painter order to `output`.
+    fn append(
+        &self,
+        index: usize,
+        output: &mut Vec<RasterTriangle>,
+        budget: &mut PreparationBudget,
+    ) -> Result<(), ThreeDError> {
+        let draw = self.draw;
+        let triangle = &self.faces[self
+            .face_order
+            .get(index)
+            .map_or(index, |&(_, ordinal)| ordinal)];
+        let vertices = [
+            draw.mesh.vertices[triangle[0] as usize],
+            draw.mesh.vertices[triangle[1] as usize],
+            draw.mesh.vertices[triangle[2] as usize],
+        ];
+        let world = vertices.map(|vertex| {
+            // Both surface vertex shaders normalize `d_normal_point - point`
+            // before emitting the varying. TexturedSurface then interpolates
+            // that varying without normalizing it again in the fragment
+            // shader, which is subtle but visible on coarse curved grids.
+            let unit_normal = normalize(vertex.normal).unwrap_or([0.0, -1.0, 0.0]);
+            let color = match draw.material {
+                SurfaceMaterial::VertexColor => finalize_color(
+                    vertex.color,
+                    vertex.point,
+                    unit_normal,
+                    draw.shading,
+                    self.light,
+                    self.camera_position,
+                ),
+                SurfaceMaterial::Texture(_) => vertex.color,
+            };
+            WorldVertex {
+                attributes: Attributes {
+                    world: vertex.point,
+                    normal: unit_normal,
+                    color: rgba_array(color),
+                    uv: vertex.uv,
+                    opacity: vertex.opacity,
+                },
+            }
+        });
+        append_clipped_triangle(
+            self.camera,
+            self.projection,
+            &world,
+            draw.is_fixed_in_frame,
+            draw.clip_planes,
+            output,
+            budget,
+        )
+    }
+
+    /// Append the faces at `indices` in painter order to `output`.
+    fn append_all(
+        &self,
+        indices: std::ops::Range<usize>,
+        output: &mut Vec<RasterTriangle>,
+        budget: &mut PreparationBudget,
+    ) -> Result<(), ThreeDError> {
+        for index in indices {
+            self.append(index, output, budget)?;
+        }
+        Ok(())
+    }
+}
+
+/// A surface with fewer faces than this compiles them on the calling
+/// thread: starting workers would cost more than the faces. A judgment, not
+/// a measured crossover.
+const PARALLEL_SURFACE_FACES: usize = 4096;
+
+/// The fewest faces a surface worker compiles ahead.
+const FACES_PER_WORKER: usize = 1024;
+
+/// Append `surface`'s faces in painter order to `output`, as one thread
+/// appends them. With `threads` above one and at least
+/// [`PARALLEL_SURFACE_FACES`] faces, the calling thread compiles the first
+/// share of them under `budget` while workers compile the others ahead
+/// ([`compile_faces_ahead`]); then each of their rows is charged to `budget`
+/// in order, as the face that made it charged it. A worker that stopped,
+/// at a face that failed or at the end of its share of the rows `budget`
+/// still admitted, leaves the rest to the calling thread from that face, so
+/// every row, every charge and any error are the one-thread compile's.
+fn compile_faces_round(
+    surface: &SurfaceFaces<'_, '_>,
+    output: &mut Vec<RasterTriangle>,
+    budget: &mut PreparationBudget,
+    threads: usize,
+) -> Result<(), ThreeDError> {
+    let count = surface.faces.len();
+    let workers = threads.min(count / FACES_PER_WORKER).min(MAX_DOT_WORKERS);
+    if count < PARALLEL_SURFACE_FACES || workers < 2 {
+        return surface.append_all(0..count, output, budget);
+    }
+    let allowance = budget.remaining_rows::<RasterTriangle>(PreparationRows::RasterTriangles);
+    let per_worker = count.div_ceil(workers);
+    let (first, ahead) = std::thread::scope(|scope| {
+        let handles: Vec<_> = (per_worker..count)
+            .step_by(per_worker)
+            .map(|start| {
+                let faces = start..count.min(start + per_worker);
+                let share = allowance_share(allowance, faces.len(), count);
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, move || compile_faces_ahead(surface, faces, share))
+                    .ok()
+            })
+            .collect();
+        let first = surface.append_all(0..per_worker, output, budget);
+        // A worker that could not start compiled nothing ahead.
+        let ahead: Vec<(Vec<RasterTriangle>, usize)> = handles
+            .into_iter()
+            .map(
+                |handle| match handle.map(std::thread::ScopedJoinHandle::join) {
+                    Some(Ok(done)) => done,
+                    Some(Err(panic)) => std::panic::resume_unwind(panic),
+                    None => (Vec::new(), 0),
+                },
+            )
+            .collect();
+        (first, ahead)
+    });
+    let rows_ahead = ahead.iter().map(|(rows, _)| rows.len()).sum();
+    #[cfg(test)]
+    FACE_ROUNDS.with_borrow_mut(|rounds| {
+        let done: usize = ahead.iter().map(|&(_, done)| done).sum();
+        rounds.push((allowance, rows_ahead, done == count - per_worker));
+    });
+    first?;
+    // Room for every row ahead at once. Each row is still admitted as one
+    // thread admits it; without the room, each row grows the rows as one
+    // thread grows them.
+    let room = output.try_reserve(rows_ahead).is_ok();
+    let mut next = per_worker;
+    for (rows, done) in ahead {
+        for row in rows {
+            if room {
+                budget.charge_rows::<RasterTriangle>(PreparationRows::RasterTriangles, 1)?;
+            } else {
+                budget.reserve_rows(output, PreparationRows::RasterTriangles, 1)?;
+            }
+            output.push(row);
+        }
+        let end = count.min(next + per_worker);
+        next += done;
+        if next < end {
+            return surface.append_all(next..count, output, budget);
+        }
+    }
+    Ok(())
+}
+
+/// Compile `faces` of `surface` in order, ahead of admission, under a
+/// private budget of `share` raster-triangle rows, and stop before the
+/// first face that fails, whose rows are taken back out. Returns the rows
+/// and how many faces made them.
+fn compile_faces_ahead(
+    surface: &SurfaceFaces<'_, '_>,
+    faces: std::ops::Range<usize>,
+    share: usize,
+) -> (Vec<RasterTriangle>, usize) {
+    let rows = u64::try_from(share).unwrap_or(u64::MAX);
+    let row_bytes = u64::try_from(std::mem::size_of::<RasterTriangle>()).unwrap_or(u64::MAX);
+    let mut budget = PreparationBudget::new(ThreeDPreparationLimits {
+        max_raster_triangles: rows,
+        max_working_bytes: rows.saturating_mul(row_bytes),
+        ..ThreeDPreparationLimits::default()
+    });
+    let mut output = Vec::new();
+    let mut done = 0;
+    for index in faces {
+        let start = output.len();
+        if surface.append(index, &mut output, &mut budget).is_err() {
+            output.truncate(start);
+            break;
+        }
+        done += 1;
+    }
+    (output, done)
 }
 
 // Keep the camera-dependent order out of the immutable world mesh. Its
@@ -4000,8 +4175,9 @@ const MAX_DOT_WORKERS: usize = 64;
 
 /// Compile `draws` in painter order onto `compiled`, whose slots `budget` has
 /// already admitted. With `threads` above one, long runs of dots are compiled
-/// ahead on worker threads ([`compile_dot_round`]); every draw, every charge
-/// and any error are the sequential compile's.
+/// ahead on worker threads ([`compile_dot_round`]), and so are the faces of a
+/// surface with many ([`compile_faces_round`]); every draw, every charge and
+/// any error are the sequential compile's.
 fn compile_draws<'a>(
     camera: &'a Camera,
     draws: &[ThreeDDraw<'a>],
@@ -4037,14 +4213,12 @@ fn compile_draws<'a>(
         }
         let end = index + run.max(1);
         for &draw in &draws[index..end] {
-            compiled.push(compile_draw(
-                camera,
-                &projection,
-                location,
-                draw,
-                budget,
-                clouds,
-            )?);
+            compiled.push(match draw {
+                ThreeDDraw::Surface(surface) if threads > 1 => {
+                    compile_surface_on(camera, &projection, surface, budget, threads)?
+                }
+                draw => compile_draw(camera, &projection, location, draw, budget, clouds)?,
+            });
         }
         index = end;
     }
@@ -4377,6 +4551,15 @@ fn slot_triangles(slot: &CompiledDraw<'_>) -> usize {
 #[cfg(test)]
 thread_local! {
     static DOT_ROUNDS: std::cell::RefCell<Vec<(usize, usize, usize, usize)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+// Test record of every surface round on this thread, as for the dots:
+// (allowance, rows compiled ahead, whether every worker compiled all its
+// faces).
+#[cfg(test)]
+thread_local! {
+    static FACE_ROUNDS: std::cell::RefCell<Vec<(usize, usize, bool)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -10712,6 +10895,217 @@ mod tests {
             mixed > 0 && passed > mixed && failed > 0 && limited > 0,
             "passed {passed} ({mixed} not skewed), failed {failed}, over a limit {limited}"
         );
+    }
+
+    /// A wavy grid of `faces` triangles, quads of two (the last perhaps
+    /// one), over x in -12..12 and y in -7..7, beyond the screen's edges,
+    /// each vertex its own colour, normal and depth; with `toward_eye`, its
+    /// right edge bent through the eye, so the near plane cuts its faces
+    /// there and drops those behind it.
+    fn random_grid(
+        unit: &mut impl FnMut() -> f64,
+        eye: Vec3,
+        faces: usize,
+        toward_eye: bool,
+    ) -> SurfaceMesh {
+        let columns = 64_usize;
+        let rows = faces.div_ceil(2 * columns);
+        let mut vertices = Vec::new();
+        for row in 0..=rows {
+            for column in 0..=columns {
+                let across = column as f64 / columns as f64;
+                let flat = [
+                    24.0 * across - 12.0,
+                    14.0 * row as f64 / rows as f64 - 7.0,
+                    2.0 * unit() - 1.0,
+                ];
+                let bend = if toward_eye {
+                    1.1 * across.powi(4)
+                } else {
+                    0.0
+                };
+                let point =
+                    std::array::from_fn(|axis| flat[axis] * (1.0 - bend) + eye[axis] * bend);
+                let tint = LinearRgba {
+                    r: unit(),
+                    g: unit(),
+                    b: unit(),
+                    a: 0.3 + 0.7 * unit(),
+                };
+                vertices.push(vertex(point, [unit() - 0.5, unit() - 0.5, 1.0], tint));
+            }
+        }
+        let at = |row: usize, column: usize| {
+            u32::try_from(row * (columns + 1) + column).expect("a vertex index")
+        };
+        let mut indices = Vec::new();
+        for row in 0..rows {
+            for column in 0..columns {
+                indices.extend([at(row, column), at(row, column + 1), at(row + 1, column)]);
+                indices.extend([
+                    at(row + 1, column),
+                    at(row, column + 1),
+                    at(row + 1, column + 1),
+                ]);
+            }
+        }
+        indices.truncate(3 * faces);
+        SurfaceMesh::new(vertices, indices).expect("mesh")
+    }
+
+    #[test]
+    fn surface_faces_compiled_on_threads_are_the_sequential_compile_bit_for_bit() {
+        // A surface with many faces has them compiled ahead on worker
+        // threads and their rows admitted in painter order
+        // (compile_faces_round). Whatever the threads, the compile must be
+        // the sequential one's: every row bit for bit, every shader, bound
+        // and depth test, every counter of the budget, or the same error;
+        // and the job built on it the same bins and accounting. Random
+        // grids, of faces just under and at PARALLEL_SURFACE_FACES and
+        // more, half sorted to the camera, cross the screen's edges; two in
+        // three bend through the eye, where the near plane cuts and drops
+        // their faces, and one in three is cut by a user plane, so a face
+        // makes no row, one or several. The limits are ample, exact, run out
+        // in the calling thread's share, in a worker's and at the last row,
+        // and the same for working bytes. Every round must hold no more rows
+        // ahead than the limits still admitted when it started.
+        let mut camera = camera();
+        camera
+            .frame_mut()
+            .set_euler_angles(Some(0.3), Some(0.9), Some(-0.2))
+            .expect("finite angles");
+        let eye = camera.location();
+        let lead = full_triangle(-1.0, color("#336699", 1.0));
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let row_bytes = std::mem::size_of::<RasterTriangle>() as u64;
+        let (mut rounds, mut stopped, mut passed, mut failed) = (0, 0, 0, 0);
+        let (mut culled, mut split) = (false, false);
+        for case in 0..6_usize {
+            let faces = [
+                PARALLEL_SURFACE_FACES - 1,
+                PARALLEL_SURFACE_FACES,
+                9_000,
+                20_000,
+                12_345,
+                7_001,
+            ][case];
+            let mut mesh = random_grid(&mut unit, eye, faces, case % 3 != 0);
+            if case % 2 == 0 {
+                mesh = mesh.always_sort_to_camera();
+            }
+            let mut surface = SurfaceDraw::new(&mesh);
+            surface.shading = [unit(), unit(), unit()];
+            if case % 3 == 1 {
+                surface.clip_planes[1] = [0.3, -1.0, 0.2, 1.5];
+            }
+            let draws = [
+                ThreeDDraw::Surface(SurfaceDraw::new(&lead)),
+                ThreeDDraw::Surface(surface),
+            ];
+            let ample = ThreeDPreparationLimits::default();
+            let (clean, clean_budget) =
+                sequential_compile(&camera, &draws, ample).expect("clean grid compiles");
+            let total = clean_budget.raster_triangles;
+            let before = slot_triangles(&clean[0]) as u64;
+            let rows = total - before;
+            culled |= rows < faces as u64;
+            // A face the clipper cuts can make several rows.
+            let projection = camera.projection();
+            split |= mesh.indices.as_chunks::<3>().0.iter().any(|face| {
+                let world = face.map(|vertex| WorldVertex {
+                    attributes: Attributes {
+                        world: mesh.vertices[vertex as usize].point,
+                        normal: [0.0, 0.0, 1.0],
+                        color: [0.0; 4],
+                        uv: [0.0; 2],
+                        opacity: 1.0,
+                    },
+                });
+                matches!(
+                    unclipped(&projection, &world, 0.0, surface.clip_planes),
+                    Err(Clipper::Needed)
+                )
+            });
+            let bytes = clean_budget.working_bytes;
+            drop(clean);
+            let triangles = |max_raster_triangles| ThreeDPreparationLimits {
+                max_raster_triangles,
+                ..ample
+            };
+            let working = |max_working_bytes| ThreeDPreparationLimits {
+                max_working_bytes,
+                ..ample
+            };
+            let variants = [
+                ample,
+                triangles(total),
+                triangles(before + rows / 20),
+                triangles(before + rows / 2),
+                triangles(total - 1),
+                working(bytes),
+                working(bytes - rows / 3 * row_bytes),
+            ];
+            for limits in variants {
+                let oracle = compile_outcome(sequential_compile(&camera, &draws, limits));
+                if oracle.is_ok() {
+                    passed += 1;
+                } else {
+                    failed += 1;
+                }
+                for threads in [2, 3, 8, 64] {
+                    FACE_ROUNDS.with_borrow_mut(Vec::clear);
+                    let outcome =
+                        compile_outcome(threaded_compile(&camera, &draws, limits, threads));
+                    assert!(
+                        outcome == oracle,
+                        "case {case}, threads {threads}, limits {limits:?}: {:?} vs {:?}",
+                        outcome
+                            .as_ref()
+                            .map(|(bits, _, budget)| (bits.len(), budget)),
+                        oracle
+                            .as_ref()
+                            .map(|(bits, _, budget)| (bits.len(), budget)),
+                    );
+                    let records = FACE_ROUNDS.with_borrow_mut(std::mem::take);
+                    if faces < PARALLEL_SURFACE_FACES {
+                        assert!(records.is_empty(), "case {case}: {records:?}");
+                    }
+                    for &(allowance, ahead, complete) in &records {
+                        assert!(ahead <= allowance, "case {case}: {records:?}");
+                        rounds += 1;
+                        stopped += usize::from(!complete);
+                    }
+                }
+                if limits == ample {
+                    let threaded =
+                        ThreeDJob::new_with_threads(&camera, &draws, Tiling::default(), limits, 8)
+                            .expect("threaded job");
+                    let sequential =
+                        ThreeDJob::new_with_limits(&camera, &draws, Tiling::default(), limits)
+                            .expect("sequential job");
+                    assert_eq!(
+                        compiled_record(&threaded.draws),
+                        compiled_record(&sequential.draws)
+                    );
+                    assert_eq!(threaded.preparation_bytes(), sequential.preparation_bytes());
+                    assert_eq!(
+                        format!("{:?}", threaded.triangle_bins),
+                        format!("{:?}", sequential.triangle_bins)
+                    );
+                }
+            }
+        }
+        assert!(
+            rounds > 0 && stopped > 0 && culled && split,
+            "rounds {rounds}, stopped {stopped}, faces culled {culled}, split {split}"
+        );
+        assert!(passed > 0 && failed > 0, "passed {passed}, failed {failed}");
     }
 
     #[test]
