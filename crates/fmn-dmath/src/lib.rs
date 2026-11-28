@@ -47,7 +47,7 @@ mod rem_pio2;
 mod trig;
 
 pub use cbrt::{cbrt, cbrt_slice};
-pub use exp_log::{exp, exp_slice, expm1, expm1_slice, ln, ln_slice, log2, log2_slice};
+pub use exp_log::{exp, exp_slice, expm1, expm1_slice, ln, ln_slice, log2, log2_slice, scalbn};
 pub use hyper::{cosh, cosh_slice, sinh, sinh_slice, tanh, tanh_slice};
 pub use inverse_trig::{acos, asin, atan, atan2};
 pub use pow::{pow, powi};

@@ -5,103 +5,134 @@ use std::collections::{BTreeMap, btree_map::Entry};
 use std::ops::Range;
 
 use super::{ObjCorner, ObjError, ObjLimits, ObjMesh, Vec3, cross, sub};
+use fmn_dmath::scalbn;
 
-/// An area vector in units of `scale²`. Comparing scales before multiplying
-/// keeps finite extreme coordinates and very small meshes out of overflow.
+/// A signed binary64 significand with a wider exponent. OBJ source axes can
+/// have unrelated units: even for finite vertices a cross-product term may
+/// range from 2^-2148 to above 2^2048. Keep independent exponents until the
+/// contributions to each normal component have been accumulated.
 #[derive(Clone, Copy, Default)]
-struct Area {
-    scale: f64,
-    vector: Vec3,
+struct Scaled {
+    significand: f64,
+    exponent: i32,
 }
+
+impl Scaled {
+    fn new(value: f64, exponent: i32) -> Self {
+        if value == 0.0 {
+            return Self::default();
+        }
+        let bits = value.abs().to_bits();
+        let field = (bits >> 52) as i32;
+        let shift = if field == 0 {
+            63 - bits.leading_zeros() as i32 - 1074
+        } else {
+            field - 1023
+        };
+        Self {
+            significand: scalbn(value, -shift),
+            exponent: exponent + shift,
+        }
+    }
+
+    fn difference(point: f64, origin: f64) -> Self {
+        let delta = point - origin;
+        if delta.is_finite() {
+            Self::new(delta, 0)
+        } else {
+            // Only this coordinate needs the extra exponent. Halving the
+            // entire point could erase a subnormal on an independent axis.
+            Self::new(point * 0.5 - origin * 0.5, 1)
+        }
+    }
+
+    fn product(self, other: Self) -> Self {
+        Self::new(
+            self.significand * other.significand,
+            self.exponent + other.exponent,
+        )
+    }
+
+    fn add(self, other: Self) -> Self {
+        if self.significand == 0.0 {
+            return other;
+        }
+        if other.significand == 0.0 {
+            return self;
+        }
+        let exponent = self.exponent.max(other.exponent);
+        Self::new(self.at(exponent) + other.at(exponent), exponent)
+    }
+
+    fn at(self, exponent: i32) -> f64 {
+        scalbn(self.significand, self.exponent - exponent)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Area([Scaled; 3]);
 
 impl Area {
     fn face(mesh: &ObjMesh, corners: &[ObjCorner]) -> Self {
         let origin = mesh.vertices[corners[0].vertex];
-        let translated = corners.iter().all(|corner| {
-            sub(mesh.vertices[corner.vertex], origin)
-                .iter()
-                .all(|value| value.is_finite())
-        });
-        let raw = |corner: &ObjCorner| {
-            let point = mesh.vertices[corner.vertex];
-            if translated {
-                sub(point, origin)
-            } else {
-                point
-            }
-        };
-        let largest = corners
-            .iter()
-            .flat_map(raw)
-            .map(f64::abs)
-            .fold(0.0, f64::max);
-        if largest == 0.0 {
-            return Self::default();
+        let mut area = Self::default();
+        let mut previous = mesh.vertices[corners[1].vertex];
+        for corner in &corners[2..] {
+            let next = mesh.vertices[corner.vertex];
+            area.add(Self::triangle(origin, previous, next));
+            previous = next;
         }
-        // Conditioning by an arbitrary maximum independently rounds each
-        // component. An exactly collinear face can then acquire a tiny area;
-        // at a large source scale that residue overwhelms real neighboring
-        // faces during smoothing. A power-of-two divisor changes only the
-        // exponent of each representable ratio, preserving exact collinearity.
-        // Include subnormal source units without forming an overflowing
-        // reciprocal. The largest conditioned coordinate is in [1, 2).
-        let bits = largest.to_bits();
-        let exponent_bits = bits & (0x7ff_u64 << 52);
-        let scale = f64::from_bits(if exponent_bits == 0 {
-            1_u64 << (63 - bits.leading_zeros())
-        } else {
-            exponent_bits
-        });
-        let point = |corner: &ObjCorner| {
-            let value = raw(corner).map(|value| value / scale);
-            if translated {
-                value
-            } else {
-                sub(value, origin.map(|value| value / scale))
-            }
-        };
-        let mut vector = [0.0; 3];
-        for index in 0..corners.len() {
-            let area = cross(
-                point(&corners[index]),
-                point(&corners[(index + 1) % corners.len()]),
-            );
-            for axis in 0..3 {
-                vector[axis] += area[axis];
-            }
+        area
+    }
+
+    fn triangle(origin: Vec3, previous: Vec3, next: Vec3) -> Self {
+        let a = sub(previous, origin);
+        let b = sub(next, origin);
+        // Within this interval the products and their differences have room
+        // for a full significand, even after near cancellation. Keep the
+        // usual mesh import on plain binary64 cross products.
+        const LOW: f64 = f64::from_bits((1023 - 450) << 52);
+        const HIGH: f64 = f64::from_bits((1023 + 450) << 52);
+        if a.into_iter()
+            .chain(b)
+            .all(|value| value == 0.0 || (LOW..=HIGH).contains(&value.abs()))
+        {
+            return Self(cross(a, b).map(|value| Scaled::new(value, 0)));
         }
-        Self { scale, vector }
+        let edge = |point: Vec3| {
+            std::array::from_fn::<_, 3, _>(|i| Scaled::difference(point[i], origin[i]))
+        };
+        let a = edge(previous);
+        let b = edge(next);
+        Self(std::array::from_fn(|i| {
+            let j = (i + 1) % 3;
+            let k = (i + 2) % 3;
+            let positive = a[j].product(b[k]);
+            let mut negative = a[k].product(b[j]);
+            negative.significand = -negative.significand;
+            positive.add(negative)
+        }))
     }
 
     fn add(&mut self, area: Self) {
-        // A large collinear face has a scale but no area. Letting its scale
-        // rescale an existing contribution can erase a valid small face.
-        if area.vector == [0.0; 3] {
-            return;
-        }
-        // Exact cancellation leaves no area to rescale either. Restart from
-        // the next real contribution, even if its geometry is much smaller.
-        if self.vector == [0.0; 3] {
-            *self = area;
-            return;
-        }
-        if self.scale < area.scale {
-            let factor = self.scale / area.scale;
-            self.vector = self.vector.map(|value| value * factor * factor);
-            self.scale = area.scale;
-        }
-        let factor = area.scale / self.scale;
-        for axis in 0..3 {
-            self.vector[axis] += area.vector[axis] * factor * factor;
+        for (sum, term) in self.0.iter_mut().zip(area.0) {
+            *sum = sum.add(term);
         }
     }
 
     fn normal(self) -> Vec3 {
-        let largest = self.vector.into_iter().map(f64::abs).fold(0.0, f64::max);
-        if largest == 0.0 {
+        let Some(exponent) = self
+            .0
+            .iter()
+            .filter(|c| c.significand != 0.0)
+            .map(|c| c.exponent)
+            .max()
+        else {
             return [0.0; 3];
-        }
-        let bounded = self.vector.map(|value| value / largest);
+        };
+        let vector = self.0.map(|c| c.at(exponent));
+        let largest = vector.into_iter().map(f64::abs).fold(0.0, f64::max);
+        let bounded = vector.map(|value| value / largest);
         let length = bounded
             .iter()
             .map(|value| value * value)

@@ -87,7 +87,8 @@ const TWOM969: f64 = f64::from_bits(0x0360_0000_0000_0000);
 ///
 /// Overflow saturates to ±inf, underflow to ±0, denormal outputs are
 /// produced by one final (rounding) multiply.
-pub(crate) fn scalbn(x: f64, n: i32) -> f64 {
+#[must_use]
+pub fn scalbn(x: f64, n: i32) -> f64 {
     let mut y = x;
     let mut n = n;
     if n > 1023 {

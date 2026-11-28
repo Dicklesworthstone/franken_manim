@@ -193,6 +193,45 @@ fn finite_extreme_scales_generate_finite_consistent_normals() {
 }
 
 #[test]
+fn thin_triangles_and_balanced_neighbors_keep_their_true_smoothing_weights() {
+    // Both source faces span exactly one square unit of doubled area. A
+    // single length divisor per face rounds the thin triangle's Y edge to
+    // zero, visibly changing the shared normal of the ordinary YZ triangle.
+    let long = 2.0_f64.powi(700);
+    let short = 2.0_f64.powi(-700);
+    let vertices = format!("v 0 0 0\nv {long:e} 0 0\nv 0 {short:e} 0\nv 0 1 0\nv 0 0 1\n");
+    for (thin, balanced, sign) in [("1 2 3", "1 4 5", 1.0), ("1 3 2", "1 5 4", -1.0)] {
+        let component = sign * 0.5_f64.sqrt();
+        for (first, second) in [(thin, balanced), (balanced, thin)] {
+            let source = format!("{vertices}s 1\nf {first}\nf {second}\n");
+            let mesh = ObjMesh::parse(source.as_bytes()).unwrap();
+            for (i, face) in [first, second].iter().enumerate() {
+                let normal = if *face == thin {
+                    [0.0, 0.0, sign]
+                } else {
+                    [sign, 0.0, 0.0]
+                };
+                near(mesh.face_normal(i), normal);
+                near(mesh.corner_normal(i, 1), normal);
+                near(mesh.corner_normal(i, 0), [component, 0.0, component]);
+            }
+        }
+    }
+}
+
+#[test]
+fn overflowing_edge_subtraction_preserves_tiny_transverse_axes() {
+    // The X subtraction overflows, while its product with either transverse
+    // coordinate is ordinary. The true face direction is (0, -1, 1).
+    let source = b"v -1e308 0 0\nv 1e308 0 0\nv 0 1e-308 1e-308\ns on\nf 1 2 3\n";
+    let mesh = ObjMesh::parse(source).unwrap();
+    let component = 0.5_f64.sqrt();
+    let expected = [0.0, -component, component];
+    near(mesh.face_normal(0), expected);
+    near(mesh.normals[mesh.triangles[0][0].normal.unwrap()], expected);
+}
+
+#[test]
 fn degenerate_and_cancelling_faces_keep_defined_face_fallbacks() {
     let mesh =
         ObjMesh::parse(b"v 0 0 0\nv 1 0 0\nv 0 1 0\ns 1\nf 1 2 3\nf 1 3 2\nf 1 1 1\n").unwrap();
