@@ -29,7 +29,7 @@
 //! | Units `px pt pc mm cm in %` (+ unitless)           | accepted (`em`/`ex` are outside the subset → [`SvgError::Malformed`]) |
 //! | `transform`: matrix/translate/scale/rotate/skewX/skewY | accepted, composed in document order |
 //! | Presentation attributes + the `style` attribute    | accepted for the cascaded subset below |
-//! | Embedded `style` sheets; type, `*`, `.class`, `#id`, compound selectors and comma lists | accepted, with specificity, source order and `!important` |
+//! | Embedded `style` sheets; type, `*`, `.class`, `#id`, compound, child and descendant selectors and comma lists | accepted, with specificity, source order and `!important` |
 //! | `fill`, `stroke`: `none`, hex, `rgb[a()]`, named colors, `currentColor`, `transparent` (→ alpha 0) | accepted |
 //! | `fill-opacity`, `stroke-opacity`, `opacity` (multiplied down groups — a documented flattening of group-opacity compositing) | accepted |
 //! | `fill-rule` (nonzero/evenodd), stroke cap/join/miterlimit, dasharray/dashoffset | accepted |
@@ -41,7 +41,7 @@
 //! | `pattern`/`hatch`, and `url(#…)` resolving to one  | **rejected** — `"pattern"` |
 //! | `filter` attributes and filter primitives          | **rejected** — `"filter"` |
 //! | `marker*` attributes and `marker` elements         | **rejected** — `"marker"` |
-//! | CSS combinators, attribute/pseudo selectors, escapes, at-rules, conditional media, external stylesheets | **rejected** — [`SvgError::UnsupportedFeature`] naming the CSS feature |
+//! | CSS sibling combinators, attribute/pseudo selectors, escapes, at-rules, conditional media, external stylesheets | **rejected** — [`SvgError::UnsupportedFeature`] naming the CSS feature |
 //! | `text`/`tspan`/`textPath`, `image`, `foreignObject`, `script`, `animate*`/`set`/`mpath`, `switch`, `view`, fonts, audio/video, and any other element | **rejected** — [`SvgError::UnsupportedFeature`] naming the element |
 //! | `title`, `desc`, `metadata`                        | ignored (non-rendering metadata) |
 //! | XML comments, non-stylesheet processing instructions, `xmlns*` attributes | ignored; style text accepts CDATA and predefined/numeric entities |
@@ -320,7 +320,7 @@ pub struct SvgLimits {
     pub max_use_expansions: usize,
     /// Maximum element count. Default `1 << 16`.
     pub max_elements: usize,
-    /// Maximum selectors across all embedded CSS rule lists. Default 4096.
+    /// Maximum compound selectors across all embedded CSS rule lists. Default 4096.
     pub max_css_rules: usize,
     /// Maximum CSS matching/declaration work, charged conservatively for
     /// compared bytes and visited declarations, including `use` expansions.
@@ -1600,9 +1600,7 @@ const PRESENTATION_PROPERTIES: &[&str] = &[
 
 // ------------------------------------------------------------- embedded CSS
 
-/// CSS is resolved here, before geometry or native record allocation. The
-/// accepted selectors have no ancestor dependence, so a `use` instance matches
-/// its original element's type/id/classes and inherits from its instance host.
+/// CSS is resolved before geometry or native record allocation.
 #[derive(Debug, Default)]
 struct StyleSheet {
     rules: Vec<CssRule>,
@@ -1617,10 +1615,17 @@ struct CssRule {
 
 #[derive(Debug)]
 struct CssSelector {
+    steps: Vec<CssCompound>,
+    specificity: [usize; 4],
+}
+
+#[derive(Debug)]
+struct CssCompound {
+    /// True when joined to the preceding compound by a direct-child combinator.
+    direct_child: bool,
     tag: Option<String>,
     ids: Vec<String>,
     classes: Vec<String>,
-    specificity: [usize; 4],
     bytes: usize,
 }
 
@@ -1786,60 +1791,125 @@ fn css_skip_trivia(mut text: &str, line: usize) -> Result<&str, SvgError> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CssSubject<'a> {
+    tag: &'a str,
+    id: Option<&'a str>,
+    classes: &'a str,
+}
+
 impl CssSelector {
-    fn parse(text: &str, line: usize) -> Result<Self, SvgError> {
+    fn parse(text: &str, line: usize, count: &mut usize, limit: usize) -> Result<Self, SvgError> {
         let mut rest = css_skip_trivia(css_trim(text), line)?;
         if rest.is_empty() {
             return Err(malformed(line, "empty CSS selector"));
         }
-        let mut selector = Self {
-            tag: None,
-            ids: Vec::new(),
-            classes: Vec::new(),
-            specificity: [0; 4],
-            bytes: rest.len(),
-        };
-        if let Some(tail) = rest.strip_prefix('*') {
-            rest = tail;
-        } else if !rest.starts_with(['.', '#']) {
-            let end = css_identifier_end(rest, line)?;
-            selector.tag = Some(rest[..end].to_owned());
-            selector.specificity[3] = 1;
-            rest = &rest[end..];
-        }
-        while !rest.is_empty() {
-            rest = css_skip_comments(rest, line)?;
-            // Whitespace is admitted only after the complete selector. A real
-            // descendant combinator remains outside this selector grammar.
-            if css_skip_trivia(rest, line)?.is_empty() {
+        let mut steps = Vec::new();
+        let mut specificity = [0; 4];
+        let mut direct_child = false;
+        loop {
+            if *count >= limit {
+                return Err(SvgError::TooManyCssRules { limit });
+            }
+            *count += 1;
+            let start_len = rest.len();
+            let mut compound = CssCompound {
+                direct_child,
+                tag: None,
+                ids: Vec::new(),
+                classes: Vec::new(),
+                bytes: 0,
+            };
+            if let Some(tail) = rest.strip_prefix('*') {
+                rest = tail;
+            } else if !rest.starts_with(['.', '#']) {
+                let end = css_identifier_end(rest, line)?;
+                compound.tag = Some(rest[..end].to_owned());
+                specificity[3] += 1;
+                rest = &rest[end..];
+            }
+            loop {
+                rest = css_skip_comments(rest, line)?;
+                let (is_id, tail) = match rest.as_bytes().first() {
+                    Some(b'#') => (true, &rest[1..]),
+                    Some(b'.') => (false, &rest[1..]),
+                    _ => break,
+                };
+                let tail = css_skip_comments(tail, line)?;
+                let end = css_identifier_end(tail, line)?;
+                if is_id {
+                    compound.ids.push(tail[..end].to_owned());
+                    specificity[1] += 1;
+                } else {
+                    compound.classes.push(tail[..end].to_owned());
+                    specificity[2] += 1;
+                }
+                rest = &tail[end..];
+            }
+            compound.bytes = start_len - rest.len();
+            steps.push(compound);
+            let tail = css_skip_trivia(rest, line)?;
+            if tail.is_empty() {
                 break;
             }
-            let (is_id, tail) = match rest.as_bytes()[0] {
-                b'#' => (true, &rest[1..]),
-                b'.' => (false, &rest[1..]),
-                _ => return Err(unsupported(line, "CSS selector")),
-            };
-            let tail = css_skip_comments(tail, line)?;
-            let end = css_identifier_end(tail, line)?;
-            if is_id {
-                selector.ids.push(tail[..end].to_owned());
-                selector.specificity[1] += 1;
+            if let Some(after) = tail.strip_prefix('>') {
+                direct_child = true;
+                rest = css_skip_trivia(after, line)?;
+            } else if tail.len() < rest.len() {
+                direct_child = false;
+                rest = tail;
             } else {
-                selector.classes.push(tail[..end].to_owned());
-                selector.specificity[2] += 1;
+                return Err(unsupported(line, "CSS selector"));
             }
-            rest = &tail[end..];
         }
-        Ok(selector)
+        Ok(Self { steps, specificity })
     }
 
-    fn matches(
-        &self,
-        tag: &str,
-        id: Option<&str>,
-        classes: &str,
-        work: &mut CssWork,
-    ) -> Result<bool, SvgError> {
+    fn matches(&self, path: &[CssSubject<'_>], work: &mut CssWork) -> Result<bool, SvgError> {
+        // Match runs of direct children as units, working up the ancestor path.
+        // For a descendant combinator the nearest *complete* matching run leaves
+        // every possible ancestor available to the remaining selector. This
+        // avoids recursive backtracking when nested groups share a class.
+        let mut steps = self.steps.as_slice();
+        let mut candidates = path;
+        let mut anchored = true;
+        work.charge(steps.len())?;
+        while !steps.is_empty() {
+            let start = steps
+                .iter()
+                .rposition(|step| !step.direct_child)
+                .unwrap_or(0);
+            let (remaining, run) = steps.split_at(start);
+            loop {
+                let Some(end) = candidates.len().checked_sub(run.len()) else {
+                    return Ok(false);
+                };
+                let mut matched = true;
+                for (step, subject) in run.iter().zip(&candidates[end..]).rev() {
+                    if !step.matches(*subject, work)? {
+                        matched = false;
+                        break;
+                    }
+                }
+                if matched {
+                    candidates = &candidates[..end];
+                    break;
+                }
+                if anchored {
+                    return Ok(false);
+                }
+                candidates = &candidates[..candidates.len() - 1];
+            }
+            steps = remaining;
+            anchored = false;
+        }
+        Ok(true)
+    }
+}
+
+impl CssCompound {
+    fn matches(&self, subject: CssSubject<'_>, work: &mut CssWork) -> Result<bool, SvgError> {
+        let CssSubject { tag, id, classes } = subject;
         // Each term may inspect the complete class/id string. Charge that
         // conservative bound before matching, not after attacker-sized scans.
         let text_bytes = tag
@@ -1976,15 +2046,11 @@ impl StyleSheet {
                 let mut selectors = Vec::new();
                 let mut selector_offset = source.len() - rest.len();
                 for text in rest[..open].split(',') {
-                    if self.selector_count >= limits.max_css_rules {
-                        return Err(SvgError::TooManyCssRules {
-                            limit: limits.max_css_rules,
-                        });
-                    }
-                    self.selector_count += 1;
                     selectors.push(CssSelector::parse(
                         &el.style_text[selector_offset..selector_offset + text.len()],
                         el.line,
+                        &mut self.selector_count,
+                        limits.max_css_rules,
                     )?);
                     selector_offset += text.len() + 1;
                 }
@@ -2018,6 +2084,7 @@ impl Style {
         el: &Element,
         vp: Viewport,
         sheet: &StyleSheet,
+        path: &[CssSubject<'_>],
         work: &mut CssWork,
     ) -> Result<(), SvgError> {
         let inline = if let Some(text) = attr(el, "style") {
@@ -2048,17 +2115,10 @@ impl Style {
             }
         }
         if !sheet.rules.is_empty() {
-            let lookup_cost = el.attrs.iter().fold(0usize, |cost, (name, _)| {
-                cost.saturating_add(name.len()).saturating_add(1)
-            });
-            work.charge(lookup_cost.saturating_mul(2))?;
-            let tag = local_name(&el.name);
-            let id = attr(el, "id");
-            let classes = attr(el, "class").unwrap_or("");
             for rule in &sheet.rules {
                 let mut specificity = None;
                 for selector in &rule.selectors {
-                    if selector.matches(tag, id, classes, work)? {
+                    if selector.matches(path, work)? {
                         specificity = specificity.max(Some(selector.specificity));
                     }
                 }
@@ -3051,6 +3111,8 @@ struct Interpreter<'a, 'tree> {
     use_stack: Vec<String>,
     shapes: Vec<SvgShape>,
     stylesheet: StyleSheet,
+    css_path: Vec<CssSubject<'tree>>,
+    css_scope: usize,
     css_work: CssWork,
 }
 
@@ -3068,6 +3130,8 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             use_stack: Vec::new(),
             shapes: Vec::new(),
             stylesheet: StyleSheet::default(),
+            css_path: Vec::new(),
+            css_scope: 0,
             css_work: CssWork::new(limits.max_css_match_work),
         }
     }
@@ -3095,7 +3159,14 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             None => viewbox,
         };
         let mut style = Style::default();
-        style.cascade(root, vp, &self.stylesheet, &mut self.css_work)?;
+        self.push_css_subject(root)?;
+        style.cascade(
+            root,
+            vp,
+            &self.stylesheet,
+            &self.css_path,
+            &mut self.css_work,
+        )?;
         if !style.display_none {
             self.render_children(root, affine, &style, vp)?;
         }
@@ -3171,7 +3242,35 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         Ok(())
     }
 
+    fn push_css_subject(&mut self, el: &'tree Element) -> Result<(), SvgError> {
+        if !self.stylesheet.rules.is_empty() {
+            let lookup_cost = el.attrs.iter().fold(0usize, |cost, (name, _)| {
+                cost.saturating_add(name.len()).saturating_add(1)
+            });
+            self.css_work.charge(lookup_cost.saturating_mul(2))?;
+            self.css_path.push(CssSubject {
+                tag: local_name(&el.name),
+                id: attr(el, "id"),
+                classes: attr(el, "class").unwrap_or(""),
+            });
+        }
+        Ok(())
+    }
+
     fn render_element(
+        &mut self,
+        el: &'tree Element,
+        affine: Affine,
+        parent: &Style,
+        vp: Viewport,
+    ) -> Result<(), SvgError> {
+        self.push_css_subject(el)?;
+        let result = self.render_scoped_element(el, affine, parent, vp);
+        self.css_path.pop();
+        result
+    }
+
+    fn render_scoped_element(
         &mut self,
         el: &'tree Element,
         affine: Affine,
@@ -3186,7 +3285,13 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             return Ok(());
         }
         let mut style = parent.clone();
-        style.cascade(el, vp, &self.stylesheet, &mut self.css_work)?;
+        style.cascade(
+            el,
+            vp,
+            &self.stylesheet,
+            &self.css_path[self.css_scope..],
+            &mut self.css_work,
+        )?;
         if style.display_none {
             return Ok(());
         }
@@ -3409,7 +3514,12 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         let y = opt_length(el, "y", vp, Viewport::y, line)?.unwrap_or(0.0);
         let placed = affine.then(Affine::translate(x, y));
         self.use_stack.push(id.to_owned());
+        // The instance inherits the host style, but selector ancestry starts
+        // at the root of this use-element shadow tree.
+        let old_scope = self.css_scope;
+        self.css_scope = self.css_path.len();
         let result = self.render_element(target, placed, style, vp);
+        self.css_scope = old_scope;
         self.use_stack.pop();
         result
     }

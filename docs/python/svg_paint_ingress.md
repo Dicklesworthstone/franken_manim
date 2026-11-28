@@ -47,8 +47,8 @@ its important rule overrides the ordinary inline green, and paint alpha and
 `fill-opacity` multiply independently.
 
 Supported selectors are element types (`path`), universal (`*`), classes
-(`.panel`), IDs (`#accent`), compounds (`path.panel.hot`, `#accent.hot`), and
-comma-separated lists. Identifiers use unescaped ASCII letters, digits,
+(`.panel`), IDs (`#accent`), compounds (`path.panel.hot`, `#accent.hot`), descendants (`.layer path`),
+direct children (`.layer > path`), and comma-separated lists. Identifiers use unescaped ASCII letters, digits,
 underscores and hyphens with CSS identifier starting rules. Class names match
 complete whitespace-separated words and remain case sensitive. CSS comments,
 CDATA sections and predefined/numeric XML character references are accepted.
@@ -75,12 +75,13 @@ Stylesheets need no retained CSS runtime or new native record fields. The
 resolved colors, opacities, widths, fill rules and dash patterns flow into the
 same native geometry and animation APIs as presentation attributes. `use`
 instances match their original element's type, ID and classes and inherit from
-their instance host.
+their instance host. Selectors can match groups inside the referenced subtree.
+Each instance starts a fresh selector ancestry, including nested uses.
 
 Conditional media, alternate/scoped sheets, external stylesheets and XML
 stylesheet processing instructions are refused. The supported media value is
 unconditional `all` (or an omitted/empty attribute); the supported type is
-`text/css`. At-rules, descendant/child/sibling combinators, attribute selectors,
+`text/css`. At-rules, sibling combinators, attribute selectors,
 pseudo selectors, CSS escapes, variables and unsupported sheet properties have
 named errors. Clipping, masks, filters, markers and paint servers retain their
 named refusals when expressed through CSS as well. Unrelated unknown properties

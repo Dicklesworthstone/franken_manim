@@ -973,10 +973,100 @@ fn css_text_cdata_comments_entities_and_use_instances_keep_token_boundaries() {
 }
 
 #[test]
+fn css_child_and_descendant_rules_match_grouped_artwork() {
+    let document = css_document(
+        r#"<svg><style>
+        #plot .bars > .bar {fill:red}
+        .bar {fill:black}
+        svg/**/ > /**/rect, #miss .bar {fill:blue}
+        .bars .bar {fill:green}
+    </style>
+    <g id="plot"><g class="bars">
+        <rect class="bar" width="1" height="1"/>
+        <g><rect class="bar" width="1" height="1"/></g>
+    </g></g>
+    <g><rect class="bar" width="1" height="1"/></g>
+    <rect width="1" height="1"/>
+    </svg>"#,
+    );
+    let fills: Vec<_> = (0..document.shapes.len())
+        .map(|i| css_fill(&document, i))
+        .collect();
+    assert_eq!(fills, ["#FF0000", "#008000", "#000000", "#0000FF"]);
+}
+
+#[test]
+fn css_descendant_search_keeps_looking_for_a_complete_child_chain() {
+    let document = css_document(
+        r#"<svg><style>
+        .outer > .inner rect {fill:red}
+    </style><g class="outer"><g class="inner"><g class="inner">
+        <rect width="1" height="1"/>
+    </g></g></g></svg>"#,
+    );
+    assert_eq!(css_fill(&document, 0), "#FF0000");
+}
+
+#[test]
+fn css_use_matches_inside_the_instance_and_inherits_from_its_host() {
+    let document = css_document(
+        r##"<svg><style>
+        .sprite > rect {fill:currentColor}
+        .host rect, defs rect, #container rect {fill:red}
+        .host > use {color:blue}
+    </style><defs>
+        <g id="sprite" class="sprite"><rect width="1" height="1"/></g>
+        <g id="container"><use href="#sprite"/></g>
+    </defs>
+    <g class="host"><use href="#container"/><rect width="1" height="1"/></g>
+    </svg>"##,
+    );
+    assert_eq!(document.shapes.len(), 2);
+    assert_eq!(css_fill(&document, 0), "#0000FF");
+    assert_eq!(css_fill(&document, 1), "#FF0000");
+}
+
+#[test]
+fn css_chained_selectors_respect_compound_and_match_work_limits() {
+    let source =
+        b"<svg><style>svg > g rect {fill:red}</style><g><rect width='1' height='1'/></g></svg>";
+    let limits = SvgLimits {
+        max_css_rules: 2,
+        ..Default::default()
+    };
+    assert_eq!(
+        SvgDocument::parse_with_limits(source, &limits),
+        Err(SvgError::TooManyCssRules { limit: 2 })
+    );
+    let limits = SvgLimits {
+        max_css_rules: 3,
+        ..Default::default()
+    };
+    assert!(SvgDocument::parse_with_limits(source, &limits).is_ok());
+
+    let source = format!(
+        "<svg><style>.missing .x rect {{fill:red}}</style>{}<rect width='1' height='1'/>{}</svg>",
+        "<g class='x'>".repeat(16),
+        "</g>".repeat(16)
+    );
+    let limits = SvgLimits {
+        max_css_match_work: 256,
+        ..Default::default()
+    };
+    assert_eq!(
+        SvgDocument::parse_with_limits(source.as_bytes(), &limits),
+        Err(SvgError::TooMuchCssWork { limit: 256 })
+    );
+}
+
+#[test]
 fn css_unsupported_constructs_refuse_by_name_instead_of_mispainting() {
     for (body, feature) in [
-        ("<style>g .x { fill:red }</style>", "CSS selector"),
-        ("<style>g > rect { fill:red }</style>", "CSS selector"),
+        ("<style>g + .x { fill:red }</style>", "CSS selector"),
+        ("<style>g ~ rect { fill:red }</style>", "CSS selector"),
+        ("<style>g > > rect { fill:red }</style>", "CSS selector"),
+        ("<style>g > { fill:red }</style>", "CSS selector"),
+        ("<style>> rect { fill:red }</style>", "CSS selector"),
         ("<style>rect:hover { fill:red }</style>", "CSS selector"),
         ("<style>rect[x] { fill:red }</style>", "CSS selector"),
         ("<style>\u{00a0}rect { fill:red }</style>", "CSS selector"),
