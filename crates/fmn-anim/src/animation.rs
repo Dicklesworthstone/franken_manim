@@ -314,6 +314,36 @@ impl RateFunc {
         }
     }
 
+    /// Check all source-defined rate parameters without executing an authored
+    /// callback or consulting an exact table. This is safe before begin's
+    /// first allocation and catches invalid nested rate wrappers too.
+    fn validate_parameters(&self) -> Result<(), AnimError> {
+        match self {
+            Self::Sampled(values) if values.iter().any(|value| !value.is_finite()) => {
+                Err(AnimError::InvalidPath(
+                    "sampled rate table contains a non-finite value",
+                ))
+            }
+            Self::Squish { inner, a, b } => {
+                if !a.is_finite() || !b.is_finite() {
+                    return Err(AnimError::InvalidPath(
+                        "rate squish bounds must be finite",
+                    ));
+                }
+                inner.validate_parameters()
+            }
+            Self::Scaled { inner, proportion } => {
+                if !proportion.is_finite() {
+                    return Err(AnimError::InvalidPath(
+                        "rate scale proportion must be finite",
+                    ));
+                }
+                inner.validate_parameters()
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// A preparation failure or violated exact-table sampling contract.
     #[must_use]
     pub fn error(&self) -> Option<AnimError> {
@@ -1043,6 +1073,10 @@ pub trait Animation: std::any::Any {
     /// whatever [`Animation::setup`] reports.
     fn begin(&mut self, stage: &mut Stage) -> Result<(), AnimError> {
         check_updater_error(stage)?;
+        // A direct begin must apply the same immutable configuration guard as
+        // the segment driver's preflight. Several setup hooks allocate copies
+        // or outline families; invalid timing must refuse before those effects.
+        validate_animation_config(&self.state().config)?;
         let setup = self.setup(stage);
         check_updater_error(stage)?;
         setup?;
@@ -1343,6 +1377,34 @@ pub(crate) fn check_animation_error<A: Animation + ?Sized>(
         .map_or(Ok(()), Err)
 }
 
+/// Validate constructor data without starting a callback or allocating a
+/// starting copy. A finite duration and lag are required even when frame-native
+/// timing overrides seconds, because sub-alpha still uses the rate pipeline.
+fn validate_animation_config(config: &AnimConfig) -> Result<(), AnimError> {
+    if !config.run_time.is_finite() {
+        return Err(AnimError::InvalidPath("animation run time must be finite"));
+    }
+    if !config.lag_ratio.is_finite() {
+        return Err(AnimError::InvalidPath("animation lag ratio must be finite"));
+    }
+    if !config.final_alpha_value.is_finite() {
+        return Err(AnimError::InvalidPath(
+            "animation final alpha must be finite",
+        ));
+    }
+    if let Some((start, end)) = config.time_span {
+        if !start.is_finite() || !end.is_finite() {
+            return Err(AnimError::InvalidPath(
+                "animation time span bounds must be finite",
+            ));
+        }
+        if end <= start {
+            return Err(AnimError::InvalidTimeSpan { start, end });
+        }
+    }
+    config.rate_func.validate_parameters()
+}
+
 /// The canonical, non-mutating begin checks shared by leaf animations and
 /// composition containers.
 pub(crate) fn validate_begin_state(
@@ -1355,12 +1417,7 @@ pub(crate) fn validate_begin_state(
             return Err(AnimError::StaleHandle(mobject));
         }
     }
-    if let Some((start, end)) = state.config.time_span
-        && end <= start
-    {
-        return Err(AnimError::InvalidTimeSpan { start, end });
-    }
-    Ok(())
+    validate_animation_config(&state.config)
 }
 
 // ------------------------------------------------------- MethodAnimation

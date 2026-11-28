@@ -12,7 +12,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use fmn_anim::{
-    AnimConfig, AnimError, AnimState, Animation, AnimationGroup, MaintainPositionRelativeTo,
+    AnimConfig, AnimError, AnimState, Animation, AnimationGroup, DrawBorderThenFill,
+    MaintainPositionRelativeTo,
     MethodAnimation, MoveAlongPath, RateFunc, RationalFrameClock, fade_transform, play_segment,
     prepare_animation, prepare_animations, replacement_transform, sub_alpha, time_spanned_alpha,
 };
@@ -159,6 +160,76 @@ fn missing_later_exact_rate_keeps_every_lagged_child_at_its_last_good_pose() {
         assert_eq!(stage.snapshot_bytes().unwrap(), before);
         assert_eq!(calls.borrow().len(), calls_before);
     }
+}
+
+#[test]
+fn invalid_animation_parameters_fail_before_outlines_or_starting_copies_exist() {
+    // DrawBorderThenFill's setup allocates an entire outline family. Shared
+    // admission must refuse invalid constructor data before that allocation,
+    // both through validate_begin and through direct Animation::begin.
+    let mut stage = Stage::new();
+    let mob = square(&mut stage);
+    let configs = [
+        AnimConfig { run_time: f64::NAN, ..AnimConfig::default() },
+        AnimConfig { run_time: f64::INFINITY, run_time_frames: Some(3), ..AnimConfig::default() },
+        AnimConfig { lag_ratio: f64::NEG_INFINITY, ..AnimConfig::default() },
+        AnimConfig { final_alpha_value: f64::NAN, ..AnimConfig::default() },
+        AnimConfig { time_span: Some((f64::NAN, 1.0)), ..AnimConfig::default() },
+        AnimConfig { time_span: Some((0.0, f64::INFINITY)), ..AnimConfig::default() },
+        AnimConfig {
+            rate_func: RateFunc::Sampled(std::sync::Arc::from([0.0, f64::NAN, 1.0].as_slice())),
+            ..AnimConfig::default()
+        },
+        AnimConfig {
+            rate_func: RateFunc::Squish {
+                inner: Box::new(RateFunc::linear()),
+                a: f64::INFINITY,
+                b: 1.0,
+            },
+            ..AnimConfig::default()
+        },
+        AnimConfig {
+            rate_func: RateFunc::Scaled {
+                inner: Box::new(RateFunc::linear()),
+                proportion: f64::NAN,
+            },
+            ..AnimConfig::default()
+        },
+        AnimConfig {
+            rate_func: RateFunc::linear()
+                .not_quite_there(1.0)
+                .squish(0.0, 1.0)
+                .not_quite_there(f64::INFINITY),
+            ..AnimConfig::default()
+        },
+    ];
+    for (index, config) in configs.into_iter().enumerate() {
+        let mut animation = DrawBorderThenFill::new(mob).with_config(config);
+        let before = stage.snapshot_bytes().unwrap();
+        assert!(
+            matches!(animation.validate_begin(&stage), Err(AnimError::InvalidPath(_))),
+            "preflight accepted invalid case {index}"
+        );
+        assert!(
+            matches!(animation.begin(&mut stage), Err(AnimError::InvalidPath(_))),
+            "direct begin accepted invalid case {index}"
+        );
+        assert_eq!(stage.snapshot_bytes().unwrap(), before, "case {index}");
+        assert!(animation.outline().is_none(), "case {index}");
+        assert!(animation.state().starting_mobject().is_none(), "case {index}");
+    }
+
+    let mut inverted = DrawBorderThenFill::new(mob).with_config(AnimConfig {
+        time_span: Some((2.0, 1.0)),
+        ..AnimConfig::default()
+    });
+    let before = stage.snapshot_bytes().unwrap();
+    assert!(matches!(
+        inverted.begin(&mut stage),
+        Err(AnimError::InvalidTimeSpan { start: 2.0, end: 1.0 })
+    ));
+    assert_eq!(stage.snapshot_bytes().unwrap(), before);
+    assert!(inverted.outline().is_none());
 }
 
 // ------------------------------------------- pipeline composition properties
