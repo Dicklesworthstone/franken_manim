@@ -452,7 +452,8 @@ fn handle_generations_and_unrooted_parents_do_not_leak_into_picture_identity() {
     let outside = stage.add(Mobject::new());
     stage.attach(outside, child).unwrap();
     let mut snapshot = stage.snapshot();
-    for (generation, slot) in &mut snapshot.slots {
+    for index in 0..snapshot.slots.len() {
+        let (generation, slot) = &mut snapshot.slots[index];
         *generation = 7;
         if let Some(slot) = slot {
             let data = &mut **slot;

@@ -356,6 +356,10 @@ fn project<'a>(
     let mut slots = Vec::new();
     budget.reserve(&mut slots, order.len(), "projected slots")?;
     budget.charge::<[u8; SnapshotEntry::ALLOCATION_BYTES]>(order.len(), "projected metadata")?;
+    budget.charge::<u8>(
+        crate::stage::SnapshotSlots::allocation_bytes(order.len()),
+        "projected snapshot radix pages",
+    )?;
     for &mob in &order {
         let source = input.entry(mob)?;
         let mut children = Vec::new();
@@ -435,7 +439,7 @@ fn project<'a>(
         stage_id: input.stage_id(),
         next_updater_id: 1,
         frame_shape: input.frame_shape(),
-        slots,
+        slots: slots.into(),
         free: crate::stage::ArcVec::new(),
         roots: roots.into(),
     })

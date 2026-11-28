@@ -990,7 +990,7 @@ fn preflight_record_payload(
     budget.charge(needed, "record buffer cells")
 }
 
-fn live_snapshot_entry(slots: &[(u32, Option<SnapshotEntry>)], mob: Mob) -> Option<&SnapshotEntry> {
+fn live_snapshot_entry(slots: &crate::stage::SnapshotSlots, mob: Mob) -> Option<&SnapshotEntry> {
     let (index, generation) = mob.parts();
     let (stored_generation, entry) = slots.get(index as usize)?;
     if *stored_generation != generation {
@@ -1411,6 +1411,10 @@ impl Snapshot {
             std::mem::size_of::<(u32, Option<SnapshotEntry>)>() + SnapshotEntry::ALLOCATION_BYTES,
             "arena slot table",
         )?;
+        budget.charge(
+            crate::stage::SnapshotSlots::allocation_bytes(slot_count),
+            "arena snapshot radix pages",
+        )?;
         let mut slots: Vec<(u32, Option<SnapshotEntry>)> = Vec::new();
         budget.reserve(&mut slots, slot_count, "arena slot table")?;
         let mut manifest = UpdaterManifest::default();
@@ -1752,7 +1756,7 @@ impl Snapshot {
                 fmn_core::constants::FRAME_WIDTH,
                 fmn_core::constants::FRAME_HEIGHT,
             ],
-            slots,
+            slots: slots.into(),
             free: free.into(),
             roots: roots.into(),
         };

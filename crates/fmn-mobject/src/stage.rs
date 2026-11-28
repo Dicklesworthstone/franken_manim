@@ -22,7 +22,7 @@
 
 use std::any::Any;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -40,6 +40,8 @@ use crate::uniforms::Uniforms;
 
 mod frozen_render;
 pub use frozen_render::FrozenRenderState;
+mod snapshot_slots;
+pub(crate) use snapshot_slots::SnapshotSlots;
 
 /// Copy-on-write `Arc`-backed vector that allocates nothing when empty and
 /// clones in O(1) across [`Snapshot`]s and [`FrozenRenderState`]s.
@@ -965,7 +967,7 @@ pub struct Snapshot {
     // The frame of the stage it was taken from: only `materialize` reads it;
     // `restore` keeps the restoring stage's frame.
     pub(crate) frame_shape: [f64; 2],
-    pub(crate) slots: Vec<(u32, Option<SnapshotEntry>)>,
+    pub(crate) slots: SnapshotSlots,
     pub(crate) free: ArcVec<u32>,
     pub(crate) roots: ArcVec<Mob>,
 }
@@ -976,8 +978,8 @@ impl Snapshot {
     /// This is an allocation observation, not a content-equivalence test:
     /// mutable access and live record views can require distinct payloads
     /// even when their values happen to agree. Stale or foreign handles
-    /// return false. The slot tables are still visited on capture; only the
-    /// payloads of untouched entries are retained without copying.
+    /// return false. Capture retains untouched payloads and slot pages
+    /// without visiting those entries again.
     #[must_use]
     pub fn shares_entry_with(&self, other: &Self, mob: Mob) -> bool {
         if self.stage_id != other.stage_id || self.stage_id != mob.stage_id {
@@ -1018,6 +1020,7 @@ impl Snapshot {
             frame_shape: self.frame_shape,
             path_queries: RefCell::default(),
             linear_bounds: RefCell::default(),
+            snapshot_cache: RefCell::default(),
         };
         stage.restore(self);
         stage
@@ -1187,6 +1190,31 @@ pub struct Stage {
     pub(crate) path_queries: RefCell<crate::path_sampling::PathQueryCache>,
     /// Compact, bounded extrema observations; never semantic scene state.
     pub(crate) linear_bounds: RefCell<crate::bbox::LinearBoundsCache>,
+    /// Persistent capture table, independent of mutable arena ownership.
+    /// Only dirty slots and entries with attached views are revisited.
+    snapshot_cache: RefCell<SnapshotCache>,
+}
+
+#[derive(Default)]
+struct SnapshotCache {
+    slots: Option<SnapshotSlots>,
+    dirty: BTreeSet<usize>,
+}
+
+impl SnapshotCache {
+    fn dirty(&mut self, index: usize) {
+        let Some(slots) = &mut self.slots else {
+            // Do not maintain a second arena before its first capture.
+            return;
+        };
+        self.dirty.insert(index);
+        // Release the cache's record ownership before exposing a mutable
+        // entry. Without external snapshots a write must not force CoW;
+        // with them, detaching the radix path preserves their old payload.
+        if slots.get(index).is_some_and(|(_, entry)| entry.is_some()) {
+            slots[index].1 = None;
+        }
+    }
 }
 
 impl Default for Stage {
@@ -1213,6 +1241,7 @@ impl Stage {
             frame_shape: [FRAME_WIDTH, FRAME_HEIGHT],
             path_queries: RefCell::default(),
             linear_bounds: RefCell::default(),
+            snapshot_cache: RefCell::default(),
         }
     }
 
@@ -1363,6 +1392,7 @@ impl Stage {
                 .available_generation(index as usize, self.slots[index as usize].generation)
                 .expect("free slot generation was preflighted");
             self.record_issued_generation(index as usize, generation);
+            self.snapshot_cache.get_mut().dirty(index as usize);
             let slot = &mut self.slots[index as usize];
             slot.generation = generation;
             slot.entry = Some(entry);
@@ -1382,6 +1412,7 @@ impl Stage {
                     generation: RETIRED_GENERATION,
                     entry: None,
                 });
+                self.snapshot_cache.get_mut().dirty(index as usize);
                 self.free.push(index);
                 continue;
             };
@@ -1390,6 +1421,7 @@ impl Stage {
                 generation,
                 entry: Some(entry),
             });
+            self.snapshot_cache.get_mut().dirty(index as usize);
             return Mob {
                 stage_id: self.id,
                 index,
@@ -1422,6 +1454,7 @@ impl Stage {
             return None;
         }
         let entry = slot.entry.as_mut()?;
+        self.snapshot_cache.get_mut().dirty(mob.index as usize);
         *entry.snapshot_cache.get_mut() = None;
         Some(entry)
     }
@@ -1902,6 +1935,9 @@ impl Stage {
             if let Some(entry) = self.get(current) {
                 *entry.family_cache.borrow_mut() = None;
                 *entry.snapshot_cache.borrow_mut() = None;
+                self.snapshot_cache
+                    .borrow_mut()
+                    .dirty(current.index as usize);
                 stack.extend(entry.parents.iter().copied());
             }
         }
@@ -1969,6 +2005,7 @@ impl Stage {
             }
         }
         self.remove_from_scene(mob);
+        self.snapshot_cache.get_mut().dirty(mob.index as usize);
         let slot = &mut self.slots[mob.index as usize];
         slot.entry = None;
         let next_generation =
@@ -2473,6 +2510,7 @@ impl Stage {
         }
         let mut entries = Vec::with_capacity(members.len());
         for old in members {
+            self.snapshot_cache.get_mut().dirty(old.index as usize);
             let slot = &mut self.slots[old.index as usize];
             let mut entry = slot.entry.take().expect("family members are live");
             let next_generation = self.generation_high_water[old.index as usize]
@@ -3403,21 +3441,51 @@ impl Stage {
 
     // ---------------------------------------------------------- snapshots
 
-    /// CoW snapshot of the whole stage. Untouched entries share their complete
-    /// immutable metadata and record storages; entries with live views copy
-    /// eagerly (V5). Capture visits the slot table, but copies payloads only
-    /// for entries touched or viewed since the previous capture.
+    /// CoW snapshot of the whole stage. Untouched entries and radix pages
+    /// share their immutable metadata and record storages. After the first
+    /// capture only touched or viewed slots are read; changing a page copies
+    /// its bounded radix path. Entries with live views copy on every capture
+    /// eagerly (V5), including foreign writes that bypass revision tracking.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
+        let mut cache = self.snapshot_cache.borrow_mut();
+        if cache.slots.is_none() {
+            let mut slots = SnapshotSlots::default();
+            for (index, slot) in self.slots.iter().enumerate() {
+                slots.push((slot.generation, slot.entry.as_ref().map(Entry::snapshot)));
+                if slot
+                    .entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.buffer.live_view_count() != 0)
+                {
+                    cache.dirty.insert(index);
+                }
+            }
+            cache.slots = Some(slots);
+        } else {
+            let SnapshotCache { slots, dirty } = &mut *cache;
+            let slots = slots.as_mut().expect("capture table exists");
+            dirty.retain(|&index| {
+                let slot = &self.slots[index];
+                let captured = (slot.generation, slot.entry.as_ref().map(Entry::snapshot));
+                if index == slots.len() {
+                    slots.push(captured);
+                } else {
+                    slots[index] = captured;
+                }
+                // Attached views can write without get_mut, including NumPy
+                // writes that do not advance the record revision. Retain
+                // these candidates until their final view detaches.
+                slot.entry
+                    .as_ref()
+                    .is_some_and(|entry| entry.buffer.live_view_count() != 0)
+            });
+        }
         Snapshot {
             stage_id: self.id,
             next_updater_id: self.next_updater_id,
             frame_shape: self.frame_shape,
-            slots: self
-                .slots
-                .iter()
-                .map(|slot| (slot.generation, slot.entry.as_ref().map(Entry::snapshot)))
-                .collect(),
+            slots: cache.slots.as_ref().expect("captured table").clone(),
             free: self.free.clone(),
             roots: self.roots.clone(),
         }
@@ -3446,6 +3514,11 @@ impl Stage {
                 + std::mem::size_of::<(u32, Option<SnapshotEntry>)>()
                 + SnapshotEntry::ALLOCATION_BYTES
                 + std::mem::size_of::<u32>(),
+        );
+        // The validation context may detach every page while the retained
+        // snapshot still owns the original radix table.
+        needed = needed.saturating_add(
+            SnapshotSlots::allocation_bytes(slots).saturating_mul(2),
         );
         // Queries may populate one descendant table per live handle. Charge
         // an arena-wide upper bound, including temporary traversal/index
@@ -3542,6 +3615,10 @@ impl Stage {
         self.free = snapshot.free.clone();
         self.roots = snapshot.roots.clone();
         self.next_updater_id = snapshot.next_updater_id;
+        *self.snapshot_cache.get_mut() = SnapshotCache {
+            slots: Some(snapshot.slots.clone()),
+            dirty: BTreeSet::new(),
+        };
         self.touch_topology();
     }
 }
@@ -3729,6 +3806,160 @@ pub use surface_grid::{
     prepare_surface_grid_alignment, surface_sample_is_present, surface_validity,
     with_surface_validity,
 };
+
+#[cfg(test)]
+mod snapshot_capture_tests {
+    use super::*;
+
+    fn uncached_snapshot(stage: &Stage) -> Snapshot {
+        Snapshot {
+            stage_id: stage.id,
+            next_updater_id: stage.next_updater_id,
+            frame_shape: stage.frame_shape,
+            slots: stage
+                .slots
+                .iter()
+                .map(|slot| (slot.generation, slot.entry.as_ref().map(Entry::snapshot)))
+                .collect(),
+            free: stage.free.clone(),
+            roots: stage.roots.clone(),
+        }
+    }
+
+    fn assert_capture_matches_scan(stage: &Stage) -> Snapshot {
+        let capture = stage.snapshot();
+        assert_eq!(
+            capture.to_bytes().unwrap(),
+            uncached_snapshot(stage).to_bytes().unwrap()
+        );
+        capture
+    }
+
+    #[test]
+    fn captures_visit_only_dirty_slots_and_share_untouched_radix_pages() {
+        let mut stage = Stage::new();
+        let members: Vec<_> = (0..1_100)
+            .map(|index| stage.add(Mobject::from_points(&[[f64::from(index), 0.0, 0.0]])))
+            .collect();
+        let first = assert_capture_matches_scan(&stage);
+        let repeated = stage.snapshot();
+        assert!(first.slots.shares_root(&repeated.slots));
+        assert!(stage.snapshot_cache.borrow().dirty.is_empty());
+
+        for &index in &[1, 33, 1_047] {
+            assert!(stage.get_mut(members[index]).unwrap().buffer.write(
+                0,
+                "point",
+                &[9.0, 2.0, 0.0]
+            ));
+        }
+        assert_eq!(stage.snapshot_cache.borrow().dirty.len(), 3);
+        // A capture that revisits even the unchanged Entry::snapshot cache
+        // would panic on this exclusive borrow. This checks the actual work
+        // avoided, independently of elapsed time or allocation observations.
+        let untouched = stage.get(members[100]).unwrap().snapshot_cache.borrow_mut();
+        let changed = stage.snapshot();
+        assert!(stage.snapshot_cache.borrow().dirty.is_empty());
+        assert!(first.slots.node_count() - first.slots.shared_nodes(&changed.slots) <= 9);
+        drop(untouched);
+        assert_eq!(
+            changed.to_bytes().unwrap(),
+            uncached_snapshot(&stage).to_bytes().unwrap()
+        );
+        assert_eq!(
+            first
+                .materialize()
+                .get(members[1])
+                .unwrap()
+                .buffer
+                .read(0, "point")
+                .unwrap(),
+            [1.0, 0.0, 0.0]
+        );
+        stage.restore(&first);
+        let restored = assert_capture_matches_scan(&stage);
+        assert!(first.slots.shares_root(&restored.slots));
+    }
+
+    #[test]
+    fn live_views_keep_capture_slots_dirty_until_they_detach() {
+        for export_before_capture in [false, true] {
+            let mut stage = Stage::new();
+            let members: Vec<_> = (0..65)
+                .map(|_| stage.add(Mobject::from_points(&[[1.0, 0.0, 0.0]])))
+                .collect();
+            if !export_before_capture {
+                drop(stage.snapshot());
+            }
+            let view = stage.get_mut(members[32]).unwrap().buffer.export_view(true);
+            let before = stage.snapshot();
+            let bytes = before.to_bytes().unwrap();
+            assert_eq!(stage.snapshot_cache.borrow().dirty.len(), 1);
+            assert!(view.write_foreign(0, "point", &[7.0, 8.0, 0.0]));
+            let after = assert_capture_matches_scan(&stage);
+            assert_eq!(before.to_bytes().unwrap(), bytes);
+            assert!(!before.shares_entry_with(&after, members[32]));
+            assert!(before.shares_entry_with(&after, members[31]));
+            assert_eq!(stage.snapshot_cache.borrow().dirty.len(), 1);
+            drop(view);
+            let detached = assert_capture_matches_scan(&stage);
+            assert!(stage.snapshot_cache.borrow().dirty.is_empty());
+            assert!(detached.slots.shares_root(&stage.snapshot().slots));
+        }
+    }
+
+    #[test]
+    fn dirty_capture_tracks_family_edits_slot_reuse_moves_and_rollback() {
+        let mut stage = Stage::new();
+        let root = stage.add(Mobject::new());
+        let members: Vec<_> = (0..70).map(|_| stage.add(Mobject::new())).collect();
+        stage.attach(root, members[32]).unwrap();
+        stage.add_to_scene(root).unwrap();
+        assert_eq!(stage.family(root), [root, members[32]]);
+        let before = assert_capture_matches_scan(&stage);
+
+        stage.attach(members[32], members[64]).unwrap();
+        assert_capture_matches_scan(&stage);
+        stage.delete(members[2]).unwrap();
+        let replacement = stage.add(Mobject::new());
+        assert_eq!(replacement.index, members[2].index);
+        assert_ne!(replacement.generation, members[2].generation);
+        assert_capture_matches_scan(&stage);
+
+        let mut target = Stage::new();
+        drop(target.snapshot());
+        let moved = stage.move_into(members[32], &mut target).unwrap();
+        assert_capture_matches_scan(&stage);
+        assert_capture_matches_scan(&target);
+        assert_eq!(target.family(moved).len(), 2);
+
+        stage.restore(&before);
+        assert_capture_matches_scan(&stage);
+        assert_eq!(stage.family(root), [root, members[32]]);
+        assert!(!stage.contains(replacement));
+        stage.delete(members[2]).unwrap();
+        let later = stage.add(Mobject::new());
+        assert_ne!(later, replacement);
+        assert_capture_matches_scan(&stage);
+    }
+
+    #[test]
+    fn capture_cache_alone_never_forces_record_copy_on_write() {
+        let mut stage = Stage::new();
+        let mob = stage.add(Mobject::from_points(&[[1.0, 2.0, 3.0]]));
+        let storage = stage.get(mob).unwrap().buffer.storage_id();
+        drop(stage.snapshot());
+        assert!(
+            stage
+                .get_mut(mob)
+                .unwrap()
+                .buffer
+                .write(0, "point", &[4.0, 5.0, 6.0])
+        );
+        assert_eq!(stage.get(mob).unwrap().buffer.storage_id(), storage);
+        assert_capture_matches_scan(&stage);
+    }
+}
 
 #[cfg(test)]
 mod identity_tests {

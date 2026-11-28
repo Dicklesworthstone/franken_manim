@@ -329,6 +329,7 @@ impl FrozenRenderState {
             frame_shape: self.frame_shape,
             path_queries: RefCell::default(),
             linear_bounds: RefCell::default(),
+            snapshot_cache: RefCell::default(),
         }
     }
 }

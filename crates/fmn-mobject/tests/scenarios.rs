@@ -598,8 +598,8 @@ fn stateful_and_fallible_callbacks_receive_their_post_rollback_identity() {
     assert_ne!(fallible_state, dt);
 }
 
-// Captures still visit the slot table. Unchanged record and entry payloads
-// share storage; only touched entries detach their retained snapshot payload.
+// Unchanged record and entry payloads share storage; only touched entries
+// detach their retained snapshot payload and containing radix pages.
 #[test]
 fn snapshot_payloads_only_detach_for_touched_entries() {
     let mut stage = Stage::new();

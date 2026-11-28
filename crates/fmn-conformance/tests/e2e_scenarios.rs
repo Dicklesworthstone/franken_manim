@@ -13939,6 +13939,179 @@ fn snapshot_handle_safety_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioEr
         .with_counter("snapshot_handle_frozen_branches", branches.len() as u64))
 }
 
+/// Sparse edits across a large arena preserve durable and worker-owned captures.
+fn snapshot_sparse_capture_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    const SLOTS: usize = 1_057;
+    const VISIBLE: [usize; 3] = [0, 512, SLOTS - 1];
+
+    fn fixture() -> Result<(Stage, Vec<Mob>), ScenarioError> {
+        let mut stage = Stage::new();
+        let mut mobs = Vec::with_capacity(SLOTS);
+        for index in 0..SLOTS {
+            let object = if let Some(column) = VISIBLE.iter().position(|&slot| slot == index) {
+                fmn_library::Square::new()
+                    .side_length(0.8)
+                    .color([BLUE_C, TEAL_B, RED_C][column])
+                    .build()
+                    .shifted([3.0 * (column as f64 - 1.0), 0.0, 0.0])
+                    .into()
+            } else {
+                Mobject::from_points(&[[index as f64, 0.0, 0.0]])
+            };
+            mobs.push(stage.add(object));
+        }
+        stage
+            .add_many_to_scene(&VISIBLE.map(|index| mobs[index]))
+            .map_err(|error| fail(format!("admit sparse snapshot scene: {error}")))?;
+        Ok((stage, mobs))
+    }
+
+    fn move_geometry(stage: &mut Stage, mobs: &[Mob]) {
+        stage.shift(mobs[0], [0.5, 0.75, 0.0]);
+        stage.shift(mobs[256], [1.0, 2.0, 3.0]);
+    }
+
+    fn replace_last(stage: &mut Stage, mobs: &[Mob]) -> Result<Mob, ScenarioError> {
+        stage
+            .delete(mobs[SLOTS - 1])
+            .map_err(|error| fail(format!("delete captured slot: {error}")))?;
+        let replacement = stage.add(
+            Circle::new()
+                .radius(0.6)
+                .color(YELLOW)
+                .build()
+                .shifted([3.0, -1.0, 0.0]),
+        );
+        stage
+            .add_to_scene(replacement)
+            .map_err(|error| fail(format!("admit replacement slot: {error}")))?;
+        Ok(replacement)
+    }
+
+    // A fresh arena executes the edits without intervening snapshots. Its
+    // first capture is independent of the candidate's retained page history.
+    let reference = |phase| -> Result<(Vec<u8>, Vec<u8>), ScenarioError> {
+        let (mut stage, mobs) = fixture()?;
+        if phase >= 1 {
+            move_geometry(&mut stage, &mobs);
+        }
+        let view = (phase >= 2).then(|| {
+            stage
+                .get_mut(mobs[512])
+                .expect("fresh middle slot")
+                .buffer
+                .export_view(true)
+        });
+        if let Some(view) = &view {
+            let y = if phase == 2 { 0.75 } else { 1.25 };
+            if !view.write_foreign(0, "point", &[-0.4, y, 0.0]) {
+                return Err(fail("reference live point write was refused"));
+            }
+        }
+        if phase >= 4 {
+            replace_last(&mut stage, &mobs)?;
+        }
+        Ok((
+            stage
+                .snapshot_bytes()
+                .map_err(|error| fail(format!("fresh snapshot oracle: {error}")))?,
+            render_certified_doc(&stage),
+        ))
+    };
+
+    let (mut stage, mobs) = fixture()?;
+    let initial = stage.snapshot();
+    let mut retained = Vec::new();
+    let mut view = None;
+    let mut replacement = None;
+    for phase in 0..=4 {
+        match phase {
+            1 => move_geometry(&mut stage, &mobs),
+            2 => {
+                view = Some(
+                    stage
+                        .get_mut(mobs[512])
+                        .expect("live middle slot")
+                        .buffer
+                        .export_view(true),
+                );
+            }
+            4 => replacement = Some(replace_last(&mut stage, &mobs)?),
+            _ => {}
+        }
+        if matches!(phase, 2 | 3) {
+            let y = if phase == 2 { 0.75 } else { 1.25 };
+            if !view
+                .as_ref()
+                .expect("attached live point view")
+                .write_foreign(0, "point", &[-0.4, y, 0.0])
+            {
+                return Err(fail("live point write bypassing Stage was refused"));
+            }
+        }
+        let expected = reference(phase)?;
+        let snapshot = stage.snapshot();
+        if snapshot
+            .to_bytes()
+            .map_err(|error| fail(format!("sparse capture encoding: {error}")))?
+            != expected.0
+            || render_certified_doc(&stage) != expected.1
+        {
+            return Err(fail(format!(
+                "sparse capture phase {phase} differs from a fresh arena"
+            )));
+        }
+        retained.push((snapshot, expected));
+    }
+
+    // Restore while the view is still alive: it must detach, and the discarded
+    // replacement must not become another handle to the restored occupant.
+    stage.restore(&initial);
+    if view
+        .as_ref()
+        .expect("held live point view")
+        .is_attached_to(&stage.get(mobs[512]).expect("restored middle slot").buffer)
+        || stage.contains(replacement.expect("replacement was allocated"))
+        || stage
+            .snapshot_bytes()
+            .map_err(|error| fail(format!("restored sparse snapshot: {error}")))?
+            != retained[0].1.0
+    {
+        return Err(fail(
+            "sparse snapshot restore changed view or handle isolation",
+        ));
+    }
+    let mut frame_digests = Vec::new();
+    for (snapshot, (expected_bytes, expected_frame)) in &retained {
+        if snapshot
+            .to_bytes()
+            .map_err(|error| fail(format!("retained sparse snapshot: {error}")))?
+            != *expected_bytes
+        {
+            return Err(fail("later edits changed a retained snapshot"));
+        }
+        let frozen = snapshot.render_state(0.0);
+        let worker_frame = std::thread::spawn(move || render_certified_doc(&frozen.materialize()))
+            .join()
+            .map_err(|_| fail("sparse snapshot render worker panicked"))?;
+        if worker_frame != *expected_frame {
+            return Err(fail("frozen sparse snapshot changed its certified frame"));
+        }
+        frame_digests.extend_from_slice(sha256(&worker_frame).as_bytes());
+    }
+    ctx.event(
+        LogEvent::new("e2e.lifecycle.sparse_snapshot")
+            .field("arena_slots", SLOTS as u64)
+            .field("captures", retained.len() as u64)
+            .field("worker_frames", retained.len() as u64)
+            .field("live_view_detached", true),
+    );
+    Ok(RunOutcome::ok()
+        .with_counter("sparse_snapshot_captures", retained.len() as u64)
+        .with_counter("sparse_snapshot_worker_frames", retained.len() as u64)
+        .with_artifact("sparse_snapshot.frame_digests", frame_digests))
+}
+
 /// Construct → snapshot → transform → snapshot: the scene_goldens
 /// lifecycle form with geometry assertions (member/point counts move with
 /// the lifecycle points, never silently empty).
@@ -24400,6 +24573,25 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         )],
     ));
     specs.push(spec(
+        "lifecycle.sparse_snapshot_capture.v1",
+        ScenarioClass::LifecycleDrill,
+        Surface::RustApi,
+        Invocation::new(snapshot_sparse_capture_run),
+        vec![
+            Assertion::ExitCode(0),
+            counter_eq("sparse_snapshot_captures", 5),
+            counter_eq("sparse_snapshot_worker_frames", 5),
+        ],
+        vec![LogExpect::span_present(
+            "e2e.lifecycle.sparse_snapshot",
+            vec![
+                FieldPred::u64_eq("arena_slots", 1_057),
+                FieldPred::u64_eq("captures", 5),
+                FieldPred::u64_eq("worker_frames", 5),
+            ],
+        )],
+    ));
+    specs.push(spec(
         "lifecycle.native_positional_wag.v1",
         ScenarioClass::LifecycleDrill,
         Surface::RustApi,
@@ -25966,6 +26158,16 @@ fn family_checkpoint_roundtrip_scenario_passes() {
         .into_iter()
         .find(|scenario| scenario.name == "lifecycle.durable_family_checkpoint.v1")
         .expect("durable family checkpoint scenario is registered");
+    let report = Runner::from_env().run(scenario);
+    assert!(report.is_pass(), "{}", report.summary());
+}
+
+#[test]
+fn sparse_snapshot_capture_scenario_passes() {
+    let scenario = catalog()
+        .into_iter()
+        .find(|scenario| scenario.name == "lifecycle.sparse_snapshot_capture.v1")
+        .expect("the sparse snapshot lifecycle scenario is registered");
     let report = Runner::from_env().run(scenario);
     assert!(report.is_pass(), "{}", report.summary());
 }
