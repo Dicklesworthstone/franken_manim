@@ -1783,6 +1783,8 @@ impl<'a> PreparedThreeDFrame<'a> {
 /// [`MetalRenderer::render_three_d_rgba8`] on the same frames in the same
 /// order. A frame is in flight from its submission to its collection, and
 /// while one is, the pipeline refuses another and lends out no renderer.
+/// Dropping the pipeline waits for a frame in flight and drops it, so the
+/// drawing thread never outlives the pipeline, nor the renderer with it.
 pub struct ThreeDPipeline {
     state: PipelineState,
 }
@@ -1827,6 +1829,18 @@ impl fmt::Debug for ThreeDPipeline {
             out.field("renderer", renderer);
         }
         out.finish()
+    }
+}
+
+impl Drop for ThreeDPipeline {
+    fn drop(&mut self) {
+        if let PipelineState::Drawing { thread, .. } =
+            std::mem::replace(&mut self.state, PipelineState::Lost)
+        {
+            // The frame, its refusal and any panic of its thread go with
+            // the pipeline; a panic is not resumed in a drop.
+            let _ = thread.join();
+        }
     }
 }
 
@@ -6676,7 +6690,8 @@ mod tests {
         // order, also when the drawing thread cannot start (the calling
         // thread draws). While a frame is in flight the pipeline refuses
         // another and lends out no renderer; a refusal of the device work
-        // comes back at collection, the renderer back and idle.
+        // comes back at collection, the renderer back and idle. Dropping a
+        // pipeline with a frame in flight waits for the frame.
         if !MetalRenderer::is_available() {
             return;
         }
@@ -6806,6 +6821,12 @@ mod tests {
             assert_eq!(first_difference(frame.as_bytes(), again.as_bytes()), None);
             let renderer = pipeline.into_renderer().expect("the renderer");
             assert!(renderer.resident_table_bytes() > 0);
+            // A pipeline dropped with a frame in flight joins the drawing
+            // thread (or drops the frame its caller drew) and returns.
+            let mut dropped = ThreeDPipeline::new(MetalRenderer::new().expect("Metal renderer"));
+            dropped.submit_rgba8(&prepared).expect("submits");
+            assert!(dropped.in_flight());
+            drop(dropped);
         }
         PIPELINE_THREAD_REFUSED.set(false);
     }
