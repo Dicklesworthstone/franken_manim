@@ -3132,9 +3132,14 @@ fn compile_three_d_clouds(
 /// calling thread writes them all.
 const TRIANGLES_PER_FLATTEN_WORKER: usize = 4096;
 
-/// The tile lists take a band, and a worker, for at least this many of the
-/// frame's triangles; with fewer, the calling thread lists them all.
+/// The tile lists take a worker for at least this many of the frame's
+/// triangles; with fewer, the calling thread lists them all.
 const TRIANGLES_PER_TILE_WORKER: usize = 4096;
+
+/// The tile lists cut this many bands a worker, of about equal work
+/// ([`three_d_listing_weights`]), and each worker takes the next band none
+/// has taken: a worker the system holds back delays only its band.
+const TILE_BANDS_PER_WORKER: usize = 4;
 
 /// A finiteness check worker takes at least this many scalars.
 const SCALARS_PER_CHECK_WORKER: usize = 1 << 18;
@@ -3585,33 +3590,94 @@ struct BandTriangles<'a> {
     refused: &'a [usize],
 }
 
+/// A frame's long draws (each of at least [`LISTED_DRAW_TRIANGLES`]) and
+/// their triangles in the rows, counted in draw order; the frame's triangle
+/// ranges ascend.
+#[derive(Debug, Default)]
+struct LongDraws {
+    /// Each long draw, and its first and last triangle held to the rows.
+    draws: Vec<(usize, u32, u32)>,
+    /// Where each long draw's triangles end, counted in draw order.
+    ends: Vec<usize>,
+    /// The long draws past the rows, which refuse: a corner missing.
+    beyond: Vec<usize>,
+}
+
+impl LongDraws {
+    /// The long draws of `ranges` in a frame of `rows` triangle rows.
+    fn of(ranges: &[[u32; THREE_D_DRAW_U32_STRIDE]], rows: usize) -> Self {
+        let mut beyond = Vec::new();
+        let held = |index: u32| index.min(u32::try_from(rows).unwrap_or(u32::MAX));
+        let draws = ranges
+            .iter()
+            .enumerate()
+            .filter(|(_, range)| range[1] >= LISTED_DRAW_TRIANGLES)
+            .map(|(draw, range)| {
+                let last = range[0].saturating_add(range[1]);
+                if last as usize > rows {
+                    beyond.push(draw);
+                }
+                (draw, held(range[0]), held(last))
+            })
+            .collect::<Vec<_>>();
+        let mut ends = Vec::with_capacity(draws.len());
+        let mut total = 0_usize;
+        for &(_, first, last) in &draws {
+            total += (last - first) as usize;
+            ends.push(total);
+        }
+        Self {
+            draws,
+            ends,
+            beyond,
+        }
+    }
+
+    /// `work` for each of up to `workers` runs of their triangles of about
+    /// equal counts, each its span of the count, in run order
+    /// ([`on_host_workers`]).
+    fn on_runs<T: Send>(
+        &self,
+        workers: usize,
+        work: impl Fn(std::ops::Range<usize>) -> T + Sync,
+    ) -> Vec<T> {
+        let total = self.ends.last().copied().unwrap_or(0);
+        let per_run = total.div_ceil(workers.max(1)).max(1);
+        let runs = total.div_ceil(per_run);
+        on_host_workers(runs, |run| {
+            work(run * per_run..total.min((run + 1) * per_run))
+        })
+    }
+
+    /// `each(draw, triangle)` for each of their triangles in `span` of the
+    /// count, in order.
+    fn visit(&self, span: std::ops::Range<usize>, mut each: impl FnMut(usize, u32)) {
+        let mut draw = self.ends.partition_point(|&end| end <= span.start);
+        let mut at = span.start;
+        while at < span.end && draw < self.draws.len() {
+            let (index, first, last) = self.draws[draw];
+            let before = self.ends[draw] - (last - first) as usize;
+            let to = span.end.min(self.ends[draw]);
+            for triangle in first + (at - before) as u32..first + (to - before) as u32 {
+                each(index, triangle);
+            }
+            at = to;
+            draw += 1;
+        }
+    }
+}
+
 /// Each worker's lists of the long draws' triangles, band by band, and the
 /// long draws that refuse ([`BandTriangles`]), on up to `workers` runs of
 /// about equal triangle counts.
 fn three_d_band_triangles(
     tiles: &[TriangleTiles],
-    ranges: &[[u32; THREE_D_DRAW_U32_STRIDE]],
+    long: &LongDraws,
     bands: &[std::ops::Range<usize>],
     cols: usize,
     workers: usize,
 ) -> (Vec<Vec<Vec<u32>>>, Vec<usize>) {
-    // Each long draw and its triangles in the rows; the frame's triangle
-    // ranges ascend. A draw past the rows refuses, a corner missing.
-    let mut beyond = Vec::new();
-    let long = ranges
-        .iter()
-        .enumerate()
-        .filter(|(_, range)| range[1] >= LISTED_DRAW_TRIANGLES)
-        .map(|(draw, range)| {
-            let last = range[0].saturating_add(range[1]);
-            if last as usize > tiles.len() {
-                beyond.push(draw);
-            }
-            let held = |index: u32| index.min(u32::try_from(tiles.len()).unwrap_or(u32::MAX));
-            (draw, held(range[0]), held(last))
-        })
-        .collect::<Vec<_>>();
-    if long.is_empty() {
+    if long.draws.is_empty() {
         return (Vec::new(), Vec::new());
     }
     let mut band_of_row = Vec::new();
@@ -3619,53 +3685,31 @@ fn three_d_band_triangles(
         let rows = tiles.end.div_ceil(cols.max(1)) - tiles.start / cols.max(1);
         band_of_row.extend(std::iter::repeat_n(band, rows));
     }
-    // A long draw's triangle `at` of all theirs, counted in draw order.
-    let mut ends = Vec::with_capacity(long.len());
-    let mut total = 0_usize;
-    for &(_, first, last) in &long {
-        total += (last - first) as usize;
-        ends.push(total);
-    }
-    let per_run = total.div_ceil(workers.max(1)).max(1);
-    let runs = total.div_ceil(per_run);
-    let made = on_host_workers(runs, |run| {
+    let made = long.on_runs(workers, |span| {
         let mut lists = vec![Vec::new(); bands.len()];
         let mut refused = Vec::new();
-        let (start, end) = (run * per_run, total.min((run + 1) * per_run));
-        let mut draw = ends.partition_point(|&end| end <= start);
-        let mut at = start;
-        while at < end && draw < long.len() {
-            let (index, first, last) = long[draw];
-            let before = ends[draw] - (last - first) as usize;
-            let to = end.min(ends[draw]);
-            for triangle in first + (at - before) as u32..first + (to - before) as u32 {
-                match tiles.get(triangle as usize) {
-                    Some(&TriangleTiles::Meets([_, _, row_lo, row_hi])) => {
-                        let (Some(&lo), Some(&hi)) = (
-                            band_of_row.get(row_lo as usize),
-                            band_of_row.get(row_hi as usize),
-                        ) else {
-                            continue;
-                        };
-                        for list in &mut lists[lo..=hi] {
-                            list.push(triangle);
-                        }
-                    }
-                    Some(TriangleTiles::None) => {}
-                    Some(TriangleTiles::Refused) | None => {
-                        if refused.last() != Some(&index) {
-                            refused.push(index);
-                        }
+        long.visit(span, |index, triangle| match tiles.get(triangle as usize) {
+            Some(&TriangleTiles::Meets([_, _, row_lo, row_hi])) => {
+                if let (Some(&lo), Some(&hi)) = (
+                    band_of_row.get(row_lo as usize),
+                    band_of_row.get(row_hi as usize),
+                ) {
+                    for list in &mut lists[lo..=hi] {
+                        list.push(triangle);
                     }
                 }
             }
-            at = to;
-            draw += 1;
-        }
+            Some(TriangleTiles::None) => {}
+            Some(TriangleTiles::Refused) | None => {
+                if refused.last() != Some(&index) {
+                    refused.push(index);
+                }
+            }
+        });
         (lists, refused)
     });
     let mut lists = Vec::with_capacity(made.len());
-    let mut refused = beyond;
+    let mut refused = long.beyond.clone();
     for (run_lists, run_refused) in made {
         lists.push(run_lists);
         refused.extend(run_refused);
@@ -3673,6 +3717,58 @@ fn three_d_band_triangles(
     refused.sort_unstable();
     refused.dedup();
     (lists, refused)
+}
+
+/// The tile lists' work in a frame's tile rows, as the work of the rows
+/// before each row and then of all, for [`three_d_row_bands`]: each row's
+/// tiles' commands, and each time a band visits one of the long draws'
+/// triangles at one of the row's tiles ([`TileBand::visit`]), once for each
+/// tile its tiles in `tiles` meet there. A short draw's triangles are
+/// visited at its commands, which weigh them, as each dot's own draw did. A
+/// dot cloud is one command a tile however many of its dots meet the tile,
+/// so its triangles weigh where its dots are. Counted on up to `workers`
+/// runs.
+fn three_d_listing_weights(
+    tile_offsets: &[u32],
+    tiles: &[TriangleTiles],
+    long: &LongDraws,
+    cols: usize,
+    workers: usize,
+) -> Vec<u128> {
+    let tile_count = tile_offsets.len().saturating_sub(1);
+    let rows = if cols == 0 {
+        0
+    } else {
+        tile_count.div_ceil(cols)
+    };
+    let visits = long.on_runs(workers, |span| {
+        let mut visits = vec![0_u64; rows];
+        long.visit(span, |_, triangle| {
+            if let Some(&TriangleTiles::Meets([col_lo, col_hi, row_lo, row_hi])) =
+                tiles.get(triangle as usize)
+            {
+                let met = u64::from(col_hi.saturating_sub(col_lo)) + 1;
+                let last = (row_hi as usize).min(rows.saturating_sub(1));
+                if let Some(rows) = visits.get_mut(row_lo as usize..=last) {
+                    for row in rows {
+                        *row += met;
+                    }
+                }
+            }
+        });
+        visits
+    });
+    let mut before = Vec::with_capacity(rows + 1);
+    let mut sum = 0_u128;
+    before.push(sum);
+    for row in 0..rows {
+        let lo = tile_offsets[row * cols];
+        let hi = tile_offsets[((row + 1) * cols).min(tile_count)];
+        sum += u128::from(hi.saturating_sub(lo));
+        sum += visits.iter().map(|run| u128::from(run[row])).sum::<u128>();
+        before.push(sum);
+    }
+    before
 }
 
 /// Each tile command's triangle list (see [`FlatThreeDFrame`]).
@@ -3685,11 +3781,15 @@ fn three_d_band_triangles(
 /// tile's draws are `tile_draws` unchanged, so every pixel sees the same
 /// sequence of triangles that can touch it as with whole draws.
 ///
-/// The lists are built on up to `threads` threads, each taking a band of
-/// whole tile rows ([`three_d_tile_bands`]). The commands are laid out tile
+/// The lists are built on up to `threads` threads, in bands of whole tile
+/// rows, each taken by the next thread free. The commands are laid out tile
 /// by tile, so a band's commands, and their lists, are one run of each
 /// array. Each triangle's tiles are found first, once, from its corners, on
-/// as many runs as there are bands ([`three_d_triangle_tiles`]). Each band
+/// as many runs as there are threads ([`three_d_triangle_tiles`]). Per tile,
+/// the bands are of about equal work, the rows weighed by the triangles a
+/// band would visit there ([`three_d_listing_weights`]), and there are
+/// [`TILE_BANDS_PER_WORKER`] a thread; whole draws are in a band a thread of
+/// about equal commands ([`three_d_tile_bands`]). Each band
 /// visits the draws its tiles list in draw order and counts its lists; once
 /// every band's are counted and the total is checked, each writes its lists
 /// and offsets in place. A draw whose tiles lie in two
@@ -3758,13 +3858,35 @@ fn three_d_tile_triangles_within(
         .min(triangle_count / TRIANGLES_PER_TILE_WORKER)
         .min(MAX_HOST_WORKERS);
     let cols = dims[0].div_ceil(dims[2]) as usize;
-    let bands = three_d_tile_bands(tile_offsets, cols, workers);
     let tiles = match bins {
         TriangleBins::PerTile => three_d_triangle_tiles(triangles, dims, workers, within),
         TriangleBins::Whole => Vec::new(),
     };
+    let long = match bins {
+        TriangleBins::PerTile => LongDraws::of(ranges, tiles.len()),
+        TriangleBins::Whole => LongDraws::default(),
+    };
+    // Per tile, the bands are of about equal work, and more than the
+    // workers, who take them in turn; whole draws are visited at their
+    // commands, which weigh them.
+    let bands = match bins {
+        TriangleBins::PerTile if workers > 1 => {
+            let before = three_d_listing_weights(tile_offsets, &tiles, &long, cols, workers);
+            let total = before.last().copied().unwrap_or(0);
+            three_d_row_bands(
+                tile_count,
+                cols,
+                workers * TILE_BANDS_PER_WORKER,
+                |row| before[row],
+                total,
+            )
+        }
+        TriangleBins::PerTile | TriangleBins::Whole => {
+            three_d_tile_bands(tile_offsets, cols, workers)
+        }
+    };
     let (band_lists, long_refused) = match bins {
-        TriangleBins::PerTile => three_d_band_triangles(&tiles, ranges, &bands, cols, workers),
+        TriangleBins::PerTile => three_d_band_triangles(&tiles, &long, &bands, cols, workers),
         TriangleBins::Whole => (Vec::new(), Vec::new()),
     };
     let band_triangles = |band: usize| BandTriangles {
@@ -3778,7 +3900,7 @@ fn three_d_tile_triangles_within(
     // Each band's per-command counts and their total; a refusal with its
     // draw. The first in draw order is the one refused.
     type Counted = Result<(TileBand, Vec<usize>, usize), (usize, MetalError)>;
-    let counted = on_host_workers(bands.len(), |index| -> Counted {
+    let counted = on_host_workers_pulling(bands.len(), workers, |index| -> Counted {
         let band = TileBand::new(tile_offsets, tile_draws, bands[index].clone());
         let mut counts = vec![0_usize; band.commands.len()];
         band.visit(
@@ -3838,7 +3960,7 @@ fn three_d_tile_triangles_within(
         }
         offsets_left.fill(total_u32);
         // Within the checked total: no band refuses now.
-        on_host_workers(counted_bands.len(), |index| {
+        on_host_workers_pulling(counted_bands.len(), workers, |index| {
             let (band, counts, _) = &counted_bands[index];
             let taken = slots[index]
                 .lock()
@@ -4060,38 +4182,58 @@ impl TileBand {
     }
 }
 
-/// The tiles in bands of whole tile rows, one a tile-list worker: up to
-/// `workers` bands of about equal command counts, in order and covering
-/// every tile; one band of every tile when `workers` is under 2. The tiles'
-/// commands are in range.
+/// The tiles in bands of whole tile rows: up to `workers` bands of about
+/// equal command counts ([`three_d_row_bands`]), as the bins lay their
+/// draws out. The tiles' commands are in range.
 fn three_d_tile_bands(
     tile_offsets: &[u32],
     cols: usize,
     workers: usize,
 ) -> Vec<std::ops::Range<usize>> {
     let tile_count = tile_offsets.len().saturating_sub(1);
+    // The commands of the tiles before `tile_index`.
+    let before = |tile_index: usize| u128::from(tile_offsets[tile_index] - tile_offsets[0]);
+    three_d_row_bands(
+        tile_count,
+        cols,
+        workers,
+        |row| before(row * cols),
+        before(tile_count),
+    )
+}
+
+/// `tile_count` tiles of `cols` a row in up to `bands` bands of whole tile
+/// rows of about equal weight, in order and covering every tile; one band
+/// of every tile when `bands` is under 2 or the tiles are one row.
+/// `before(row)` is the weight of the rows before row `row`, which never
+/// decreases, and `total` all theirs. Band `k` ends at the first row whose
+/// weight before reaches `k + 1` shares, so no band weighs more than a
+/// share and its heaviest row.
+fn three_d_row_bands(
+    tile_count: usize,
+    cols: usize,
+    bands: usize,
+    before: impl Fn(usize) -> u128,
+    total: u128,
+) -> Vec<std::ops::Range<usize>> {
     let rows = if cols == 0 {
         0
     } else {
         tile_count.div_ceil(cols)
     };
-    let workers = workers.min(rows);
-    if workers < 2 {
+    let wanted = bands.min(rows);
+    if wanted < 2 {
         // One band of every tile.
         return std::iter::once(0..tile_count).collect();
     }
-    // The commands of the tiles before `tile_index`.
-    let before = |tile_index: usize| (tile_offsets[tile_index] - tile_offsets[0]) as usize;
-    let commands = before(tile_count);
-    let mut bands = Vec::with_capacity(workers);
+    let mut bands = Vec::with_capacity(wanted);
     let mut start = 0_usize;
     for row in 1..rows {
-        let end = row * cols;
-        if bands.len() + 1 < workers
-            && before(end).saturating_mul(workers) >= commands.saturating_mul(bands.len() + 1)
+        if bands.len() + 1 < wanted
+            && before(row) * wanted as u128 >= total * (bands.len() + 1) as u128
         {
-            bands.push(start..end);
-            start = end;
+            bands.push(start..row * cols);
+            start = row * cols;
         }
     }
     bands.push(start..tile_count);
@@ -5615,6 +5757,165 @@ mod tests {
     }
 
     #[test]
+    fn row_bands_hold_each_band_to_a_share_and_its_heaviest_row() {
+        // `three_d_row_bands` cuts whole tile rows, in order, covering every
+        // tile, into at most the bands asked (one when the rows are fewer
+        // than two or one band is asked), and no band weighs more than a
+        // share of all the rows' weight and its heaviest row: zero rows,
+        // spikes and partial last rows alike.
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut below = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut split = 0_usize;
+        for case in 0..4000 {
+            let cols = 1 + below(9) as usize;
+            let rows = 1 + below(40) as usize;
+            let tile_count = rows * cols - below(cols as u64) as usize;
+            let weights = (0..rows)
+                .map(|_| match below(4) {
+                    0 => 0,
+                    1 => u128::from(below(1000) * 1000),
+                    _ => u128::from(below(50)),
+                })
+                .collect::<Vec<_>>();
+            let mut before = vec![0_u128];
+            for weight in &weights {
+                before.push(before[before.len() - 1] + weight);
+            }
+            let total = before[rows];
+            let wanted = below(70) as usize;
+            let bands = three_d_row_bands(tile_count, cols, wanted, |row| before[row], total);
+            assert_eq!(bands[0].start, 0, "case {case}");
+            assert_eq!(bands.last().map(|band| band.end), Some(tile_count));
+            assert!(
+                bands.iter().all(|band| band.start < band.end)
+                    && bands
+                        .windows(2)
+                        .all(|pair| pair[0].end == pair[1].start && pair[0].end % cols == 0),
+                "case {case}: {bands:?}"
+            );
+            let shares = wanted.min(rows);
+            assert!(bands.len() <= shares.max(1), "case {case}");
+            if shares < 2 {
+                assert_eq!(bands.len(), 1, "case {case}");
+                continue;
+            }
+            split += usize::from(bands.len() > 1);
+            let heaviest = weights.iter().copied().max().unwrap_or(0);
+            for band in &bands {
+                let work = before[band.end.div_ceil(cols)] - before[band.start / cols];
+                assert!(
+                    work <= total.div_ceil(shares as u128) + heaviest,
+                    "case {case}: {band:?} weighs {work} of {total} in {shares} shares"
+                );
+            }
+        }
+        assert!(split > 2000, "{split}");
+    }
+
+    #[test]
+    fn a_clustered_clouds_tile_lists_share_its_work_between_bands() {
+        // FL-034: a dot cloud's draw is binned to every tile of its dots'
+        // bounds, one command a tile however many of its dots meet it, so
+        // bands of equal commands (as the bins lay theirs out) leave a
+        // cluster's dots to one band and one worker. The tile lists weigh
+        // each row by the triangles a band visits there: no band takes more
+        // than a share and its heaviest row, and the lists are one
+        // thread's.
+        let camera = Camera::new(CameraConfig {
+            resolution: (256, 256),
+            samples: 1,
+            ..CameraConfig::default()
+        })
+        .expect("camera");
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1_u64 << 53) as f64
+        };
+        let color = Srgb::from_rgb8(200, 220, 255).to_linear(0.8);
+        let mut dots = (0..20_000)
+            .map(|index| {
+                let (x, y) = if index % 10 == 0 {
+                    // A tenth of them anywhere in the frame.
+                    (unit() * 7.8 - 3.9, unit() * 7.8 - 3.9)
+                } else {
+                    // The rest in its top eighth.
+                    (unit() * 7.8 - 3.9, 3.05 + unit() * 0.9)
+                };
+                CloudDot {
+                    center: [x, y, 0.0],
+                    radius: 0.05,
+                    color,
+                }
+            })
+            .collect::<Vec<_>>();
+        // Its bounds are the frame's.
+        for (x, y) in [(-3.95, -3.95), (3.95, -3.95), (-3.95, 3.95), (3.95, 3.95)] {
+            dots.push(CloudDot {
+                center: [x, y, 0.0],
+                radius: 0.05,
+                color,
+            });
+        }
+        let draws = [ThreeDDraw::DotCloud(DotCloudDraw::new(&dots))];
+        let tiling = crate::bin::Tiling {
+            macro_tile: 32,
+            fine_tile: 4,
+        };
+        let job = ThreeDJob::new(&camera, &draws, tiling).expect("job");
+        let one = FlatThreeDFrame::derive_on(&job, TriangleBins::PerTile, 1).expect("one thread");
+        let eight = FlatThreeDFrame::derive_on(&job, TriangleBins::PerTile, 8).expect("8 threads");
+        assert!(frame_tables(&eight) == frame_tables(&one));
+
+        let dims = [one.params_u32[0], one.params_u32[1], one.params_u32[2]];
+        let cols = dims[0].div_ceil(dims[2]) as usize;
+        let tile_count = one.tile_offsets.len() - 1;
+        let rows = tile_count.div_ceil(cols);
+        // The cloud is one command in every tile.
+        assert_eq!(one.tile_draws.len(), tile_count);
+        let ranges = one.draw_u32.as_chunks::<THREE_D_DRAW_U32_STRIDE>().0;
+        let tiles = three_d_triangle_tiles(&one.triangles, dims, 1, None);
+        let long = LongDraws::of(ranges, tiles.len());
+        assert_eq!(long.draws.len(), 1);
+        let before = three_d_listing_weights(&one.tile_offsets, &tiles, &long, cols, 8);
+        assert_eq!(before.len(), rows + 1);
+        assert_eq!(
+            three_d_listing_weights(&one.tile_offsets, &tiles, &long, cols, 1),
+            before
+        );
+        let total = before[rows];
+        let work = |band: &std::ops::Range<usize>| {
+            before[band.end.div_ceil(cols)] - before[band.start / cols]
+        };
+        let heaviest_row = (0..rows)
+            .map(|row| before[row + 1] - before[row])
+            .max()
+            .unwrap_or(0);
+        // Equal commands are equal rows: one band holds most of the work.
+        let even = three_d_tile_bands(&one.tile_offsets, cols, 8);
+        assert_eq!(even.len(), 8);
+        let even_heaviest = even.iter().map(work).max().unwrap_or(0);
+        assert!(even_heaviest * 2 > total, "{even_heaviest} of {total}");
+        // Weighed rows: the most a share and the heaviest row.
+        let wanted = 8 * TILE_BANDS_PER_WORKER;
+        let weighed = three_d_row_bands(tile_count, cols, wanted, |row| before[row], total);
+        assert!(weighed.len() > 8, "{weighed:?}");
+        let weighed_heaviest = weighed.iter().map(work).max().unwrap_or(0);
+        assert!(weighed_heaviest <= total.div_ceil(wanted as u128) + heaviest_row);
+        assert!(
+            weighed_heaviest * 4 < even_heaviest,
+            "{weighed_heaviest} against {even_heaviest} of {total}"
+        );
+    }
+
+    #[test]
     fn a_frames_tile_commands_are_refused_alike_on_any_number_of_threads() {
         // FrankenLife FL-033: `validate` checks the tile commands in runs on
         // the host workers. A frame's tables pass on any number; a fault is
@@ -6478,8 +6779,9 @@ mod tests {
             // The job's one thread offers no runs; a frame on 8 threads lists
             // on them, offering 7 runs to workers for the counts and 7 for
             // the lists, and when its lists are per tile, 7 for the
-            // triangles' tiles and 7 for the bands' own triangles of its long
-            // draws (the mesh's), and its tables are the same. It also bins
+            // triangles' tiles, 7 for its bands' work (its rows' weights) and
+            // 7 for the bands' own triangles of its long draws (the mesh's),
+            // and its tables are the same. It also bins
             // its draws in runs (counts, then lists), lays the bins out in as
             // many bands, and checks its tile commands in runs.
             assert!(ranges.iter().any(|range| range[1] >= LISTED_DRAW_TRIANGLES));
@@ -6494,7 +6796,7 @@ mod tests {
             assert_eq!(layout_bands, bin_runs, "{bins:?}");
             let threaded = FlatThreeDFrame::derive_on(&job, bins, 8).expect("8 threads");
             let tile_passes = match bins {
-                TriangleBins::PerTile => 4,
+                TriangleBins::PerTile => 5,
                 TriangleBins::Whole => 2,
             };
             assert_eq!(
