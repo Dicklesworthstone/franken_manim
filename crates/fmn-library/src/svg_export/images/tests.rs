@@ -118,7 +118,7 @@ fn decode_data_uri(document: &str) -> Vec<u8> {
         b'=' => 0,
         _ => u8::MAX,
     };
-    for block in text.as_bytes().chunks_exact(4) {
+    for block in text.as_bytes().as_chunks::<4>().0 {
         let values = [
             digit(block[0]),
             digit(block[1]),

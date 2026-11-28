@@ -484,7 +484,9 @@ pub fn sfnt_name(bytes: &[u8], id: u16) -> Option<String> {
     let tables = usize::from(word(bytes, 4)?);
     let record = bytes
         .get(12..12 + tables * 16)?
-        .chunks_exact(16)
+        .as_chunks::<16>()
+        .0
+        .iter()
         .find(|record| &record[..4] == b"name")?;
     let start = offset(record, 8)?;
     let table = bytes.get(start..start.checked_add(offset(record, 12)?)?)?;
@@ -498,7 +500,7 @@ pub fn sfnt_name(bytes: &[u8], id: u16) -> Option<String> {
     // Remember only slices while choosing; a large table of aliases does
     // not cause repeated allocations or copies of the backing strings.
     let mut best = None;
-    for record in records.chunks_exact(12) {
+    for record in records.as_chunks::<12>().0 {
         if word(record, 6)? != id {
             continue;
         }
