@@ -312,6 +312,36 @@ mod tests {
     }
 
     #[test]
+    fn native_network_scene_lifecycle() {
+        let cases = crate::with_python_test_module(
+            "native network scene lifecycle",
+            |py, _module, globals| {
+                let code =
+                    std::ffi::CString::new(include_str!("../tests/network_graph.py")).unwrap();
+                globals
+                    .set_item(
+                        "__file__",
+                        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/network_graph.py"),
+                    )
+                    .unwrap();
+                py.run(code.as_c_str(), Some(globals), Some(globals))
+                    .inspect_err(|error| error.print(py))
+                    .unwrap();
+                globals
+                    .get_item("run_network_scene_acceptance")
+                    .unwrap()
+                    .unwrap()
+                    .call0()
+                    .inspect_err(|error| error.print(py))
+                    .unwrap()
+                    .extract::<u64>()
+                    .unwrap()
+            },
+        );
+        assert_eq!(cases, 37);
+    }
+
+    #[test]
     fn native_network_animation_lifecycle_and_pngs() {
         assert_eq!(
             super::run_network_animation_acceptance(None).unwrap(),

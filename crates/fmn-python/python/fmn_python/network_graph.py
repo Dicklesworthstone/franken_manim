@@ -351,10 +351,19 @@ class NetworkGraph(m.VGroup):
 
     def animate_layout(self, layout='spring', *, layout_scale=2.0, center=(0, 0, 0),
                        layout_config=None, **animation_config):
-        """Animate vertices and reconnect edges after each shared-clock sample."""
-        target = self.copy()
-        target.change_layout(layout, layout_scale=layout_scale, center=center, **(layout_config or {}))
-        return NetworkLayoutAnimation(self, target, **animation_config)
+        """Animate to fixed coordinates using the live appearance at begin.
+
+        Resolve the destination now, then copy the current vertex shapes,
+        labels and styles when the animation actually begins. A queued layout
+        therefore preserves changes made by a preceding animation.
+        """
+        binding = _animation_binding(self)
+        names, pairs, positions = _layout(self._node_names, self._edge_pairs, layout,
+                                          layout_scale, center, layout_config or {})
+        if names != self._node_names or pairs != self._edge_pairs:
+            raise RuntimeError('native layout changed the graph topology')
+        _check_animation_binding(self, binding)
+        return NetworkLayoutAnimation(self, dict(zip(names, positions)), **animation_config)
 
     def animate_traversal(self, root, *, order='breadth_first', **animation_config):
         """Highlight reachable vertices in the native BFS or DFS visit order."""
@@ -366,14 +375,49 @@ class NetworkGraph(m.VGroup):
 
 
 class NetworkLayoutAnimation(m.Transform):
-    """The normal Transform lifecycle, plus post-interpolation edge geometry."""
+    """The normal Transform lifecycle, plus post-interpolation edge geometry.
+
+    An explicit target graph supplies Transform's usual target geometry and
+    style. A mapping supplies only destination coordinates, as used by
+    :meth:`NetworkGraph.animate_layout`: each begin copies the live graph and
+    moves those copies, preserving the current geometry and appearance.
+    """
     def __init__(self, graph, target, **kwargs):
-        if not isinstance(graph, NetworkGraph) or not isinstance(target, NetworkGraph):
-            raise TypeError('network layout animation requires NetworkGraph endpoints')
-        if (graph.node_names != target.node_names or graph.edge_pairs != target.edge_pairs
-                or graph._label_names != target._label_names):
-            raise ValueError('layout animation requires the same ordered graph topology')
+        self._binding = _animation_binding(graph)
+        self._target_binding = None
+        self._layout_positions = None
+        if isinstance(target, NetworkGraph):
+            if (graph.node_names != target.node_names or graph.edge_pairs != target.edge_pairs
+                    or graph._label_names != target._label_names):
+                raise ValueError('layout animation requires the same ordered graph topology')
+            self._target_binding = _animation_binding(target)
+        elif isinstance(target, Mapping):
+            names = _bounded(target, _MAX_NODES, 'network layout vertices')
+            if set(names) != set(graph.node_names):
+                raise ValueError('a layout animation must position every vertex exactly once')
+            self._layout_positions = {name: _point(target[name]) for name in graph.node_names}
+            _check_animation_binding(graph, self._binding)
+            target = None
+        else:
+            raise TypeError('network layout target must be a NetworkGraph or coordinate mapping')
         super().__init__(graph, target, **kwargs)
+
+    def begin(self):
+        _check_animation_binding(self.mobject, self._binding)
+        if self._target_binding is not None:
+            _check_animation_binding(self.target_mobject, self._target_binding)
+        return super().begin()
+
+    def create_target(self):
+        _check_animation_binding(self.mobject, self._binding)
+        if self._layout_positions is None:
+            target = super().create_target()
+            _check_animation_binding(target, self._target_binding)
+            return target
+        target = self.mobject.copy()
+        target.set_vertex_positions(self._layout_positions)
+        _check_animation_binding(self.mobject, self._binding)
+        return target
 
     def interpolate_mobject(self, alpha):
         super().interpolate_mobject(alpha)

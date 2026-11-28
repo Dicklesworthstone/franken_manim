@@ -106,6 +106,92 @@ class NetworkSceneTests(unittest.TestCase):
         self.connected(graph);anim.finish();self.connected(graph)
         self.assertFalse(vars(graph).get('_is_animating',False))
 
+    def test_queued_layout_preserves_live_shapes_styles_and_labels_at_each_begin(self):
+        graph=self.graph(True)
+        destination={'a':(0,2,0),'b':(-1,-1,1),'c':(2,-1,0)}
+        family=tuple(graph.get_family())
+        records=[obj.data.copy() for obj in family]
+        animation=graph.animate_layout(destination,layout_scale=1,rate_func=m.linear)
+        self.assertEqual(tuple(graph.get_family()),family)
+        for obj,before in zip(family,records):
+            np.testing.assert_array_equal(obj.data,before)
+
+        # The same planned layout can start after arbitrary earlier motion,
+        # and can be replayed after the previous destination was reached.
+        for color,stretch,offset in ((m.RED,1.75,(1,.5,0)),(m.GREEN,.6,(-1,2,.5))):
+            vertex=graph.vertices['a']
+            vertex.stretch(stretch,0).set_color(color)
+            graph.get_edge('a','b').set_stroke(m.TEAL,7)
+            graph.labels['a'].set_color(m.YELLOW)
+            graph.shift(offset)
+            shapes={name:dot.get_points().copy()-dot.get_center()
+                    for name,dot in graph.vertices.items()}
+            start=graph.get_layout()
+            animation.begin()
+            for alpha in (0,.25,.5,1):
+                animation.interpolate(alpha)
+                self.assertEqual(vertex.get_color(),color)
+                self.assertEqual(graph.get_edge('a','b').get_stroke_color(),m.TEAL)
+                self.assertAlmostEqual(graph.get_edge('a','b').get_stroke_width(),7)
+                self.assertEqual(graph.labels['a'].get_color(),m.YELLOW)
+                for name,dot in graph.vertices.items():
+                    np.testing.assert_allclose(dot.get_points()-dot.get_center(),shapes[name],atol=3e-6)
+                    expected=(1-alpha)*start[name]+alpha*np.asarray(destination[name])
+                    np.testing.assert_allclose(dot.get_center(),expected,atol=3e-6)
+                self.connected(graph)
+            animation.finish()
+            self.assertEqual(tuple(graph.get_family()),family)
+            for obj in family:
+                self.assertFalse(vars(obj).get('_is_animating',False))
+
+    def test_layout_in_succession_preserves_predecessor_geometry_and_color(self):
+        graph=self.graph();scene=m.Scene();scene.add(graph)
+        vertex=graph.vertices['a']
+        width=vertex.get_width()
+        destination={'a':(-2,1,0),'b':(0,-1,0),'c':(2,1,0)}
+        queued=graph.animate_layout(destination,layout_scale=1,rate_func=m.linear)
+        scene.play(m.Succession(
+            vertex.animate.set_color(m.RED).scale(2),queued,
+        ),run_time_frames=6)
+        self.assertEqual(vertex.get_color(),m.RED)
+        self.assertAlmostEqual(vertex.get_width(),2*width,places=5)
+        for name,point in destination.items():
+            np.testing.assert_allclose(graph.vertices[name].get_center(),point,atol=3e-6)
+        self.connected(graph)
+
+    def test_explicit_layout_graph_retains_transform_target_appearance(self):
+        graph=self.graph()
+        target=graph.copy().change_layout('circular',layout_scale=3)
+        animation=NetworkLayoutAnimation(graph,target,rate_func=m.linear)
+        target.vertices['a'].scale(1.5).set_color(m.RED)
+        graph.vertices['a'].set_color(m.GREEN)
+        target_records=[obj.data.copy() for obj in target.get_family()]
+        animation.begin();animation.finish()
+        self.assertEqual(graph.vertices['a'].get_color(),m.RED)
+        self.assertAlmostEqual(graph.vertices['a'].get_width(),target.vertices['a'].get_width(),places=5)
+        self.connected(graph)
+        for obj,before in zip(target.get_family(),target_records):
+            np.testing.assert_array_equal(obj.data,before)
+
+    def test_explicit_layout_refuses_changed_target_before_mutating_either_graph(self):
+        for method in ('begin','create_target'):
+            with self.subTest(method=method):
+                graph=self.graph(True)
+                target=graph.copy().change_layout('circular',layout_scale=3)
+                animation=NetworkLayoutAnimation(graph,target,rate_func=m.linear)
+                target.add_edges(('c','extra'))
+                snapshots=[]
+                for owner in (graph,target):
+                    family=tuple(owner.get_family())
+                    snapshots.append((owner,family,[obj.data.copy() for obj in family]))
+                with self.assertRaisesRegex(RuntimeError,'topology changed'):
+                    getattr(animation,method)()
+                for owner,family,records in snapshots:
+                    self.assertEqual(tuple(owner.get_family()),family)
+                    for obj,before in zip(family,records):
+                        np.testing.assert_array_equal(obj.data,before)
+                        self.assertFalse(vars(obj).get('_is_animating',False))
+
     def test_curved_layout_paths_reconnect_edges_after_interpolation(self):
         graph=self.graph(True)
         anim=graph.animate_layout('shell',layout_scale=2,layout_config={'shells':[['a'],['b','c']]},
@@ -383,7 +469,8 @@ class NetworkAnimationTests(unittest.TestCase):
 
     def test_animation_refuses_stale_topology_without_replacing_members(self):
         for factory in (lambda g:g.animate_traversal('r'),
-                        lambda g:g.animate_flow([('r','z',1)])):
+                        lambda g:g.animate_flow([('r','z',1)]),
+                        lambda g:g.animate_layout('circular')):
             graph=self.graph();scene=m.Scene();scene.add(graph)
             animation=factory(graph);graph.remove_vertices('b')
             family=tuple(graph.get_family());before=[obj.data.copy() for obj in family]
