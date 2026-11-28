@@ -324,10 +324,11 @@ impl ObjDocument {
             let opacity = material.map_or(1.0, |value| value.opacity);
             let color = material.map_or(GREY, |value| value.diffuse);
             for (local, triangle) in run.triangles.clone().enumerate() {
+                let normals = self.mesh.triangle_normals(triangle);
                 for (k, corner) in self.mesh.triangles[triangle].iter().enumerate() {
                     let vertex = self.mesh.vertices[corner.vertex];
                     let point = placement.place(vertex);
-                    let normal = self.mesh.corner_normal(triangle, k);
+                    let normal = normals[k];
                     let normal_point =
                         std::array::from_fn::<_, 3, _>(|dim| point[dim] + normal[dim]);
                     let record = 3 * local + k;

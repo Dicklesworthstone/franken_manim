@@ -539,7 +539,7 @@ impl ObjMesh {
             // the product of the two largest edge components is normal.
             return [0.0; 3];
         }
-        // The smoothing accumulator already keeps areas in scale² units and
+        // The smoothing accumulator keeps independent component exponents and
         // handles overflowing edge subtraction. Reuse that same geometry for
         // hard faces whose unscaled cross product cannot carry the direction.
         smoothing::face_normal(self, corners)
@@ -550,23 +550,33 @@ impl ObjMesh {
     /// degenerate zero normal).
     #[must_use]
     pub fn corner_normal(&self, triangle: usize, corner: usize) -> Vec3 {
-        let face = self.face_normal(triangle);
-        let Some(corners) = self.triangles.get(triangle) else {
-            return face;
-        };
-        let Some(corner) = corners.get(corner) else {
-            return face;
-        };
-        match corner.normal {
-            Some(index) => match self.normals.get(index) {
-                Some(&vn) => {
-                    let n = normalized(vn);
-                    if n == [0.0; 3] { face } else { n }
-                }
-                None => face,
-            },
-            None => face,
+        self.triangles
+            .get(triangle)
+            .and_then(|corners| corners.get(corner))
+            .and_then(|corner| self.supplied_normal(corner))
+            .unwrap_or_else(|| self.face_normal(triangle))
+    }
+
+    fn supplied_normal(&self, corner: &ObjCorner) -> Option<Vec3> {
+        let &normal = self.normals.get(corner.normal?)?;
+        (normal != [0.0; 3]).then(|| normalized(normal))
+    }
+
+    /// Resolve the three normals for an admitted triangle in one pass. Mixed
+    /// authored/missing corners share one lazily computed hard-face fallback.
+    pub(crate) fn triangle_normals(&self, triangle: usize) -> [Vec3; 3] {
+        let corners = self.triangles[triangle];
+        if corners[0].normal == corners[1].normal && corners[0].normal == corners[2].normal {
+            let shared = self
+                .supplied_normal(&corners[0])
+                .unwrap_or_else(|| self.face_normal(triangle));
+            return [shared; 3];
         }
+        let mut face = None;
+        corners.map(|corner| {
+            self.supplied_normal(&corner)
+                .unwrap_or_else(|| *face.get_or_insert_with(|| self.face_normal(triangle)))
+        })
     }
 }
 
@@ -1089,11 +1099,12 @@ impl From<ThreeDModel> for Mobject {
             .expect("obj-model record sizing bounded by the loaded mesh");
         let rgba = [model.color.r, model.color.g, model.color.b, model.opacity];
         for (triangle, corners) in model.mesh.triangles.iter().enumerate() {
+            let normals = model.mesh.triangle_normals(triangle);
             for (k, corner) in corners.iter().enumerate() {
                 let point = placement.place(model.mesh.vertices[corner.vertex]);
                 // `d_normal_point - point` carries the normal direction;
                 // the surface shaders normalize the difference.
-                let normal = model.mesh.corner_normal(triangle, k);
+                let normal = normals[k];
                 let d_normal_point = [
                     point[0] + normal[0],
                     point[1] + normal[1],
@@ -1191,6 +1202,27 @@ f 2//2 4//4 3//3
         let scaled = "v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 5\nf 1//1 2//1 3//1\n";
         let mesh = ObjMesh::parse(scaled.as_bytes()).expect("parses");
         assert!(close_vec(mesh.corner_normal(0, 0), [0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn triangle_conversion_keeps_authored_smooth_and_fallback_normals_per_corner() {
+        let source = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nvn 0 0 0\nvn -5 0 0\n\
+                       f 1 2//1 3//2\nf 1//1 2//1 3//1\nf 1//2 2//2 3//2\n\
+                       s 1\nf 1 2 3//2\n";
+        let mesh = ObjMesh::parse(source).unwrap();
+        let z = [0.0, 0.0, 1.0];
+        let x = [-1.0, 0.0, 0.0];
+        for (triangle, expected) in [[z, z, x], [z; 3], [x; 3], [z, z, x]]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(mesh.triangle_normals(triangle), expected);
+            for (corner, normal) in expected.into_iter().enumerate() {
+                assert_eq!(mesh.corner_normal(triangle, corner), normal);
+            }
+        }
+        assert_eq!(mesh.corner_normal(0, 3), z);
+        assert_eq!(mesh.corner_normal(4, 0), [0.0; 3]);
     }
 
     #[test]
