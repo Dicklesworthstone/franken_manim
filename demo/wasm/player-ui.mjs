@@ -108,7 +108,7 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
       }
       loading = false; session.present();
       message(`${name}: ${metadata.frameCount} frames @ ${metadata.fps} fps ` +
-        `(${metadata.durationSeconds.toFixed(2)}s), ${metadata.hasCameraTrack ? 'recorded camera' : 'planar viewport'}; ` +
+        `(${metadata.durationSeconds.toFixed(2)}s), ${metadata.hasCameraTrack ? 'recorded camera' : 'viewport camera'}; ` +
         (metadata.audio ? `${metadata.audio.channels}-channel sound @ ${metadata.audio.sampleRate} Hz; ` : '') +
         `engine ${metadata.engineVersion} · worker rendering`);
       return true;

@@ -6,12 +6,15 @@
 //! using the certified CPU algorithm does not add Wasm to the certified matrix.
 
 use fmn_frame::convert::rgba16f_to_rgba8_slice;
-use fmn_render::{EngineIdentity, RetainedFrameRenderer, RetainedFrameRendererConfig};
+use fmn_render::{
+    Camera, CameraConfig, EngineIdentity, RetainedFrameRenderer, RetainedFrameRendererConfig,
+};
 
 use super::{PlayerCore, PlayerError};
 
 pub(super) struct CameraSurface {
     renderer: RetainedFrameRenderer,
+    fixed: Option<Camera>,
     // This player owns one immutable bundle; resizing drops the entire surface.
     // Only a successfully rasterized index can identify the retained pixels.
     frame: Option<u32>,
@@ -34,8 +37,19 @@ pub(super) fn render_into(
     let (stage, camera) = core
         .bundle
         .stage_at_with_camera(index, (core.width, core.height))?;
-    let camera = camera.ok_or(PlayerError::PlanInconsistent("missing camera track"))?;
     if retained.is_none() {
+        let fixed = if core.bundle.has_camera_track() {
+            None
+        } else {
+            Some(
+                Camera::new(CameraConfig {
+                    resolution: (core.width, core.height),
+                    fps: core.bundle.fps(),
+                    ..CameraConfig::default()
+                })
+                .map_err(|e| PlayerError::Render(e.to_string()))?,
+            )
+        };
         let renderer = RetainedFrameRenderer::new(RetainedFrameRendererConfig {
             frame: crate::frame_config(core.width, core.height),
             tiling: crate::TILING,
@@ -45,12 +59,17 @@ pub(super) fn render_into(
         .map_err(|e| PlayerError::Render(e.to_string()))?;
         *retained = Some(Box::new(CameraSurface {
             renderer,
+            fixed,
             frame: None,
         }));
     }
     let surface = retained.as_mut().expect("initialized camera surface");
+    let camera = camera
+        .as_ref()
+        .or(surface.fixed.as_ref())
+        .ok_or(PlayerError::PlanInconsistent("missing camera track"))?;
     crate::note_rasterized_surface();
-    if let Err(error) = surface.renderer.render_with_camera(&stage, &camera) {
+    if let Err(error) = surface.renderer.render_with_camera(&stage, camera) {
         // The renderer may have partially written its raw target. A later
         // seek, even back to a previously successful frame, must rebuild it.
         *retained = None;
@@ -180,6 +199,37 @@ mod tests {
             scene.show(&mut sink).unwrap();
         }
         (sink.recorder.finish().unwrap().bytes, sink.observed)
+    }
+
+    #[test]
+    fn legacy_depth_uses_native_perspective_without_a_recorded_track() {
+        let build = crate::build_scene("circle_shift", WIDTH, HEIGHT).unwrap();
+        let mut stage = build.packets[0].materialize_stage();
+        let flat = crate::render_stage_rgba8(&stage, WIDTH, HEIGHT, 0).unwrap();
+        for root in stage.roots().to_vec() {
+            stage.shift(root, [0.0, 0.0, 3.0]);
+        }
+        let mut recorder = SceneBundleRecorder::new_render_only(8, Default::default()).unwrap();
+        recorder.capture_terminal_still(&stage).unwrap();
+        let mut core = PlayerCore::load(&recorder.finish().unwrap().bytes).unwrap();
+        assert!(!core.bundle.has_camera_track());
+        core.set_viewport(WIDTH, HEIGHT).unwrap();
+        let camera = Camera::new(CameraConfig {
+            resolution: (WIDTH, HEIGHT),
+            fps: 8,
+            ..Default::default()
+        })
+        .unwrap();
+        let expected = native_pixels(&stage, &camera);
+        assert_ne!(
+            expected, flat,
+            "perspective must change the visible drawing"
+        );
+        assert!(crate::render_stage_rgba8(&stage, WIDTH, HEIGHT, 0).is_err());
+        assert_eq!(core.render_index(0).unwrap(), expected);
+        let mut scratch = vec![0; expected.len()];
+        core.render_index_into(0, &mut scratch).unwrap();
+        assert_eq!(scratch, expected);
     }
 
     #[test]

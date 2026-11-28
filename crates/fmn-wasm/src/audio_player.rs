@@ -9,13 +9,7 @@ use wasm_bindgen::{JsError, prelude::wasm_bindgen};
 
 impl PlayerCore {
     fn load_with_audio(bytes: &[u8]) -> Result<Self, PlayerError> {
-        Ok(Self {
-            bundle: TimelineBundle::from_bytes(bytes)?,
-            width: 0,
-            height: 0,
-            cursor: 0,
-            camera_surface: Default::default(),
-        })
+        Ok(Self::from_decoded(TimelineBundle::from_bytes(bytes)?))
     }
 }
 

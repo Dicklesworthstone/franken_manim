@@ -196,6 +196,7 @@ impl From<BundleReadError> for PlayerError {
 /// keeps for tier 1).
 pub(crate) struct PlayerCore {
     bundle: TimelineBundle,
+    needs_projection: bool,
     width: u32,
     height: u32,
     cursor: u32,
@@ -214,13 +215,18 @@ impl PlayerCore {
         if bundle.has_soundtrack() {
             return Err(BundleReadError::SoundtrackRequired.into());
         }
-        Ok(Self {
+        Ok(Self::from_decoded(bundle))
+    }
+
+    fn from_decoded(bundle: TimelineBundle) -> Self {
+        Self {
+            needs_projection: bundle.requires_camera(),
             bundle,
             width: 0,
             height: 0,
             cursor: 0,
             camera_surface: Default::default(),
-        })
+        }
     }
 
     fn set_viewport(&mut self, width: u32, height: u32) -> Result<(), PlayerError> {
@@ -265,7 +271,7 @@ impl PlayerCore {
         if self.width == 0 || self.height == 0 {
             return Err(PlayerError::Viewport("set_viewport before rendering"));
         }
-        if self.bundle.has_camera_track() {
+        if self.needs_projection {
             if index >= self.frame_count() {
                 return Err(PlayerError::FrameOutOfRange {
                     index,
@@ -312,7 +318,7 @@ impl PlayerCore {
                 height: self.height,
             });
         }
-        if self.bundle.has_camera_track() {
+        if self.needs_projection {
             return camera_player::render_into(self, index, dst);
         }
         let stage = self.stage_at(index)?;
@@ -323,9 +329,9 @@ impl PlayerCore {
 }
 
 /// A loaded FMTL/1 timeline bundle, ready to scrub and render frames to
-/// RGBA8 pixels through Lumen. Minor-0 bundles keep the planar path; minor-1
-/// bundles reconstruct their recorded camera alongside geometry and use the
-/// same camera-aware CPU renderer as native playback.
+/// RGBA8 pixels through Lumen. Flat drawings use affine projection. Legacy
+/// 3D drawings use a fixed viewport camera, and recorded cameras retain
+/// their authored view throughout playback.
 ///
 /// ```text
 /// const player = FmnPlayer.from_bundle(await (await fetch("bundle.fmtl")).arrayBuffer());
@@ -382,8 +388,7 @@ impl FmnPlayer {
         self.core.frame_count()
     }
 
-    /// Whether playback uses a captured camera, light, background and sample
-    /// policy instead of the legacy planar viewport.
+    /// Whether the recording owns the camera, light, background and sample policy.
     #[wasm_bindgen(getter)]
     pub fn has_camera_track(&self) -> bool {
         self.core.bundle.has_camera_track()

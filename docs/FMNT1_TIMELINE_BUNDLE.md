@@ -142,8 +142,11 @@ and sample policy are authoritative; `render_bundle` refuses an explicit camera
 override. The WASM `FmnPlayer` also consumes the paired reconstruction API and
 renders with `RetainedFrameRenderer::render_with_camera`, preserving recorded
 pose, background, lighting and sample policy. Its `has_camera_track` getter
-identifies this route. Caller-buffer rendering keeps the same validation and
-storage-reuse contract; minor-0 bundles retain their existing planar path.
+identifies an authored camera track. With no track, the CLI and browser use
+affine rendering for flat drawings and a fixed viewport camera for a recording
+whose visible geometry or paint requires projection. The browser fits the
+default camera frame to the canvas aspect ratio. Caller-buffer rendering keeps
+the same validation and storage-reuse contract.
 WASM playback remains standard-only, not part of the certified platform matrix.
 Other geometry-only consumers must adopt the paired reconstruction API before
 claiming support.
