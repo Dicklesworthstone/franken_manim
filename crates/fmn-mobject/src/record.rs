@@ -573,6 +573,23 @@ impl RecordBuffer {
         self.read_column_into(field, &mut out).then_some(out)
     }
 
+    /// Whether any three-lane point lies outside the XY plane after placement.
+    /// Reads the authoritative rows without allocating a separate point column.
+    #[must_use]
+    pub fn has_nonplanar_points(&self, placement: crate::Placement) -> bool {
+        let Some(offset) = self.schema.offset("point") else {
+            return false;
+        };
+        if self.schema.field_width("point") != Some(3) {
+            return false;
+        }
+        let cells = self.storage.cells.read().expect("storage lock poisoned");
+        (0..self.len).any(|row| {
+            let i = row * self.schema.stride() + offset;
+            placement.apply_point([cells[i], cells[i + 1], cells[i + 2]].map(f64::from))[2] != 0.0
+        })
+    }
+
     /// Extract a record-major column into reusable storage. An existing
     /// allocation is retained when its capacity is sufficient. Like
     /// [`RecordBuffer::read_column`], this reads the authoritative records on

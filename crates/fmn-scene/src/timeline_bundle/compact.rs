@@ -12,7 +12,7 @@ use std::sync::Arc;
 use fmn_hash::SerialError;
 use fmn_hash::serial::{Reader, Writer};
 use fmn_mobject::persist::PersistError;
-use fmn_mobject::{BatchKey, IdBuildHasher, Mob, ProgramKind, Snapshot, Stage};
+use fmn_mobject::{IdBuildHasher, Mob, Snapshot, Stage};
 
 use super::{BundleError, BundleReadError};
 
@@ -611,7 +611,16 @@ fn validate_snapshot(bytes: &[u8]) -> Result<bool, PersistError> {
 /// Each live vertex is enqueued at most once, independent of placement count.
 /// The admitted vertex count also gives the regression a deterministic work
 /// bound without allocating the potentially enormous draw plan it replaces.
-fn reachable_camera_requirement(stage: &Stage) -> Result<(bool, usize), PersistError> {
+pub(super) fn reachable_camera_requirement(stage: &Stage) -> Result<(bool, usize), PersistError> {
+    reachable_draw_requirement(stage, |_, entry| {
+        fmn_render::camera::planar_draw_refusal(entry).is_some()
+    })
+}
+
+pub(super) fn reachable_draw_requirement(
+    stage: &Stage,
+    mut needs_camera: impl FnMut(Mob, &fmn_mobject::Entry) -> bool,
+) -> Result<(bool, usize), PersistError> {
     let mut seen = HashSet::<Mob, IdBuildHasher>::default();
     let mut pending = Vec::new();
     for &root in stage.roots() {
@@ -621,11 +630,7 @@ fn reachable_camera_requirement(stage: &Stage) -> Result<(bool, usize), PersistE
         let Some(entry) = stage.get(mob) else {
             continue;
         };
-        if !entry.buffer.is_empty()
-            && entry.paints()
-            && BatchKey::of(stage, mob)
-                .is_some_and(|key| key.program != ProgramKind::Vector || key.uniforms.depth_test)
-        {
+        if !entry.buffer.is_empty() && entry.paints() && needs_camera(mob, entry) {
             return Ok((true, seen.len()));
         }
         for &child in entry.submobjects() {
@@ -1178,6 +1183,14 @@ mod tests {
         builder.append(bytes, Limits::DEFAULT.max_total).unwrap();
         let frames = decode(&encode(&builder.finish()), 1);
         assert!(!frames.requires_camera());
+
+        stage.shift(root, [0.0, 0.0, 1.0]);
+        let mut builder = CompactFramesBuilder::new();
+        builder
+            .append(stage.snapshot_bytes().unwrap(), Limits::DEFAULT.max_total)
+            .unwrap();
+        assert!(decode(&encode(&builder.finish()), 1).requires_camera());
+        stage.shift(root, [0.0, 0.0, -1.0]);
 
         stage.attach(root, detached).unwrap();
         assert!(reachable_camera_requirement(&stage).unwrap().0);

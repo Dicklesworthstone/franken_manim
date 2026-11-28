@@ -15,7 +15,7 @@
 mod capture;
 mod planar;
 pub use capture::{CameraSample, CameraSampleError};
-pub use planar::{PlanarCapturePolicy, planar_stage_refusal};
+pub use planar::{PlanarCapturePolicy, planar_draw_refusal, planar_stage_refusal};
 
 use fmn_core::AaPolicy;
 use fmn_core::color::{LinearRgba, Srgb};

@@ -4,7 +4,7 @@
 //! The baseline is derived from output parameters, never from a live frame
 //! that scene code may already have moved, rotated or zoomed.
 
-use fmn_mobject::{ProgramKind, Stage};
+use fmn_mobject::{Entry, RenderPrimitive, Stage};
 
 use super::{
     Camera, CameraError, DEFAULT_FOVY, DEFAULT_FRAME_CENTER, DEFAULT_FRAME_SHAPE, IDENTITY_QUAT,
@@ -89,29 +89,32 @@ pub fn planar_stage_refusal(stage: &Stage) -> Option<&'static str> {
         let Some(entry) = stage.get(item.mob) else {
             return Some("stale drawable");
         };
-        let uniforms = entry.uniforms();
-        if item.key.program != ProgramKind::Vector
-            || uniforms.depth_test
-            || uniforms.shading != [0.0; 3]
-            || uniforms.clip_planes != [[0.0; 4]; 4]
-        {
-            return Some(
-                "depth, raster primitives, lighting or clip planes require a camera-bearing bundle",
-            );
+        if let Some(reason) = planar_draw_refusal(entry) {
+            return Some(reason);
         }
-        if uniforms.is_fixed_in_frame != 0.0 || uniforms.scale_stroke_with_zoom {
-            return Some("fixed-in-frame or zoom-scaled strokes require a camera-bearing bundle");
-        }
-        let placement = entry.placement();
-        if let Some(points) = entry.buffer.read_column("point")
-            && points
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .any(|point| placement.apply_point(point.map(f64::from))[2] != 0.0)
-        {
-            return Some("nonplanar geometry requires a camera-bearing bundle");
-        }
+    }
+    None
+}
+
+/// Projection requirements for one drawable. Callers select visible entries
+/// through the draw plan or the bundle reader's bounded reachability walk.
+#[must_use]
+pub fn planar_draw_refusal(entry: &Entry) -> Option<&'static str> {
+    let uniforms = entry.uniforms();
+    if entry.render_primitive() != RenderPrimitive::Vector
+        || uniforms.depth_test
+        || uniforms.shading != [0.0; 3]
+        || uniforms.clip_planes != [[0.0; 4]; 4]
+    {
+        return Some(
+            "depth, raster primitives, lighting or clip planes require a camera-bearing bundle",
+        );
+    }
+    if uniforms.is_fixed_in_frame != 0.0 || uniforms.scale_stroke_with_zoom {
+        return Some("fixed-in-frame or zoom-scaled strokes require a camera-bearing bundle");
+    }
+    if entry.buffer.has_nonplanar_points(entry.placement()) {
+        return Some("nonplanar geometry requires a camera-bearing bundle");
     }
     None
 }

@@ -141,9 +141,7 @@ impl BundleCapture {
     }
 
     fn validate_stage(stage: &Stage) -> PyResult<()> {
-        // A flat bundle is portable to both existing consumers. In particular,
-        // a z-bearing Vector does not currently set requires_camera(), so the
-        // shared rule tests actual point lanes rather than only program tags.
+        // Use the same placement and paint requirements as native bundle replay.
         match crate::planar_stage_refusal(stage) {
             Some(reason) => Err(capability(reason)),
             None => Ok(()),

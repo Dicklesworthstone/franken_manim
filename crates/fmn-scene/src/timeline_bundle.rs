@@ -269,6 +269,37 @@ pub struct TimelineBundle {
     soundtrack: Option<BundleSoundtrack>,
 }
 
+/// FMTL interpolates object-space records and their affine placement separately.
+/// Two endpoint pictures can therefore both lie in XY while their intermediate
+/// products leave it. Certify local XY geometry and placements that map the
+/// entire XY plane back to itself throughout straight interpolation.
+fn pure_requires_camera(begin: &Snapshot, end: &Snapshot, path: PathFunc) -> bool {
+    if matches!(path, PathFunc::Arc { angle, axis } if angle.abs() >= fmn_anim::STRAIGHT_PATH_THRESHOLD && (axis[0] != 0.0 || axis[1] != 0.0))
+    {
+        return true;
+    }
+    let begin = begin.materialize();
+    let end = end.materialize();
+    let needs_camera = |entry: &fmn_mobject::Entry| {
+        let placement = entry.placement();
+        let [zx, zy, zz] = placement.linear()[2];
+        zx != 0.0
+            || zy != 0.0
+            || placement.translation()[2] != 0.0
+            || fmn_render::camera::planar_draw_refusal(entry).is_some()
+            // With unit Z scale the preceding placed-point check already
+            // examined local Z. Otherwise a flattened or underflowing scale
+            // could hide nonplanar local records at this endpoint.
+            || (zz != 1.0 && entry.buffer.has_nonplanar_points(fmn_mobject::Placement::IDENTITY))
+    };
+    // Replay visits the begin roots, even when a corresponding end entry is
+    // detached. The shared DAG walk inspects each reachable handle only once.
+    compact::reachable_draw_requirement(&begin, |mob, entry| {
+        needs_camera(entry) || end.get(mob).is_some_and(needs_camera)
+    })
+    .map_or(true, |(required, _)| required)
+}
+
 impl TimelineBundle {
     /// Decode and validate an FMTL/1 artifact.
     ///
@@ -511,10 +542,11 @@ impl TimelineBundle {
 
     /// Whether any visible captured draw requires Lumen's perspective camera.
     ///
-    /// Inspect each stored keyframe at most once, not each reconstructed frame.
-    /// Pure endpoints share a proven topology/program law; recorded segments
-    /// inspect all their captured snapshots. Detached animation targets and
-    /// empty segments do not choose an output projection. No updater executes.
+    /// Recorded segments inspect their captured geometry. A pure segment
+    /// checks the begin drawables and their matching end entries to establish
+    /// that interpolating records and placement preserves the XY plane.
+    /// The scan is independent of the number of reconstructed frames.
+    /// Unreferenced targets and empty segments are skipped.
     /// Call before consuming this bundle into worker-shareable frame jobs.
     #[must_use]
     pub fn requires_camera(&self) -> bool {
@@ -522,15 +554,10 @@ impl TimelineBundle {
             return true;
         }
         fn needs_camera(snapshot: &Snapshot) -> bool {
-            snapshot
-                .materialize()
-                .draw_plan()
-                .items()
-                .iter()
-                .any(|item| {
-                    item.key.program != fmn_mobject::ProgramKind::Vector
-                        || item.key.uniforms.depth_test
-                })
+            // If scratch for the bounded walk is unavailable, the caller
+            // cannot establish that affine projection is sufficient.
+            compact::reachable_camera_requirement(&snapshot.materialize())
+                .map_or(true, |(required, _)| required)
         }
         self.segments
             .iter()
@@ -538,9 +565,9 @@ impl TimelineBundle {
             .any(|(data, planned)| {
                 planned.n_frames != 0
                     && match data {
-                        SegmentData::Pure { begin, end, .. } => {
-                            needs_camera(begin) || needs_camera(end)
-                        }
+                        SegmentData::Pure {
+                            begin, end, path, ..
+                        } => pure_requires_camera(begin, end, *path),
                         SegmentData::Stateful { frames } => frames.iter().any(needs_camera),
                         SegmentData::Compact(frames) => frames.requires_camera(),
                     }
@@ -1274,6 +1301,64 @@ mod tests {
     }
 
     #[test]
+    fn pure_projection_accounts_for_interpolated_local_points_and_placement() {
+        let (mut stage, mob) = stage_with_mob();
+        let begin = stage.snapshot();
+        // A uniform zoom changes Z scale too; ordinary flat geometry still
+        // qualifies for planar rendering at every intermediate sample.
+        let mut scaled = begin.materialize();
+        scaled
+            .set_placement(
+                mob,
+                fmn_mobject::Placement::new(
+                    [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+                    [0.0; 3],
+                ),
+            )
+            .unwrap();
+        assert!(!pure_requires_camera(
+            &begin,
+            &scaled.snapshot(),
+            PathFunc::Straight
+        ));
+
+        // World Z is zero at both endpoints. At alpha one half the first
+        // local point is (0.5, 1, -0.5) and the interpolated z'=0.5x+z
+        // sends it to z=-0.25.
+        let end_points = [1.0, 1.0, -1.0, 0.0, -1.0, 0.0, 2.0, -1.0, -2.0];
+        stage
+            .get_mut(mob)
+            .unwrap()
+            .buffer
+            .write_range("point", 0, &end_points);
+        stage
+            .set_placement(
+                mob,
+                fmn_mobject::Placement::new(
+                    [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [1.0, 0.0, 1.0]],
+                    [0.0; 3],
+                ),
+            )
+            .unwrap();
+        assert!(fmn_render::camera::planar_draw_refusal(stage.get(mob).unwrap()).is_none());
+        for detached in [false, true] {
+            if detached {
+                stage.remove_from_scene(mob);
+            }
+            let end = stage.snapshot();
+            let midpoint = interpolate_between(&begin, &end, 0.5, PathFunc::Straight);
+            let entry = midpoint.get(mob).unwrap();
+            let point: [f32; 3] = entry.buffer.read(0, "point").unwrap().try_into().unwrap();
+            assert_eq!(
+                entry.placement().apply_point(point.map(f64::from))[2],
+                -0.25
+            );
+            assert!(fmn_render::camera::planar_draw_refusal(entry).is_some());
+            assert!(pure_requires_camera(&begin, &end, PathFunc::Straight));
+        }
+    }
+
+    #[test]
     fn pure_proof_compares_glow_uniforms_even_when_records_are_identical() {
         let (mut stage, mob) = stage_with_mob();
         let before = stage.snapshot().materialize();
@@ -1481,6 +1566,27 @@ mod tests {
         let (_, _, plan, kinds) = inspect(&bytes);
         assert_eq!(plan.segments().len(), 1);
         assert_eq!(kinds, vec![0], "a pure wait reconstructs trivially");
+    }
+
+    #[test]
+    fn camera_selection_follows_visible_placed_points_and_paint() {
+        let (mut stage, mob) = stage_with_mob();
+        let hidden = stage.add(test_mobject(TRIANGLE));
+        stage.shift(hidden, [0.0, 0.0, 2.0]);
+        let requires_camera = |stage: &mut Stage| {
+            let mut timeline = Timeline::new(4).unwrap();
+            timeline.wait(0.5).unwrap();
+            let bytes = export_timeline_bundle(timeline, stage, &RngRoot::from_seed(0)).unwrap();
+            TimelineBundle::from_bytes(&bytes)
+                .unwrap()
+                .requires_camera()
+        };
+        assert!(!requires_camera(&mut stage));
+        stage.shift(mob, [0.0, 0.0, 1.0]);
+        assert!(requires_camera(&mut stage));
+        stage.shift(mob, [0.0, 0.0, -1.0]);
+        stage.get_mut(mob).unwrap().uniforms_mut().clip_planes[0] = [1.0, 0.0, 0.0, 0.0];
+        assert!(requires_camera(&mut stage));
     }
 
     #[test]
