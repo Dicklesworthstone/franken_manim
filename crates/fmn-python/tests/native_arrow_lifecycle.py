@@ -178,6 +178,43 @@ class NativeArrowLifecycle(unittest.TestCase):
                     scene.wait(1/30)
                     self.assertTrue(ticks)
 
+    def test_decorated_arrow_fits_nested_children_to_the_new_shaft_and_tip(self):
+        for bound in (False, True):
+            for end in (m.LEFT * 2, m.UP * 2, m.OUT * 2):
+                with self.subTest(bound=bound, end=end):
+                    start = np.array([1., -.5, .25])
+                    arrow = m.Arrow(m.LEFT, m.RIGHT, buff=0)
+                    # The head base is the construction origin. Its distance
+                    # from the placed tip is known in any orientation.
+                    marker = m.VectorizedPoint(m.ORIGIN)
+                    arrow.add(m.VGroup(marker))
+                    if bound:
+                        scene = m.Scene()
+                        scene.add(arrow)
+                    arrow.put_start_and_end_on(start, start + end)
+                    _, _, tip_length = arrow.get_key_dimensions(np.linalg.norm(end))
+                    self.assert_points(marker.get_center(),
+                                       start + end - tip_length * end / np.linalg.norm(end))
+                    self.assert_points(arrow.get_start(), start)
+                    self.assert_points(arrow.get_end(), start + end)
+
+    def test_animated_scaled_arrow_moves_become_padding_with_the_outline(self):
+        # Pinned Reference, API-fuzzer seed 34 case 005640 (fm-5wq.67).
+        polygon = m.Polygon(*np.array([
+            [-1.02, 1.7, 0.], [2.2, .53, 0.], [.71, .91, 0.],
+            [-.65, .14, 0.], [1.28, -2.39, 0.],
+        ]))
+        dashes = m.DashedLine(np.array([2.02, .19, 0.]), np.array([-2.13, 2.12, 0.]))
+        arrow = m.Arrow(np.array([1.09, 1.39, 0.]), np.array([-2.8, 1.97, 0.]), buff=.14)
+        dashes.become(polygon)
+        arrow = arrow.copy()
+        arrow.become(dashes)
+        self.assertEqual(len(arrow.submobjects), 46)
+        scene = m.Scene()
+        scene.play(arrow.animate.scale(1.46))
+        np.testing.assert_allclose(arrow[0].get_center(), [-.736, -.344, 0.], atol=.002)
+        np.testing.assert_allclose(arrow.get_center(), [-.645, -.001, 0.], atol=.002)
+
     def test_same_count_views_remain_live_and_resized_views_detach(self):
         obj = m.Arrow(m.LEFT, m.RIGHT, buff=0)
         points = obj.get_points()

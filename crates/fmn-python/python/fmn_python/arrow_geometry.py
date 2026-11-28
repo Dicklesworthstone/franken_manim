@@ -45,16 +45,33 @@ def install_arrow_geometry(native):
         # Stage the entire native outline before touching live records. The
         # original detached builder installed a new tree, dropping custom
         # dtype lanes and init_data-owned children on every scale/rebuild.
-        candidate = g["_native_shell_factory"]()
-        specs, tip_index = candidate._build_arrow(
-            g["_native_shell_factory"], start, end, float(buff), float(path_arc),
-            self.thickness, self.tip_width_ratio, self.tip_angle,
-            self.max_tip_length_to_length_ratio, self.max_width_to_length_ratio,
-        )
-        if specs:
-            raise RuntimeError("a point-only native Arrow builder returned children")
-        self.set_points(candidate.get_points())
-        self.tip_index = tip_index
+        recipe = (start, end, float(buff), float(path_arc), self.thickness,
+                  self.tip_width_ratio, self.tip_angle, self.max_tip_length_to_length_ratio,
+                  self.max_width_to_length_ratio)
+        if self.submobjects:
+            points, tip_index, tail, yaw, tilt = self._arrow_family_outline(*recipe)
+            # Construction-space children, including alignment padding from
+            # become(), participate in the final fit of the rebuilt outline.
+            # Use the public affine operations to traverse the same family
+            # once on both scene-owned and detached objects.
+            if not (np.isfinite((yaw, tilt)).all() and np.isfinite(tail).all()
+                    and np.isfinite(points).all()
+                    and np.max(np.abs(points)) <= np.finfo(np.float32).max
+                    and np.max(np.abs(tail)) <= np.finfo(np.float32).max):
+                raise ValueError("arrow placement must have finite f32-representable geometry")
+            self.set_points(points)
+            self.tip_index = tip_index
+            self.rotate(yaw)
+            axis = g["_space_rotate_vector"](self.get_unit_vector(), -g["_math"].pi / 2)
+            self.rotate(tilt, axis=axis)
+            self.shift(np.array(tail) - self.get_start())
+        else:
+            candidate = g["_native_shell_factory"]()
+            specs, tip_index = candidate._build_arrow(g["_native_shell_factory"], *recipe)
+            if specs:
+                raise RuntimeError("a point-only native Arrow builder returned children")
+            self.set_points(candidate.get_points())
+            self.tip_index = tip_index
         self.start, self.end = np.array(start), np.array(end)
         return self
 

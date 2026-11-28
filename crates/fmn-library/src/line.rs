@@ -519,6 +519,21 @@ pub struct Arrow {
     style: Style,
 }
 
+/// A filled arrow in its construction coordinates and the final endpoint fit.
+/// A front door with live child objects applies this fit to the entire family.
+pub struct ArrowOutline {
+    /// Shaft and head before the final rotations and shift.
+    pub geometry: VMobject,
+    /// Index of the tip in the outline.
+    pub tip_index: usize,
+    /// Buffered world-space start of the shaft.
+    pub start: Vec3,
+    /// Rotation about OUT, followed by a tilt around the turned shaft's transverse axis.
+    pub yaw: f64,
+    /// Out-of-plane rotation in radians.
+    pub tilt: f64,
+}
+
 /// The Reference's `Arrow.tickness_multiplier` (its spelling).
 pub const THICKNESS_MULTIPLIER: f64 = 0.015;
 
@@ -649,6 +664,44 @@ impl Arrow {
     /// # Errors
     /// The arc-component contract's typed refusals (fm-4tb.1).
     pub fn build_with_tip_index(self) -> Result<(VMobject, usize), GeomError> {
+        let ArrowOutline {
+            geometry: built,
+            tip_index,
+            start,
+            yaw,
+            tilt,
+        } = self.build_outline()?;
+        let center = built.center_point();
+        let turned = built.rotated_about(yaw, OUT, center);
+        // The out-of-plane tilt, which is a no-op for a planar arrow and
+        // the whole story for one pointing out of the screen.
+        let axis = space_ops::rotate_vector(
+            space_ops::normalize(arrow_vector(&turned, tip_index)),
+            -PI / 2.0,
+            OUT,
+        );
+        let center = turned.center_point();
+        let tilted = turned.rotated_about(tilt, axis, center);
+
+        let shifted = tilted
+            .clone()
+            .shifted(sub(start, arrow_start(&tilted, tip_index)));
+        Ok((
+            shifted.with_shape(ShapeTag::Line {
+                start: self.start,
+                end: self.end,
+                path_arc: self.path_arc,
+                buff: self.buff,
+            }),
+            tip_index,
+        ))
+    }
+
+    /// Build the canonical local outline and its endpoint fit before placing it.
+    ///
+    /// # Errors
+    /// The same typed arc-component refusals as [`Self::build`].
+    pub fn build_outline(self) -> Result<ArrowOutline, GeomError> {
         let vect = sub(self.end, self.start);
         let length = space_ops::get_norm(vect).max(1e-8);
         let unit = space_ops::normalize(vect);
@@ -755,41 +808,16 @@ impl Arrow {
             let _ = path.add_line_to(first, true);
         }
 
-        let built = VMobject::from_path(&path).with_style(self.style);
-        let current = arrow_vector(&built, tip_index);
-        let center = built.center_point();
-        let turned = built.rotated_about(
-            space_ops::angle_of_vector(vect) - space_ops::angle_of_vector(current),
-            OUT,
-            center,
-        );
-        // The out-of-plane tilt, which is a no-op for a planar arrow and
-        // the whole story for one pointing out of the screen.
+        let geometry = VMobject::from_path(&path).with_style(self.style);
+        let current = arrow_vector(&geometry, tip_index);
         let unit = space_ops::normalize(vect);
-        let axis = space_ops::rotate_vector(
-            space_ops::normalize(arrow_vector(&turned, tip_index)),
-            -PI / 2.0,
-            OUT,
-        );
-        let center = turned.center_point();
-        let tilted = turned.rotated_about(
-            PI / 2.0 - fmn_dmath::acos(unit[2].clamp(-1.0, 1.0)),
-            axis,
-            center,
-        );
-
-        let shifted = tilted
-            .clone()
-            .shifted(sub(start, arrow_start(&tilted, tip_index)));
-        Ok((
-            shifted.with_shape(ShapeTag::Line {
-                start: self.start,
-                end: self.end,
-                path_arc: self.path_arc,
-                buff: self.buff,
-            }),
+        Ok(ArrowOutline {
+            geometry,
             tip_index,
-        ))
+            start,
+            yaw: space_ops::angle_of_vector(vect) - space_ops::angle_of_vector(current),
+            tilt: PI / 2.0 - fmn_dmath::acos(unit[2].clamp(-1.0, 1.0)),
+        })
     }
 }
 

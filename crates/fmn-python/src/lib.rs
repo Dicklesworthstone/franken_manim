@@ -7363,6 +7363,40 @@ impl BridgeMobject {
         Ok((install_native_tree(slf, factory, built)?, tip_index))
     }
 
+    /// Construct the unplaced outline for an Arrow that already owns descendants.
+    /// Python fits the full live family using the same yaw, tilt and buffered start.
+    #[staticmethod]
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn _arrow_family_outline(
+        start: [f64; 3],
+        end: [f64; 3],
+        buff: f64,
+        path_arc: f64,
+        thickness: f64,
+        tip_width_ratio: f64,
+        tip_angle: f64,
+        max_tip_length_to_length_ratio: f64,
+        max_width_to_length_ratio: f64,
+    ) -> PyResult<(Vec<[f64; 3]>, usize, [f64; 3], f64, f64)> {
+        let outline = fmn_library::line::Arrow::new(start, end)
+            .buff(buff)
+            .path_arc(path_arc)
+            .thickness(thickness)
+            .tip_width_ratio(tip_width_ratio)
+            .tip_angle(tip_angle)
+            .max_tip_length_to_length_ratio(max_tip_length_to_length_ratio)
+            .max_width_to_length_ratio(max_width_to_length_ratio)
+            .build_outline()
+            .map_err(native_error)?;
+        Ok((
+            outline.geometry.points().to_vec(),
+            outline.tip_index,
+            outline.start,
+            outline.yaw,
+            outline.tilt,
+        ))
+    }
+
     /// Rebuild a scene-bound filled Arrow at new endpoints without changing
     /// its arena identity. Atlas owns the outline/tip proportions; Marionette
     /// writes the new world-space run and resets any old affine placement.
