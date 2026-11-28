@@ -9,7 +9,7 @@ use fmn_anim::FramePacket;
 use fmn_config::Config;
 use fmn_core::color::{HexParseError, Srgb};
 use fmn_geom::GeomError;
-use fmn_library::svg_export::stage_svg_document_with_background;
+use fmn_library::svg_export::{SvgExportError, stage_svg_document_with_background_and_limit};
 use fmn_output::{SinkAdapterError, SvgPublicationConfig, SvgPublicationReport, publish_svg_new};
 use fmn_platform::clock::StdClock;
 use fmn_platform::fs::{FileSystem, FsError, StdFs};
@@ -23,7 +23,8 @@ use fmn_tex::{TexSession, TypesetSessionReport};
 
 use crate::{ProgramAdapter, SceneConstruct};
 
-/// Native scene-to-SVG configuration. No pixel pipeline or encoder is created.
+/// Native scene-to-SVG configuration. Images retain their own embedded pixels;
+/// the scene does not need a raster frame pipeline.
 #[derive(Clone, Debug)]
 pub struct SvgRenderOptions {
     /// New file destination; existing files, directories and links are refused.
@@ -157,6 +158,7 @@ pub enum SvgRenderError {
     Color(HexParseError),
     Projection(SvgProjectionError),
     Geometry(GeomError),
+    Export(SvgExportError),
     FileSystem(FsError),
     Publication(SinkAdapterError),
 }
@@ -170,6 +172,7 @@ impl fmt::Display for SvgRenderError {
             Self::Color(error) => error.fmt(f),
             Self::Projection(error) => error.fmt(f),
             Self::Geometry(error) => error.fmt(f),
+            Self::Export(error) => error.fmt(f),
             Self::FileSystem(error) => error.fmt(f),
             Self::Publication(error) => error.fmt(f),
         }
@@ -185,6 +188,7 @@ impl std::error::Error for SvgRenderError {
             Self::Color(error) => Some(error),
             Self::Projection(error) => Some(error),
             Self::Geometry(error) => Some(error),
+            Self::Export(error) => Some(error),
             Self::FileSystem(error) => Some(error),
             Self::Publication(error) => Some(error),
         }
@@ -196,7 +200,8 @@ impl std::error::Error for SvgRenderError {
 /// The existing clock executes animations, updaters and teardown normally.
 /// Only the completed state is projected. Camera geometry, fixed overlays,
 /// background and zoom-dependent strokes use Lumen's shared vector admission.
-/// Nonrepresentable images, surfaces, gradients and depth/perspective effects
+/// Affine image planes embed their original pixels alongside vector geometry.
+/// Nonrepresentable image maps, surfaces, gradients and depth effects
 /// fail before output creation. Chisel's ordinary SVG paint/compositing contract
 /// applies; browser antialiasing is not Lumen's raster coverage.
 ///
@@ -350,15 +355,19 @@ fn publish(
     let projected = project_svg_stage(scene.stage(), camera, options.geometry)
         .map_err(SvgRenderError::Projection)?;
     let (width, height) = camera.pixel_shape();
-    let document = stage_svg_document_with_background(
+    let document = stage_svg_document_with_background_and_limit(
         &projected,
         f64::from(width),
         f64::from(height),
         f64::from(width),
         f64::from(height),
         Some(camera.background()),
+        usize::try_from(options.max_output_bytes).unwrap_or(usize::MAX),
     )
-    .map_err(SvgRenderError::Geometry)?;
+    .map_err(|error| match error {
+        SvgExportError::Geometry(error) => SvgRenderError::Geometry(error),
+        error => SvgRenderError::Export(error),
+    })?;
     let artifact = publish_svg_new(
         fs,
         &SvgPublicationConfig {

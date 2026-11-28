@@ -2,11 +2,11 @@
 //!
 //! No Python serializer, raster fallback, external fonts, or framebuffer is
 //! involved. The native scene clock still reaches every semantic endpoint.
-//! SVG is an explicitly bounded flat-paint vector format, not a promise to
-//! reproduce Lumen's antialiasing or linear-light compositing in a browser.
+//! SVG combines bounded flat-paint vectors with embedded affine image planes.
+//! The browser supplies its own antialiasing and compositing.
 
 use super::*;
-use fmn_library::svg_export::stage_svg_document_with_background;
+use fmn_library::svg_export::{SvgExportError, stage_svg_document_with_background_and_limit};
 use fmn_render::svg::{SvgLimits, SvgProjectionError, project_svg_stage};
 
 const MAX_SVG_BYTES: u64 = 64 * 1024 * 1024;
@@ -88,6 +88,10 @@ impl SvgSession {
     }
 
     pub(super) fn finish(self, scene: &Scene) -> PyResult<(PortalArtifactReport, String, usize)> {
+        let mut image_inputs = portal_raster::ImageInputs::new(false);
+        image_inputs
+            .observe(scene.stage().image_resources())
+            .map_err(native_error)?;
         let document = scene_document(scene.stage(), &self.camera)?;
         let report = fmn_output::publish_svg_new(
             &fmn_platform::fs::StdFs,
@@ -105,11 +109,11 @@ impl SvgSession {
                 frame_count: 1,
                 bytes: report.bytes,
                 digest: report.digest,
-                invocations: Vec::new(),
+                invocations: image_inputs.invocations(),
                 audio_inputs: Vec::new(),
                 audio_dither_seed: None,
                 hdr_pq: None,
-                image_inputs: Vec::new(),
+                image_inputs: std::mem::take(&mut image_inputs.inputs),
                 routes: crate::PortalRoutes::default(),
                 tuning: None,
             },
@@ -131,16 +135,22 @@ fn scene_document(stage: &Stage, camera: &Camera) -> PyResult<String> {
     let (width, height) = camera.pixel_shape();
     // The native exporter owns SVG syntax, y inversion, style and pass order.
     // Both frame extents are now pixel units, so its conventional SVG stroke
-    // widths remain pixels. No frame buffer or PNG is embedded in the document.
-    stage_svg_document_with_background(
+    // widths remain pixels. Image resources embed separately from vector paths.
+    stage_svg_document_with_background_and_limit(
         &projected,
         f64::from(width),
         f64::from(height),
         f64::from(width),
         f64::from(height),
         Some(camera.background()),
+        MAX_SVG_BYTES as usize,
     )
-    .map_err(native_error)
+    .map_err(|error| match error {
+        SvgExportError::Unsupported(_) | SvgExportError::ImageLimit => {
+            CapabilityError::new_err(error.to_string())
+        }
+        error => native_error(error),
+    })
 }
 
 /// Production vector output and its observed determinism/failure witnesses.
@@ -149,6 +159,9 @@ pub struct PortalSvgReport {
     pub document: Vec<u8>,
     pub thread_counts: u64,
     pub failure_paths: u64,
+    pub image_document: Vec<u8>,
+    pub image_thread_counts: u64,
+    pub image_failure_paths: u64,
 }
 
 #[cfg(any(test, feature = "gauntlet"))]
@@ -179,6 +192,15 @@ pub fn run_portal_gauntlet_svg() -> Result<PortalSvgReport, String> {
                 .extract()
                 .map_err(|error: PyErr| error.to_string())?,
             failure_paths: get("_svg_failure_paths")?
+                .extract()
+                .map_err(|error: PyErr| error.to_string())?,
+            image_document: get("_svg_image_document")?
+                .extract()
+                .map_err(|error: PyErr| error.to_string())?,
+            image_thread_counts: get("_svg_image_thread_counts")?
+                .extract()
+                .map_err(|error: PyErr| error.to_string())?,
+            image_failure_paths: get("_svg_image_failure_paths")?
                 .extract()
                 .map_err(|error: PyErr| error.to_string())?,
         })
@@ -218,7 +240,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_refuses_gradient_perspective_and_depth_instead_of_flattening_them() {
+    fn svg_refuses_varying_paint_and_depth_but_preserves_perspective_vectors() {
         let mut stage = Stage::new();
         let shape = stage.add(fmn_library::Square::new().build());
         stage.add_to_scene(shape).unwrap();
@@ -227,7 +249,7 @@ mod tests {
         assert!(scene_document(&stage, &camera).is_err());
         stage.uniforms_mut(shape).unwrap().depth_test = false;
         camera.frame_mut().rotate(0.5, [1.0, 0.0, 0.0]).unwrap();
-        assert!(scene_document(&stage, &camera).is_err());
+        assert!(scene_document(&stage, &camera).is_ok());
         camera = Camera::new(CameraConfig::default()).unwrap();
         stage
             .get_mut(shape)

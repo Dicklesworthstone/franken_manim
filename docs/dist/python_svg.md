@@ -1,9 +1,11 @@
-# Python vector output
+# Python SVG output
 
 `Scene.render("diagram.svg")`, `Scene.render_session("diagram.svg")`, and
 `fmn-python --format svg` export the final native scene as an SVG document.
 Text and mathematics are native glyph outlines: the SVG does not need fonts
 installed in its viewer, invoke a typesetter, or contain a raster screenshot.
+`ImageMobject` assets can be embedded alongside those paths, making an
+illustrated diagram portable as a single SVG file.
 
 ```python
 from manimlib import Scene, Square, Tex, RIGHT, UP
@@ -30,9 +32,10 @@ fmn-python lesson.py --write_all --format svg --transparent --video_dir diagrams
 
 ## What the document represents
 
-SVG is **final-state vector output**, not an animated SVG or a frame sequence.
+SVG is **final-state output**, not an animated SVG or a frame sequence.
 The native skip/final-state timeline runs the scene to its semantic endpoint,
-then serializes its final quadratic paths. Camera pan, zoom, rotation and
+then serializes its final quadratic paths and admitted image planes. Camera pan,
+zoom, rotation and
 fixed-in-frame attachment use the actual native camera. Families retain
 native painter order and shared-object placements. `stroke_behind` emits two
 adjacent vector paint passes in the appropriate order. Camera backgrounds are
@@ -52,7 +55,7 @@ and fractional fixed-frame attachment. It starts with BN-09's 16 quadratic
 components per full ellipse, doubling when necessary to keep curve error within
 0.05 output pixel. Rounding into native point records is checked against another
 0.05 pixel bound. This conversion preserves the silhouette within 0.1 pixel; the
-SVG viewer supplies edge antialiasing. It does not embed raster pixels.
+SVG viewer supplies edge antialiasing. Dot discs remain vector paths.
 
 Tilted cameras and paths with points at different depths can produce rational
 quadratic curves in screen space. The exporter subdivides these into SVG
@@ -67,9 +70,11 @@ projection. Clipped fills close along the cut. Strokes follow the surviving
 parts of the original curves, so the SVG has no artificial stroke across a
 cut. World-space user clip planes also work on fill-only paths.
 
-The route refuses image/texture/surface primitives, radial dot glow (including
+The route refuses surface primitives, radial dot glow (including
 `GlowDot`/`GlowDots`), lighting, depth tests, per-vertex vector paint and
-variable-width strokes. User clip planes on strokes or dots and depth-clipped
+variable-width strokes. Projective image maps, edited UV domains, per-vertex
+image opacity, image clip planes, light/dark texture pairs, and non-sRGB image
+resources also refuse publication. User clip planes on strokes or dots and depth-clipped
 dot discs require the PNG renderer. Curves exceeding
 the subdivision, point-record precision or geometry limits refuse publication.
 
@@ -78,6 +83,35 @@ widths). The SVG viewer owns its rasterization and compositing. This is not a
 promise to match Lumen antialiasing, curve-distance strokes, or linear-light
 blending pixel for pixel. Python SVG output is standard-mode, not a certified
 C1-C10 render; `--reproducible` remains an explicit refusal.
+
+## Images with vector annotations
+
+Native sRGB RGBA8 image resources retain their original pixels and alpha in
+embedded PNG data URIs. Their quad can move, scale, rotate in its plane, shear,
+or reflect while outlines and labels remain vector geometry. Camera pan, zoom,
+roll, and fixed-frame overlays work when the image's projected map is affine.
+A camera or image tilt that introduces perspective across the image is refused.
+
+The admitted image records use the native six-vertex quad, unit-square UVs,
+and one opacity for the whole image. A one-texel border preserves the resource's
+Repeat, ClampToEdge, or MirroredRepeat edge samples; the SVG clips that border
+to the original quad. The browser supplies image filtering and antialiasing.
+
+```python
+from manimlib import ImageMobject, Scene, Text, UP
+
+class AnnotatedImage(Scene):
+    def construct(self):
+        image = ImageMobject("image.png", height=4)
+        label = Text("Measurement").shift(2.5 * UP)
+        self.add(image, label)
+
+AnnotatedImage().render("annotated.svg", resolution=(1280, 720))
+```
+
+Drawing order is preserved: vectors can appear below and above images, and the
+configured camera background remains the first layer. Existing scenes containing
+only vectors keep their previous SVG byte representation.
 
 ## Publication and limits
 
@@ -90,11 +124,15 @@ nothing. The source scene's geometry is never replaced by projected coordinates:
 projection is applied to a private native copy-on-write snapshot.
 
 The vector route admits at most 32,768 projected shapes, 262,144 source records
-and 262,144 expanded vector point records, and 64 MiB of encoded SVG, with
+and 262,144 expanded point records, and 64 MiB of encoded SVG, with
 dimensions 1–16,384 and thread budgets 1–96. Dot expansion and repeated shared
 placements count toward those limits: an ordinary visible dot uses one shape
 and 33 point records before any screen-error refinement. Thread count does not
-select an alternative SVG serializer.
+select an alternative SVG serializer. Each image placement counts as one shape
+and six point records. Before allocating or encoding image pixels, the exporter checks a conservative
+cumulative bound on embedded PNG data, base64, and SVG element markup.
+Repeated placements count repeatedly. Large images can exceed this allowance
+even when their eventual compressed PNG might fit the final document limit.
 Video encoder, pixel-format and ffmpeg options do not apply to SVG. The existing
 `-s` switch specifically requests a final PNG; use `--format svg` on its own for
 a vector still.

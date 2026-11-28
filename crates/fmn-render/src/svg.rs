@@ -14,6 +14,7 @@ use crate::Camera;
 mod clipped;
 mod curves;
 mod dots;
+mod images;
 
 /// Geometry admitted to a vector document, counting repeated placements.
 #[derive(Clone, Copy, Debug)]
@@ -144,7 +145,10 @@ impl GeometryBudget {
 /// only visible spans of the authored path. World-space clip planes are also
 /// supported on fills. Clipped dot surfaces, clipped stroke surfaces at user
 /// planes, lighting, depth testing, dot glow and varying paint/width require
-/// raster output. Every failure leaves the input Stage unchanged.
+/// raster output. Native sRGB image quads retain their resource, UVs and
+/// uniform opacity under affine camera projection; genuinely projective
+/// images and image clipping require raster output. Every failure leaves the
+/// input Stage unchanged.
 pub fn project_svg_stage(
     stage: &Stage,
     camera: &Camera,
@@ -168,13 +172,19 @@ pub fn project_svg_stage(
             roots.extend_from_slice(&family.roots);
             continue;
         }
-        if stage
+        let primitive = stage
             .get(source)
             .ok_or(StageError::StaleHandle)?
-            .render_primitive()
-            == RenderPrimitive::DotCloud
-        {
-            let family = dots::project(stage, source, camera, &mut budget, &mut projected)?;
+            .render_primitive();
+        if matches!(
+            primitive,
+            RenderPrimitive::DotCloud | RenderPrimitive::ImageQuad
+        ) {
+            let family = if primitive == RenderPrimitive::ImageQuad {
+                images::project(stage, source, camera, &mut budget, &mut projected)?
+            } else {
+                dots::project(stage, source, camera, &mut budget, &mut projected)?
+            };
             roots.try_reserve(family.roots.len())?;
             roots.extend_from_slice(&family.roots);
             mapped.insert(source, family);
@@ -253,10 +263,10 @@ fn admitted_sequence(stage: &Stage, limits: SvgLimits) -> Result<Vec<Mob>, SvgPr
             }
             if !matches!(
                 entry.render_primitive(),
-                RenderPrimitive::Vector | RenderPrimitive::DotCloud
+                RenderPrimitive::Vector | RenderPrimitive::DotCloud | RenderPrimitive::ImageQuad
             ) {
                 return Err(unsupported(
-                    "only quadratic vector families and hard dots are supported",
+                    "only quadratic vector families, hard dots and affine image quads are supported",
                 ));
             }
             let uniforms = entry.uniforms();
@@ -271,6 +281,11 @@ fn admitted_sequence(stage: &Stage, limits: SvgLimits) -> Result<Vec<Mob>, SvgPr
                     return Err(unsupported("clipped dot surfaces require Lumen"));
                 }
                 dots::validate(entry)?;
+            } else if entry.render_primitive() == RenderPrimitive::ImageQuad {
+                if clipped::active_planes(uniforms.clip_planes) {
+                    return Err(unsupported("clipped image quads require Lumen"));
+                }
+                images::validate(entry)?;
             } else {
                 for (name, width) in [("fill_rgba", 4), ("stroke_rgba", 4), ("stroke_width", 1)] {
                     let values = entry

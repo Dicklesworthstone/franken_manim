@@ -443,6 +443,33 @@ pub struct SvgShape {
     pub kind: SvgShapeKind,
 }
 
+/// An embedded PNG placed by an affine map from the unit square.
+///
+/// The caller validates and bounds the PNG and numeric fields. `bounds` may
+/// extend beyond the unit square to carry texture-border texels; a nested SVG
+/// viewport clips those texels to the original image quad. This export model
+/// does not extend the importer's admitted SVG subset.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SvgEmbeddedImage {
+    /// Complete PNG bytes, embedded without an external resource reference.
+    pub png: Vec<u8>,
+    /// SVG matrix coefficients `[a, b, c, d, e, f]`.
+    pub transform: [f64; 6],
+    /// Image opacity in `[0, 1]`, independent of the PNG's alpha channel.
+    pub opacity: f64,
+    /// PNG rectangle `[x, y, width, height]` in unit-square coordinates.
+    pub bounds: [f64; 4],
+}
+
+/// One item in a mixed SVG painter sequence.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SvgElement {
+    /// A native path with resolved flat paint.
+    Shape(SvgShape),
+    /// An original raster asset in an otherwise vector document.
+    Image(SvgEmbeddedImage),
+}
+
 /// The SVG element a shape came from, which decides the class the
 /// Reference's SVGMobject builds for it (svg_mobject.py `mobjects_from_svg`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -3858,6 +3885,38 @@ pub fn emit_svg(
     height: f64,
     view_box: Option<[f64; 4]>,
 ) -> String {
+    let mut out = emit_svg_header(width, height, view_box);
+    for shape in shapes {
+        emit_shape(&mut out, shape);
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+/// Emit vector paths and embedded PNGs in their supplied painter order.
+///
+/// Shape-only input has exactly the same bytes as [`emit_svg`]. Images use
+/// self-contained data URIs; no image decoder, filesystem or network access
+/// occurs here. Resource and geometry admission belong to the caller.
+#[must_use]
+pub fn emit_svg_elements(
+    elements: &[SvgElement],
+    width: f64,
+    height: f64,
+    view_box: Option<[f64; 4]>,
+) -> String {
+    let mut out = emit_svg_header(width, height, view_box);
+    for element in elements {
+        match element {
+            SvgElement::Shape(shape) => emit_shape(&mut out, shape),
+            SvgElement::Image(image) => emit_image(&mut out, image),
+        }
+    }
+    out.push_str("</svg>\n");
+    out
+}
+
+fn emit_svg_header(width: f64, height: f64, view_box: Option<[f64; 4]>) -> String {
     let mut out = String::from("<svg xmlns=\"http://www.w3.org/2000/svg\"");
     out.push_str(&format!(
         " width=\"{}\" height=\"{}\"",
@@ -3874,15 +3933,49 @@ pub fn emit_svg(
         ));
     }
     out.push_str(">\n");
-    for shape in shapes {
-        out.push_str(&format!(
-            "<path d=\"{}\"{}/>\n",
-            emit_path_data(&shape.path),
-            emit_style_attributes(&shape.style)
-        ));
-    }
-    out.push_str("</svg>\n");
     out
+}
+
+fn emit_shape(out: &mut String, shape: &SvgShape) {
+    out.push_str(&format!(
+        "<path d=\"{}\"{}/>\n",
+        emit_path_data(&shape.path),
+        emit_style_attributes(&shape.style)
+    ));
+}
+
+fn emit_image(out: &mut String, image: &SvgEmbeddedImage) {
+    let [a, b, c, d, e, f] = image.transform.map(emit_number);
+    let [x, y, width, height] = image.bounds.map(emit_number);
+    out.push_str(&format!(
+        "<g transform=\"matrix({a} {b} {c} {d} {e} {f})\" opacity=\"{}\">\n\
+         <svg x=\"0\" y=\"0\" width=\"1\" height=\"1\" viewBox=\"0 0 1 1\" preserveAspectRatio=\"none\" overflow=\"hidden\">\n\
+         <image x=\"{x}\" y=\"{y}\" width=\"{width}\" height=\"{height}\" preserveAspectRatio=\"none\" color-interpolation=\"linearRGB\" href=\"data:image/png;base64,",
+        emit_number(image.opacity)
+    ));
+    emit_base64(out, &image.png);
+    out.push_str("\"/>\n</svg>\n</g>\n");
+}
+
+fn emit_base64(out: &mut String, bytes: &[u8]) {
+    const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0];
+        let b = chunk.get(1).copied().unwrap_or(0);
+        let c = chunk.get(2).copied().unwrap_or(0);
+        out.push(char::from(DIGITS[usize::from(a >> 2)]));
+        out.push(char::from(DIGITS[usize::from((a & 3) << 4 | b >> 4)]));
+        out.push(if chunk.len() > 1 {
+            char::from(DIGITS[usize::from((b & 15) << 2 | c >> 6)])
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            char::from(DIGITS[usize::from(c & 63)])
+        } else {
+            '='
+        });
+    }
 }
 
 // ------------------------------------------------------------------ tests
@@ -3890,6 +3983,23 @@ pub fn emit_svg(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn embedded_image_base64_matches_known_padding_vectors() {
+        for (input, expected) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            let mut actual = String::new();
+            emit_base64(&mut actual, input.as_bytes());
+            assert_eq!(actual, expected);
+        }
+    }
 
     #[test]
     fn named_colors_use_css_values_independent_of_scene_palettes() {

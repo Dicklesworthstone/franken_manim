@@ -6048,15 +6048,24 @@ fn publish_scene_still_svg(
         fmn_render::svg::project_svg_stage(stage, camera, fmn_render::svg::SvgLimits::default())
             .map_err(|error| CliError::new("capability", error.to_string()))?;
     let (width, height) = camera.pixel_shape();
-    let document = fmn::library::svg_export::stage_svg_document_with_background(
+    let document = fmn::library::svg_export::stage_svg_document_with_background_and_limit(
         &projected,
         f64::from(width),
         f64::from(height),
         f64::from(width),
         f64::from(height),
         Some(camera.background()),
+        usize::try_from(max_artifact_bytes).unwrap_or(usize::MAX),
     )
-    .map_err(|error| CliError::new("scene", error.to_string()))?;
+    .map_err(|error| {
+        let kind = match &error {
+            fmn::library::svg_export::SvgExportError::Unsupported(_) => "capability",
+            fmn::library::svg_export::SvgExportError::ImageLimit => "budget",
+            fmn::library::svg_export::SvgExportError::Geometry(_) => "scene",
+            fmn::library::svg_export::SvgExportError::Allocation(_) => "render",
+        };
+        CliError::new(kind, error.to_string())
+    })?;
     // Create-only for the same reason as the WAV soundtrack (issue #4).
     let report = publish_svg_new(
         fs,

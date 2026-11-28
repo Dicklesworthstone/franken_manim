@@ -3518,6 +3518,11 @@ impl Stage {
         // The validation context may detach every page while the retained
         // snapshot still owns the original radix table.
         needed = needed.saturating_add(SnapshotSlots::allocation_bytes(slots).saturating_mul(2));
+        // Pinned Rust 908501772 uses B=6: a usize BTree node occupies at
+        // most 25 words. Reserve 32 words per possible dirty index, including
+        // spare key capacity and transient split storage, independently of
+        // the family-query workspace below.
+        needed = needed.saturating_add(slots.saturating_mul(32 * std::mem::size_of::<usize>()));
         // Queries may populate one descendant table per live handle. Charge
         // an arena-wide upper bound, including temporary traversal/index
         // storage, instead of trusting the shape of an untrusted history.

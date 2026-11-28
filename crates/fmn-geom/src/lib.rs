@@ -67,8 +67,9 @@ pub use space_ops::{
     rotation_matrix,
 };
 pub use svg::{
-    DEFAULT_SVG_TOLERANCE, LineCap, LineJoin, Paint, SvgDocument, SvgError, SvgLimits, SvgShape,
-    SvgShapeKind, SvgStyle, emit_path_data, emit_svg, emit_svg_document,
+    DEFAULT_SVG_TOLERANCE, LineCap, LineJoin, Paint, SvgDocument, SvgElement, SvgEmbeddedImage,
+    SvgError, SvgLimits, SvgShape, SvgShapeKind, SvgStyle, emit_path_data, emit_svg,
+    emit_svg_document, emit_svg_elements,
 };
 pub use vec::Mat3;
 

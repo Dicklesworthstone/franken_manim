@@ -1,9 +1,11 @@
 """Actual native SVG output: geometry, lifecycle, view, and publication failure."""
 from pathlib import Path
+import base64
 import hashlib
 import tempfile
 import xml.etree.ElementTree as ET
 
+import numpy as np
 import manimlib as m
 from fmn_python import render_scenes
 
@@ -100,6 +102,71 @@ with tempfile.TemporaryDirectory(prefix='fmn-native-svg-') as directory:
         else:
             assert scatter.read_bytes() == scatter_bytes, 'scatter vector bytes depend on threads'
 
+    pixels = np.array([
+        [[255, 0, 0, 255], [0, 255, 0, 128]],
+        [[0, 0, 255, 64], [255, 255, 0, 0]],
+    ], dtype=np.uint8)
+
+    class Illustrated(m.Scene):
+        def construct(self):
+            self.camera.background_rgba[3] = 0
+            self.image = m.ImageMobject(pixels, height=3)
+            self.image.data['opacity'][:] = 0.5
+            underlay = m.Square(side_length=4, fill_color=m.BLUE,
+                                fill_opacity=1, stroke_width=0)
+            annotation = m.Square(side_length=0.5, fill_color=m.YELLOW,
+                                  fill_opacity=1, stroke_width=0)
+            self.add(underlay, self.image, annotation)
+            self.wait(0.125)
+            self.image.shift(m.RIGHT)
+
+    illustrated_bytes = None
+    for threads in (1, 4, 16):
+        illustrated = root / f'illustrated-{threads}.svg'
+        scene = Illustrated()
+        receipt = scene.render(illustrated, resolution=(160, 90), fps=8, threads=threads)
+        assert receipt.engine == 'native-svg' and receipt.frame_count == 1
+        assert receipt.digest == hashlib.sha256(illustrated.read_bytes()).hexdigest()
+        assert len(receipt.image_inputs) == 1
+        assert receipt.image_inputs[0]['decoder'] == 'embedded-rgba8'
+        assert receipt.image_inputs[0]['rgba_sha256'] == hashlib.sha256(pixels.tobytes()).hexdigest()
+        document = ET.fromstring(illustrated.read_bytes())
+        children = list(document)
+        assert [child.tag.rsplit('}', 1)[-1] for child in children] == ['path', 'g', 'path']
+        images = document.findall('.//s:image', NS)
+        assert len(images) == 1
+        assert float(children[1].attrib['opacity']) == 0.5
+        uri = images[0].attrib['href']
+        assert uri.startswith('data:image/png;base64,')
+        embedded = base64.b64decode(uri.removeprefix('data:image/png;base64,'), validate=True)
+        assert embedded[:8] == b'\x89PNG\r\n\x1a\n'
+        asset = root / f'embedded-{threads}.png'
+        asset.write_bytes(embedded)
+        decoded = m.ImageMobject(asset).get_pixel_array()
+        np.testing.assert_array_equal(decoded, np.pad(pixels, ((1, 1), (1, 1), (0, 0)),
+                                                     mode='wrap'))
+        np.testing.assert_array_equal(scene.image.get_pixel_array(), pixels)
+        assert abs(scene.image.get_center()[0] - 1) < 1e-5
+        if illustrated_bytes is None:
+            illustrated_bytes = illustrated.read_bytes()
+        else:
+            assert illustrated.read_bytes() == illustrated_bytes
+
+    class VaryingImageOpacity(m.Scene):
+        def construct(self):
+            image = m.ImageMobject(pixels)
+            image.data['opacity'][0] = 0.25
+            self.add(image)
+
+    image_refused = root / 'image-opacity-refused.svg'
+    try:
+        VaryingImageOpacity().render(image_refused, resolution=(160, 90), fps=8)
+    except m._CapabilityError as error:
+        assert 'per-vertex image opacity' in str(error)
+    else:
+        raise AssertionError('SVG silently flattened image opacity variation')
+    assert not image_refused.exists()
+
     class Glow(m.Scene):
         def construct(self):
             self.add(m.GlowDot())
@@ -155,5 +222,8 @@ with tempfile.TemporaryDirectory(prefix='fmn-native-svg-') as directory:
     _svg_document = first.read_bytes()
     _svg_thread_counts = 3
     _svg_failure_paths = 4
+    _svg_image_document = illustrated_bytes
+    _svg_image_thread_counts = 3
+    _svg_image_failure_paths = 1
 
 print('native SVG output acceptance passed')

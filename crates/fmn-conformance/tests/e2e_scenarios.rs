@@ -7741,12 +7741,17 @@ fn python_svg_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
     ctx.event(
         LogEvent::new("e2e.python.svg")
             .field("thread_counts", report.thread_counts)
-            .field("failure_paths", report.failure_paths),
+            .field("failure_paths", report.failure_paths)
+            .field("image_thread_counts", report.image_thread_counts)
+            .field("image_failure_paths", report.image_failure_paths),
     );
     Ok(RunOutcome::ok()
         .with_counter("svg_thread_counts", report.thread_counts)
         .with_counter("svg_failure_paths", report.failure_paths)
-        .with_artifact("diagram.svg", report.document))
+        .with_counter("svg_image_thread_counts", report.image_thread_counts)
+        .with_counter("svg_image_failure_paths", report.image_failure_paths)
+        .with_artifact("diagram.svg", report.document)
+        .with_artifact("illustrated.svg", report.image_document))
 }
 
 /// Library-class subclass hooks and authored easing (fm-5wq.13): an `init_points` override on
@@ -23513,15 +23518,19 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         Invocation::new(python_svg_run),
         vec![
             Assertion::ExitCode(0),
-            Assertion::FileInventory(vec!["diagram.svg".to_owned()]),
+            Assertion::FileInventory(vec!["diagram.svg".to_owned(), "illustrated.svg".to_owned()]),
             counter_eq("svg_thread_counts", 3),
             counter_eq("svg_failure_paths", 4),
+            counter_eq("svg_image_thread_counts", 3),
+            counter_eq("svg_image_failure_paths", 1),
         ],
         vec![LogExpect::span_present(
             "e2e.python.svg",
             vec![
                 FieldPred::u64_eq("thread_counts", 3),
                 FieldPred::u64_eq("failure_paths", 4),
+                FieldPred::u64_eq("image_thread_counts", 3),
+                FieldPred::u64_eq("image_failure_paths", 1),
             ],
         )],
     ));

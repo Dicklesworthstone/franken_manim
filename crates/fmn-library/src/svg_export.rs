@@ -21,32 +21,87 @@
 //! choice would discard the gradient, and this one matches the pinned
 //! shim.
 
+use std::collections::TryReserveError;
+
 use fmn_geom::{
-    FillRule, GeomError, LineCap, LineJoin, Paint, QuadPath, SvgShape, SvgShapeKind, SvgStyle,
-    emit_svg,
+    FillRule, GeomError, LineCap, LineJoin, Paint, QuadPath, SvgElement, SvgShape, SvgShapeKind,
+    SvgStyle, emit_svg_elements,
 };
-use fmn_mobject::{Mob, Stage};
+use fmn_mobject::{Mob, RenderPrimitive, Stage};
 
 use crate::style::VStyle;
+
+mod images;
+
+/// Default cumulative embedded-image budget, including a conservative bound
+/// for PNG compression, base64 and element markup before allocating pixels.
+pub const MAX_SVG_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+/// A native scene cannot be represented by the admitted SVG export model.
+#[derive(Debug)]
+pub enum SvgExportError {
+    /// A vector path violates Chisel's shared-anchor invariant.
+    Geometry(GeomError),
+    /// An image effect or record layout needs the native raster renderer.
+    Unsupported(&'static str),
+    /// Embedded images exceed the cumulative encoded-byte allowance.
+    ImageLimit,
+    /// Bounded scratch storage could not be reserved.
+    Allocation(TryReserveError),
+}
+
+impl std::fmt::Display for SvgExportError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Geometry(error) => write!(f, "SVG export: {error}"),
+            Self::Unsupported(detail) => {
+                write!(f, "SVG export: {detail}; use PNG for this image effect")
+            }
+            Self::ImageLimit => f.write_str("SVG export: embedded image byte budget exceeded"),
+            Self::Allocation(error) => write!(f, "SVG export: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SvgExportError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Geometry(error) => Some(error),
+            Self::Allocation(error) => Some(error),
+            Self::Unsupported(_) | Self::ImageLimit => None,
+        }
+    }
+}
+
+impl From<GeomError> for SvgExportError {
+    fn from(error: GeomError) -> Self {
+        Self::Geometry(error)
+    }
+}
+
+impl From<TryReserveError> for SvgExportError {
+    fn from(error: TryReserveError) -> Self {
+        Self::Allocation(error)
+    }
+}
 
 /// Emit the stage's point-carrying family as one deterministic SVG document.
 ///
 /// Roots are visited in draw order, each root's family in the stage's
 /// depth-first order, matching the Reference's
-/// `family_members_with_points` walk. Entries without point records (empty
-/// groups, image resources) are skipped, exactly as the Reference skips
-/// pointless mobjects.
+/// `family_members_with_points` walk. Empty groups are skipped. Native image
+/// quads embed their raster resource while retaining their place among paths.
 ///
 /// # Errors
-/// A point run that violates the shared-anchor path invariant
-/// ([`GeomError`]) — the same refusal the importer's inverse would raise.
+/// Invalid path geometry, unsupported image records or effects, or an
+/// exceeded cumulative embedded-image byte budget.
 pub fn stage_svg_document(
     stage: &Stage,
     pixel_width: f64,
     pixel_height: f64,
     frame_width: f64,
     frame_height: f64,
-) -> Result<String, GeomError> {
+) -> Result<String, SvgExportError> {
     stage_svg_document_with_background(
         stage,
         pixel_width,
@@ -57,14 +112,17 @@ pub fn stage_svg_document(
     )
 }
 
-/// Export the same vector document with an optional native camera background.
+/// Export a mixed vector/image document with an optional camera background.
 ///
 /// The background is an ordinary vector rectangle below the painter sequence;
 /// transparent backgrounds add no geometry. Text remains outlined paths and
-/// does not depend on fonts installed in the SVG viewer.
+/// does not depend on fonts installed in the SVG viewer. Affine image quads
+/// carry their original sRGB RGBA8 pixels as embedded PNGs, including native
+/// wrap-policy border texels. The SVG viewer owns resampling and antialiasing;
+/// this is not a certified raster-output equivalence claim.
 ///
 /// # Errors
-/// The same path-invariant refusals as [`stage_svg_document`].
+/// Invalid paths, unsupported image records/effects, or an image byte limit.
 pub fn stage_svg_document_with_background(
     stage: &Stage,
     pixel_width: f64,
@@ -72,8 +130,57 @@ pub fn stage_svg_document_with_background(
     frame_width: f64,
     frame_height: f64,
     background: Option<fmn_core::color::LinearRgba>,
-) -> Result<String, GeomError> {
-    let mut shapes = stage_svg_shapes(stage, pixel_width, frame_width)?;
+) -> Result<String, SvgExportError> {
+    stage_svg_document_with_background_and_limit(
+        stage,
+        pixel_width,
+        pixel_height,
+        frame_width,
+        frame_height,
+        background,
+        MAX_SVG_IMAGE_BYTES,
+    )
+}
+
+/// Export with a caller-supplied cumulative embedded-image byte budget.
+///
+/// Image padding and a conservative PNG/base64 bound are charged before
+/// encoding. Repeated placements count repeatedly because each image is
+/// embedded at its painter position. The caller still bounds the final
+/// document, which also contains vector geometry.
+///
+/// # Errors
+/// As [`stage_svg_document_with_background`].
+pub fn stage_svg_document_with_background_and_limit(
+    stage: &Stage,
+    pixel_width: f64,
+    pixel_height: f64,
+    frame_width: f64,
+    frame_height: f64,
+    background: Option<fmn_core::color::LinearRgba>,
+    max_image_bytes: usize,
+) -> Result<String, SvgExportError> {
+    let stroke_scale = pixel_width / frame_width;
+    let mut budget = images::ImageBudget::new(max_image_bytes);
+    let mut elements = Vec::new();
+    let mut shapes = Vec::new();
+    for root in stage.roots() {
+        for mob in stage.family(*root) {
+            if stage.get(mob).is_some_and(|entry| {
+                entry.render_primitive() == RenderPrimitive::ImageQuad && !entry.buffer.is_empty()
+            }) {
+                elements.push(SvgElement::Image(images::export(
+                    stage,
+                    mob,
+                    stroke_scale,
+                    &mut budget,
+                )?));
+            } else {
+                append_shape(stage, mob, stroke_scale, &mut shapes)?;
+                elements.extend(shapes.drain(..).map(SvgElement::Shape));
+            }
+        }
+    }
     let view_box = [
         -frame_width / 2.0,
         -frame_height / 2.0,
@@ -94,9 +201,9 @@ pub fn stage_svg_document_with_background(
             [-x, 0.0, 0.0],
             [-x, -y, 0.0],
         ])?;
-        shapes.insert(
+        elements.insert(
             0,
-            SvgShape {
+            SvgElement::Shape(SvgShape {
                 path,
                 style: SvgStyle {
                     fill: Some(Paint::Color(background.to_srgb())),
@@ -113,10 +220,15 @@ pub fn stage_svg_document_with_background(
                     opacity: 1.0,
                 },
                 kind: SvgShapeKind::Path,
-            },
+            }),
         );
     }
-    Ok(emit_svg(&shapes, pixel_width, pixel_height, Some(view_box)))
+    Ok(emit_svg_elements(
+        &elements,
+        pixel_width,
+        pixel_height,
+        Some(view_box),
+    ))
 }
 
 /// The stage family as resolved SVG shapes in the emitted user space.
