@@ -440,6 +440,11 @@ fn lzw_compress(indices: &[u8], min_code_size: u8) -> Vec<u8> {
         w = u16::from(k);
     }
     packer.put(w, width);
+    // Reading the final prefix inserts one last entry in the decoder. If
+    // that fills its current code space, even EOI needs the wider code.
+    if next == (1 << width) && width < 12 {
+        width += 1;
+    }
     packer.put(eoi, width);
     packer.flush();
     packer.out

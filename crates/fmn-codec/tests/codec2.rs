@@ -1008,6 +1008,23 @@ fn stream_gif(width: u32, height: u32, frames: &[&[u8]], loop_forever: bool) -> 
 }
 
 #[test]
+fn gif_end_marker_uses_the_decoders_new_code_width() {
+    // The final pixel completes the decoder's 16th dictionary slot. At this
+    // boundary a four-bit end marker ends exactly on a byte boundary, so a
+    // decoder reading its required fifth bit exhausts the data sub-block.
+    let levels = [0, 2, 2, 0, 1, 1, 1, 2, 0, 0, 2, 1, 2, 0, 1];
+    let rgba: Vec<u8> = levels.iter().flat_map(|&v| [v, v, v, 255]).collect();
+    let frames = [rgba.as_slice()];
+    for bytes in [
+        encode_gif(15, 1, &frames, (24, 1), false).unwrap(),
+        stream_gif(15, 1, &frames, false),
+    ] {
+        let decoded = parse_gif(&bytes);
+        assert_eq!(decoded.frames[0].rgba, rgba.as_chunks::<4>().0);
+    }
+}
+
+#[test]
 fn gif_stream_transparent_frames_replace_the_previous_canvas() {
     let opaque = [255, 0, 0, 255].repeat(8);
     let mut partial = [0, 0, 0, 0].repeat(8);
