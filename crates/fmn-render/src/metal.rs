@@ -176,6 +176,10 @@ pub enum MetalError {
         /// Stable primitive description.
         primitive: &'static str,
     },
+    /// A [`ThreeDPipeline`] was asked for its renderer, or for a new frame,
+    /// while a frame it was drawing was not yet collected; or its drawing
+    /// thread had died with its renderer.
+    Pipeline(&'static str),
 }
 
 impl MetalError {
@@ -228,6 +232,7 @@ impl fmt::Display for MetalError {
                 f,
                 "Metal 3D draw {draw} uses unsupported prepared primitive {primitive}"
             ),
+            Self::Pipeline(message) => write!(f, "Metal 3D pipeline: {message}"),
         }
     }
 }
@@ -244,7 +249,8 @@ impl std::error::Error for MetalError {
             | Self::Layout(_)
             | Self::UnsupportedThreeDPrimitive { .. }
             | Self::UnsupportedStrokeProfile
-            | Self::UnsupportedFillProfile => None,
+            | Self::UnsupportedFillProfile
+            | Self::Pipeline(_) => None,
         }
     }
 }
@@ -305,7 +311,7 @@ pub struct MetalReport {
     /// Host-observed prepare/upload/dispatch/output-handoff wall time.
     pub elapsed: Duration,
     /// Within `elapsed`, the host's time deriving the frame's tables from its
-    /// job (the 3D route's [`FlatThreeDFrame`]); `None` for a route that
+    /// job (the 3D route's [`PreparedThreeDFrame`]); `None` for a route that
     /// does not time it.
     pub prepare: Option<Duration>,
     /// Within `elapsed`, the device's own time for the frame's 3D raster
@@ -908,12 +914,11 @@ impl MetalRenderer {
         job: &ThreeDJob<'_>,
     ) -> Result<(FrameBuffer, MetalReport), MetalError> {
         let started = Instant::now();
-        let flat = FlatThreeDFrame::derive_reusing(job, std::mem::take(&mut self.spare_triangles))?;
-        let prepare = started.elapsed();
-        let raw_layout = job.layout()?;
-        let dispatch = self.dispatch_three_d(&flat, raw_layout.total_bytes())?;
-        let tile = flat.tile();
-        self.spare_triangles = flat.triangles;
+        let prepared = PreparedThreeDFrame::new(job, std::mem::take(&mut self.spare_triangles))?;
+        let raw_layout = prepared.layout.clone();
+        let upload = self.upload_three_d(&prepared)?;
+        self.spare_triangles = prepared.into_rows();
+        let dispatch = self.draw_three_d(&upload)?;
         let mut frame = FrameBuffer::new(raw_layout);
         self.raw_surface
             .as_ref()
@@ -922,7 +927,7 @@ impl MetalRenderer {
             .read_u8(frame.as_bytes_mut())?;
         let mut report = self.report(
             &self.three_d,
-            tile.saturating_mul(tile),
+            upload.tile.saturating_mul(upload.tile),
             dispatch.upload_bytes,
             frame.as_bytes().len(),
             dispatch.raw_reused,
@@ -932,7 +937,7 @@ impl MetalRenderer {
             None,
             None,
         );
-        report.prepare = Some(prepare);
+        report.prepare = Some(upload.prepare);
         report.device_seconds = Some(dispatch.device_seconds);
         Ok((frame, report))
     }
@@ -995,26 +1000,33 @@ impl MetalRenderer {
         &mut self,
         job: &ThreeDJob<'_>,
     ) -> Result<Rgba8SurfaceDispatch, MetalError> {
-        let started = Instant::now();
-        let flat = FlatThreeDFrame::derive_reusing(job, std::mem::take(&mut self.spare_triangles))?;
-        let prepare = started.elapsed();
-        let layout = job.layout()?;
-        let dispatch = self.dispatch_three_d(&flat, layout.total_bytes())?;
-        let tile = flat.tile();
-        self.spare_triangles = flat.triangles;
+        let prepared = PreparedThreeDFrame::new(job, std::mem::take(&mut self.spare_triangles))?;
+        let upload = self.upload_three_d(&prepared)?;
+        self.spare_triangles = prepared.into_rows();
+        self.draw_three_d_rgba8_surface(&upload)
+    }
+
+    /// An uploaded 3D frame drawn ([`MetalRenderer::draw_three_d`]) and
+    /// transferred on the device to the tight RGBA8 surface.
+    fn draw_three_d_rgba8_surface(
+        &mut self,
+        upload: &ThreeDUpload,
+    ) -> Result<Rgba8SurfaceDispatch, MetalError> {
+        let dispatch = self.draw_three_d(upload)?;
+        let [width, height] = upload.surface;
         let (output_surface_reused, transfer_upload_bytes) =
-            self.transfer_rgba8_surface(layout.width(), layout.height())?;
+            self.transfer_rgba8_surface(width, height)?;
         Ok(Rgba8SurfaceDispatch {
-            width: layout.width(),
-            height: layout.height(),
-            threads_per_threadgroup: tile.saturating_mul(tile),
+            width,
+            height,
+            threads_per_threadgroup: upload.tile.saturating_mul(upload.tile),
             upload_bytes: dispatch
                 .upload_bytes
                 .checked_add(transfer_upload_bytes)
                 .ok_or(MetalError::SizeOverflow("3D frame upload count"))?,
             raw_surface_reused: dispatch.raw_reused,
             output_surface_reused,
-            prepare: Some(prepare),
+            prepare: Some(upload.prepare),
             device_seconds: Some(dispatch.device_seconds),
         })
     }
@@ -1226,11 +1238,42 @@ impl MetalRenderer {
         Ok((raw_reused, flat.upload_bytes()?))
     }
 
+    /// A derived 3D frame uploaded and drawn ([`MetalRenderer::upload_three_d`],
+    /// [`MetalRenderer::draw_three_d`]).
+    #[cfg(test)]
     fn dispatch_three_d(
         &mut self,
         flat: &FlatThreeDFrame,
         raw_bytes: usize,
     ) -> Result<ThreeDDispatch, MetalError> {
+        let upload = self.upload_three_d_tables(flat, raw_bytes, Duration::ZERO)?;
+        self.draw_three_d(&upload)
+    }
+
+    /// Copy a prepared 3D frame's tables and texels to the device
+    /// ([`MetalRenderer::upload_three_d_tables`]).
+    fn upload_three_d(
+        &mut self,
+        prepared: &PreparedThreeDFrame<'_>,
+    ) -> Result<ThreeDUpload, MetalError> {
+        self.upload_three_d_tables(
+            &prepared.flat,
+            prepared.layout.total_bytes(),
+            prepared.prepare,
+        )
+    }
+
+    /// Copy a 3D frame's tables and texels to the device, into the buffers
+    /// the renderer keeps between frames, and make its raw surface of
+    /// `raw_bytes`: what the frame's device work needs, none of it borrowed
+    /// from the frame, so the next frame can be prepared while this one is
+    /// drawn (FL-034).
+    fn upload_three_d_tables(
+        &mut self,
+        flat: &FlatThreeDFrame,
+        raw_bytes: usize,
+        prepare: Duration,
+    ) -> Result<ThreeDUpload, MetalError> {
         let raw_reused = ensure_surface(self.gateway, &mut self.raw_surface, raw_bytes)?;
         // The kernel reads a table only through the frame's validated counts
         // and offsets, never past its end, so what a kept buffer holds
@@ -1252,6 +1295,21 @@ impl MetalRenderer {
             reside_table(self.gateway, slot, table)?;
         }
         let texels_kept = self.reside_texels(flat)?;
+        Ok(ThreeDUpload {
+            raw_reused,
+            upload_bytes: flat.upload_bytes(texels_kept)?,
+            cols: flat.cols(),
+            rows: flat.rows(),
+            tile: flat.tile(),
+            surface: [flat.params_u32[0], flat.params_u32[1]],
+            bloom: flat.bloom.clone(),
+            prepare,
+        })
+    }
+
+    /// Draw an uploaded 3D frame into the raw surface: its raster kernel in
+    /// one command buffer, waited for and checked, then its bloom.
+    fn draw_three_d(&mut self, upload: &ThreeDUpload) -> Result<ThreeDDispatch, MetalError> {
         let table = |index: usize| {
             self.resident_tables[index]
                 .as_ref()
@@ -1287,15 +1345,15 @@ impl MetalRenderer {
             .as_ref()
             .ok_or(MetalError::Layout("resident texels disappeared"))?
             .buffer;
-        let group_count = flat
-            .cols()
-            .checked_mul(flat.rows())
+        let group_count = upload
+            .cols
+            .checked_mul(upload.rows)
             .ok_or(MetalError::SizeOverflow("3D raster group count"))?;
         let mut status =
             self.gateway
                 .buffer_zeroed(checked_bytes(group_count, 4, "3D raster status")?)?;
 
-        let tile = flat.tile();
+        let tile = upload.tile;
         validate_threadgroup(&self.three_d, THREE_D_KERNEL, tile, tile)?;
         // One kernel in one command buffer, waited for, as a plain dispatch
         // runs it; the batch also reports the device's time for it.
@@ -1330,13 +1388,13 @@ impl MetalRenderer {
         batch.dispatch(
             &self.three_d,
             &arguments,
-            Grid::grid_2d(flat.cols(), flat.rows(), tile, tile),
+            Grid::grid_2d(upload.cols, upload.rows, tile, tile),
         )?;
         let mut device_seconds = batch.submit()?.device_seconds;
         verify_status(&status, group_count, THREE_D_KERNEL)?;
-        let mut upload_bytes = flat.upload_bytes(texels_kept)?;
-        if let Some(bloom) = &flat.bloom {
-            let [width, height] = [flat.params_u32[0], flat.params_u32[1]];
+        let mut upload_bytes = upload.upload_bytes;
+        if let Some(bloom) = &upload.bloom {
+            let [width, height] = upload.surface;
             let (bloom_bytes, bloom_seconds) = self.bloom_raw_surface(width, height, bloom)?;
             upload_bytes = upload_bytes
                 .checked_add(bloom_bytes)
@@ -1344,7 +1402,7 @@ impl MetalRenderer {
             device_seconds += bloom_seconds;
         }
         Ok(ThreeDDispatch {
-            raw_reused,
+            raw_reused: upload.raw_reused,
             upload_bytes,
             device_seconds,
         })
@@ -1631,6 +1689,397 @@ struct ThreeDDispatch {
     device_seconds: f64,
 }
 
+/// What [`MetalRenderer::upload_three_d_tables`] left for the frame's device
+/// work: whether it reused the raw surface, the bytes it copied, the raster
+/// grid, the surface's size, the bloom, and how long the frame took to
+/// prepare. It borrows nothing of the frame.
+#[derive(Debug, Clone)]
+struct ThreeDUpload {
+    raw_reused: bool,
+    upload_bytes: usize,
+    cols: usize,
+    rows: usize,
+    tile: usize,
+    surface: [u32; 2],
+    bloom: Option<Bloom>,
+    prepare: Duration,
+}
+
+/// A 3D frame prepared on the host for the Metal route (FL-034): every table
+/// [`MetalRenderer::render_three_d_rgba8`] derives from a job, before any of
+/// it reaches the device. Preparing needs no renderer, so a caller can
+/// prepare the next frame while a [`ThreeDPipeline`] draws this one.
+pub struct PreparedThreeDFrame<'a> {
+    flat: FlatThreeDFrame<'a>,
+    layout: FrameLayout,
+    prepare: Duration,
+}
+
+impl fmt::Debug for PreparedThreeDFrame<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedThreeDFrame")
+            .field("width", &self.layout.width())
+            .field("height", &self.layout.height())
+            .field("triangle_scalars", &self.flat.triangles.len())
+            .field("prepare", &self.prepare)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> PreparedThreeDFrame<'a> {
+    /// Prepare `job`'s frame on its preparation threads
+    /// ([`ThreeDJob::preparation_threads`]), its triangle rows written over
+    /// `rows`, an earlier frame's ([`PreparedThreeDFrame::into_rows`]; empty
+    /// for none): the tables, and any refusal, of the frame
+    /// [`MetalRenderer::render_three_d_rgba8`] derives from `job`.
+    ///
+    /// # Errors
+    /// The refusals of [`MetalRenderer::render_three_d_rgba8`] that come
+    /// before the device: a primitive the route does not draw, a frame past
+    /// the job's limits, a non-finite value, an unsupported sample grid.
+    pub fn new(job: &ThreeDJob<'a>, rows: Vec<f32>) -> Result<Self, MetalError> {
+        let started = Instant::now();
+        let flat = FlatThreeDFrame::derive_reusing(job, rows)?;
+        let prepare = started.elapsed();
+        let layout = job.layout()?;
+        Ok(Self {
+            flat,
+            layout,
+            prepare,
+        })
+    }
+
+    /// How long preparing it took ([`MetalReport::prepare`]).
+    #[must_use]
+    pub const fn prepare_time(&self) -> Duration {
+        self.prepare
+    }
+
+    /// The bytes its triangle rows hold, which
+    /// [`PreparedThreeDFrame::into_rows`] hands on.
+    #[must_use]
+    pub fn row_bytes(&self) -> usize {
+        self.flat.triangles.capacity() * std::mem::size_of::<f32>()
+    }
+
+    /// Its triangle rows, for a later frame to write over
+    /// ([`PreparedThreeDFrame::new`]).
+    #[must_use]
+    pub fn into_rows(self) -> Vec<f32> {
+        self.flat.triangles
+    }
+}
+
+/// A [`MetalRenderer`] that draws one 3D frame at a time on a thread of its
+/// own (FL-034), so its caller can prepare the next frame
+/// ([`PreparedThreeDFrame::new`]) while the device draws this one.
+///
+/// [`ThreeDPipeline::submit_rgba8`] copies a prepared frame's tables to the
+/// device on the calling thread and lends the renderer to a thread that
+/// draws it, transfers it to RGBA8 and reads it back, each step waited for
+/// as [`MetalRenderer::render_three_d_rgba8`] waits for it;
+/// [`ThreeDPipeline::collect_rgba8`] waits for that thread and takes the
+/// renderer back. The bytes and reports are those of
+/// [`MetalRenderer::render_three_d_rgba8`] on the same frames in the same
+/// order. A frame is in flight from its submission to its collection, and
+/// while one is, the pipeline refuses another and lends out no renderer.
+pub struct ThreeDPipeline {
+    state: PipelineState,
+}
+
+/// Where a [`ThreeDPipeline`]'s renderer is.
+enum PipelineState {
+    /// Here, with no frame in flight.
+    Idle(Box<MetalRenderer>),
+    /// Lent to the thread drawing a frame uploaded in `upload`.
+    Drawing {
+        thread: std::thread::JoinHandle<Option<DrawnFrame>>,
+        upload: Duration,
+    },
+    /// Back from a frame drawn on the calling thread, because its thread
+    /// could not start, its frame not yet collected.
+    Drawn {
+        drawing: DrawnFrame,
+        upload: Duration,
+    },
+    /// Lost with a thread that panicked.
+    Lost,
+}
+
+/// A renderer and the frame it drew: its RGBA8 surface's dispatch, its
+/// bytes when read back, and how long the drawing took.
+type DrawnFrame = (
+    Box<MetalRenderer>,
+    Result<(Rgba8SurfaceDispatch, Option<FrameBuffer>, Duration), MetalError>,
+);
+
+impl fmt::Debug for ThreeDPipeline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let state = match &self.state {
+            PipelineState::Idle(_) => "idle",
+            PipelineState::Drawing { .. } => "drawing",
+            PipelineState::Drawn { .. } => "drawn",
+            PipelineState::Lost => "lost",
+        };
+        let mut out = f.debug_struct("ThreeDPipeline");
+        out.field("state", &state);
+        if let PipelineState::Idle(renderer) = &self.state {
+            out.field("renderer", renderer);
+        }
+        out.finish()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: refuse the drawing thread, so the calling thread draws.
+    static PIPELINE_THREAD_REFUSED: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
+impl ThreeDPipeline {
+    /// A pipeline drawing with `renderer`.
+    #[must_use]
+    pub fn new(renderer: MetalRenderer) -> Self {
+        Self {
+            state: PipelineState::Idle(Box::new(renderer)),
+        }
+    }
+
+    /// Whether a frame is in flight: submitted and not yet collected.
+    #[must_use]
+    pub const fn in_flight(&self) -> bool {
+        matches!(
+            self.state,
+            PipelineState::Drawing { .. } | PipelineState::Drawn { .. }
+        )
+    }
+
+    /// The renderer, while no frame is in flight.
+    ///
+    /// # Errors
+    /// [`MetalError::Pipeline`] while a frame is in flight, or once the
+    /// renderer is lost.
+    pub fn renderer(&self) -> Result<&MetalRenderer, MetalError> {
+        match &self.state {
+            PipelineState::Idle(renderer) => Ok(renderer),
+            PipelineState::Drawing { .. } | PipelineState::Drawn { .. } => {
+                Err(MetalError::Pipeline("a 3D frame is in flight"))
+            }
+            PipelineState::Lost => Err(MetalError::Pipeline("the renderer was lost")),
+        }
+    }
+
+    /// The renderer, while no frame is in flight.
+    ///
+    /// # Errors
+    /// As [`ThreeDPipeline::renderer`].
+    pub fn renderer_mut(&mut self) -> Result<&mut MetalRenderer, MetalError> {
+        match &mut self.state {
+            PipelineState::Idle(renderer) => Ok(renderer),
+            PipelineState::Drawing { .. } | PipelineState::Drawn { .. } => {
+                Err(MetalError::Pipeline("a 3D frame is in flight"))
+            }
+            PipelineState::Lost => Err(MetalError::Pipeline("the renderer was lost")),
+        }
+    }
+
+    /// Copy `prepared`'s tables and texels to the device on this thread and
+    /// draw it on another: raster, bloom, the RGBA8 transfer and its
+    /// readback. When that thread cannot start, this thread draws it before
+    /// returning. Collect it with [`ThreeDPipeline::collect_rgba8`];
+    /// `prepared` may be dropped, or its rows taken
+    /// ([`PreparedThreeDFrame::into_rows`]), once this returns.
+    ///
+    /// # Errors
+    /// [`MetalError::Pipeline`] while a frame is in flight or once the
+    /// renderer is lost; the upload's refusals, with nothing in flight.
+    pub fn submit_rgba8(&mut self, prepared: &PreparedThreeDFrame<'_>) -> Result<(), MetalError> {
+        self.submit(prepared, true)
+    }
+
+    /// Wait for the frame in flight and take the renderer back: the frame's
+    /// RGBA8 bytes and report, or its device work's refusal. `None` with no
+    /// frame in flight. The report's elapsed time is the frame's work
+    /// (preparing, uploading and drawing), not the time it waited to be
+    /// collected.
+    ///
+    /// # Errors
+    /// The refusals of the frame's device work, after which the renderer is
+    /// back and idle; [`MetalError::Pipeline`] once the renderer is lost.
+    ///
+    /// # Panics
+    /// Resumes the drawing thread's panic, after which the renderer is lost.
+    pub fn collect_rgba8(&mut self) -> Result<Option<(FrameBuffer, MetalReport)>, MetalError> {
+        let Some((renderer, dispatch, frame, elapsed)) = self.collect()? else {
+            return Ok(None);
+        };
+        let frame = frame.ok_or(MetalError::Pipeline("the frame was not read back"))?;
+        let mut report = renderer.report(
+            &renderer.three_d,
+            dispatch.threads_per_threadgroup,
+            dispatch.upload_bytes,
+            frame.as_bytes().len(),
+            dispatch.raw_surface_reused,
+            dispatch.output_surface_reused,
+            elapsed,
+            PixelFormat::Rgba8,
+            None,
+            None,
+        );
+        report.prepare = dispatch.prepare;
+        report.device_seconds = dispatch.device_seconds;
+        Ok(Some((frame, report)))
+    }
+
+    /// Wait for a frame in flight, if any, and hand back the renderer.
+    ///
+    /// # Errors
+    /// [`MetalError::Pipeline`] once the renderer is lost. A frame in
+    /// flight is dropped, its refusal with it.
+    ///
+    /// # Panics
+    /// Resumes the drawing thread's panic.
+    pub fn into_renderer(mut self) -> Result<MetalRenderer, MetalError> {
+        // The frame's bytes and refusal are dropped with it.
+        let _ = self.collect();
+        match std::mem::replace(&mut self.state, PipelineState::Lost) {
+            PipelineState::Idle(renderer) => Ok(*renderer),
+            PipelineState::Drawing { .. } | PipelineState::Drawn { .. } | PipelineState::Lost => {
+                Err(MetalError::Pipeline("the renderer was lost"))
+            }
+        }
+    }
+
+    /// Upload `prepared` here and draw it on a thread of its own, read
+    /// back when `readback`.
+    fn submit(
+        &mut self,
+        prepared: &PreparedThreeDFrame<'_>,
+        readback: bool,
+    ) -> Result<(), MetalError> {
+        let mut renderer = match std::mem::replace(&mut self.state, PipelineState::Lost) {
+            PipelineState::Idle(renderer) => renderer,
+            other => {
+                let error = match &other {
+                    PipelineState::Lost => "the renderer was lost",
+                    _ => "a 3D frame is already in flight",
+                };
+                self.state = other;
+                return Err(MetalError::Pipeline(error));
+            }
+        };
+        let started = Instant::now();
+        let upload = match renderer.upload_three_d(prepared) {
+            Ok(upload) => upload,
+            Err(error) => {
+                self.state = PipelineState::Idle(renderer);
+                return Err(error);
+            }
+        };
+        let upload_time = started.elapsed();
+        // The renderer and its frame wait here for the thread to take them,
+        // so a thread that cannot start leaves them to this one.
+        let work = std::sync::Arc::new(std::sync::Mutex::new(Some((renderer, upload))));
+        let theirs = std::sync::Arc::clone(&work);
+        #[cfg(test)]
+        let refused = PIPELINE_THREAD_REFUSED.get();
+        #[cfg(not(test))]
+        let refused = false;
+        let thread = if refused {
+            None
+        } else {
+            std::thread::Builder::new()
+                .name("fmn 3D frame".to_owned())
+                .spawn(move || {
+                    let (renderer, upload) = theirs.lock().ok()?.take()?;
+                    Some(draw_on(renderer, &upload, readback))
+                })
+                .ok()
+        };
+        self.state = match thread {
+            Some(thread) => PipelineState::Drawing {
+                thread,
+                upload: upload_time,
+            },
+            None => {
+                let taken = work.lock().ok().and_then(|mut slot| slot.take());
+                let Some((renderer, upload)) = taken else {
+                    return Err(MetalError::Pipeline("the renderer was lost"));
+                };
+                PipelineState::Drawn {
+                    drawing: draw_on(renderer, &upload, readback),
+                    upload: upload_time,
+                }
+            }
+        };
+        Ok(())
+    }
+
+    /// Wait for the frame in flight, if any, and take the renderer back:
+    /// the renderer, the frame's dispatch, its bytes when read back, and
+    /// its work's time.
+    #[allow(clippy::type_complexity)]
+    fn collect(
+        &mut self,
+    ) -> Result<
+        Option<(
+            &MetalRenderer,
+            Rgba8SurfaceDispatch,
+            Option<FrameBuffer>,
+            Duration,
+        )>,
+        MetalError,
+    > {
+        let (renderer, drawn, upload) =
+            match std::mem::replace(&mut self.state, PipelineState::Lost) {
+                PipelineState::Idle(renderer) => {
+                    self.state = PipelineState::Idle(renderer);
+                    return Ok(None);
+                }
+                PipelineState::Lost => {
+                    return Err(MetalError::Pipeline("the renderer was lost"));
+                }
+                PipelineState::Drawn {
+                    drawing: (renderer, drawn),
+                    upload,
+                } => (renderer, drawn, upload),
+                PipelineState::Drawing { thread, upload } => match thread.join() {
+                    Ok(Some((renderer, drawn))) => (renderer, drawn, upload),
+                    Ok(None) => {
+                        return Err(MetalError::Pipeline("the renderer was lost"));
+                    }
+                    Err(panic) => std::panic::resume_unwind(panic),
+                },
+            };
+        self.state = PipelineState::Idle(renderer);
+        let PipelineState::Idle(renderer) = &self.state else {
+            return Err(MetalError::Pipeline("the renderer was lost"));
+        };
+        let (dispatch, frame, drawing) = drawn?;
+        let elapsed = dispatch.prepare.unwrap_or_default() + upload + drawing;
+        Ok(Some((renderer, dispatch, frame, elapsed)))
+    }
+}
+
+/// Draw an uploaded 3D frame with `renderer` and transfer it to RGBA8, read
+/// back when `readback`: the renderer, the dispatch, the bytes, and how
+/// long it took.
+fn draw_on(mut renderer: Box<MetalRenderer>, upload: &ThreeDUpload, readback: bool) -> DrawnFrame {
+    let started = Instant::now();
+    let drawn = renderer
+        .draw_three_d_rgba8_surface(upload)
+        .and_then(|dispatch| {
+            let frame = if readback {
+                Some(renderer.read_rgba8_surface()?)
+            } else {
+                None
+            };
+            Ok((dispatch, frame, started.elapsed()))
+        });
+    (renderer, drawn)
+}
+
 #[derive(Debug, Clone, Copy)]
 enum NativeRenderPipeline {
     TwoD,
@@ -1645,14 +2094,16 @@ enum NativeRenderPipeline {
 /// CPU-visible stream consumers and are selected by `fmn-studio` only when
 /// native presentation is unavailable or fails.
 pub struct NativePreviewRenderer {
-    renderer: MetalRenderer,
+    /// The renderer, lent to a thread while a submitted 3D frame is drawn
+    /// ([`NativePreviewRenderer::submit_three_d`]).
+    pipeline: ThreeDPipeline,
     presenter: NativePresenter,
 }
 
 impl fmt::Debug for NativePreviewRenderer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("NativePreviewRenderer")
-            .field("renderer", &self.renderer)
+            .field("renderer", &self.pipeline)
             .field("presentation", &self.presenter.pipeline_info())
             .field("closed", &self.presenter.is_closed())
             .finish()
@@ -1674,7 +2125,7 @@ impl NativePreviewRenderer {
         let renderer = MetalRenderer::new()?;
         let presenter = NativePresenter::open(&renderer.gateway, config)?;
         Ok(Self {
-            renderer,
+            pipeline: ThreeDPipeline::new(renderer),
             presenter,
         })
     }
@@ -1760,20 +2211,83 @@ impl NativePreviewRenderer {
     ) -> Result<NativePreviewReport, NativePreviewError> {
         let started = Instant::now();
         let dispatch = self
-            .renderer
+            .pipeline
+            .renderer_mut()?
             .dispatch_rgba8_surface(plan, mono, binning, config)?;
-        self.present_dispatch(dispatch, NativeRenderPipeline::TwoD, started)
+        self.present_dispatch(
+            dispatch,
+            NativeRenderPipeline::TwoD,
+            started,
+            Duration::ZERO,
+        )
     }
 
     /// Render and present a prepared 3D Studio frame without frame-pixel
     /// readback.
+    ///
+    /// # Errors
+    /// The renderer's and presenter's refusals; [`MetalError::Pipeline`]
+    /// while a frame submitted with [`NativePreviewRenderer::submit_three_d`]
+    /// is in flight.
     pub fn render_three_d(
         &mut self,
         job: &ThreeDJob<'_>,
     ) -> Result<NativePreviewReport, NativePreviewError> {
         let started = Instant::now();
-        let dispatch = self.renderer.dispatch_three_d_rgba8_surface(job)?;
-        self.present_dispatch(dispatch, NativeRenderPipeline::ThreeD, started)
+        let dispatch = self
+            .pipeline
+            .renderer_mut()?
+            .dispatch_three_d_rgba8_surface(job)?;
+        self.present_dispatch(
+            dispatch,
+            NativeRenderPipeline::ThreeD,
+            started,
+            Duration::ZERO,
+        )
+    }
+
+    /// Begin a prepared 3D frame (FL-034): copy its tables to the device on
+    /// this thread and draw it, and transfer it to RGBA8, on another, so this
+    /// thread can poll input and prepare the next frame meanwhile. Present it
+    /// with [`NativePreviewRenderer::present_three_d`], on this thread. The
+    /// frame presented is the one [`NativePreviewRenderer::render_three_d`]
+    /// presents for the same job, byte for byte.
+    ///
+    /// # Errors
+    /// [`MetalError::Pipeline`] while a frame is in flight; the upload's
+    /// refusals, with nothing in flight.
+    pub fn submit_three_d(
+        &mut self,
+        prepared: &PreparedThreeDFrame<'_>,
+    ) -> Result<(), NativePreviewError> {
+        self.pipeline.submit(prepared, false).map_err(Into::into)
+    }
+
+    /// Whether a frame submitted with [`NativePreviewRenderer::submit_three_d`]
+    /// is still to be presented.
+    #[must_use]
+    pub const fn three_d_in_flight(&self) -> bool {
+        self.pipeline.in_flight()
+    }
+
+    /// Wait for the frame in flight, if any, and present it: its report, as
+    /// [`NativePreviewRenderer::render_three_d`]'s, its elapsed time the
+    /// frame's work (preparing, uploading, drawing and presenting), not the
+    /// time it waited. `None` with no frame in flight.
+    ///
+    /// # Errors
+    /// The refusals of the frame's device work and of its presentation,
+    /// after which no frame is in flight; [`MetalError::Pipeline`] once the
+    /// renderer is lost.
+    ///
+    /// # Panics
+    /// Resumes the drawing thread's panic, after which the renderer is lost.
+    pub fn present_three_d(&mut self) -> Result<Option<NativePreviewReport>, NativePreviewError> {
+        let Some((_, dispatch, _, work)) = self.pipeline.collect()? else {
+            return Ok(None);
+        };
+        self.present_dispatch(dispatch, NativeRenderPipeline::ThreeD, Instant::now(), work)
+            .map(Some)
     }
 
     /// Idempotently close the native preview surface.
@@ -1781,14 +2295,17 @@ impl NativePreviewRenderer {
         self.presenter.close().map_err(Into::into)
     }
 
+    /// Present the RGBA8 surface `dispatch` drew. The report's elapsed time
+    /// is `before` and the time since `started`.
     fn present_dispatch(
         &mut self,
         dispatch: Rgba8SurfaceDispatch,
         pipeline: NativeRenderPipeline,
         started: Instant,
+        before: Duration,
     ) -> Result<NativePreviewReport, NativePreviewError> {
-        let surface = self
-            .renderer
+        let renderer = self.pipeline.renderer()?;
+        let surface = renderer
             .output_surface
             .as_ref()
             .ok_or(MetalError::Layout("RGBA8 surface disappeared"))?;
@@ -1806,17 +2323,17 @@ impl NativePreviewRenderer {
             .checked_add(std::mem::size_of::<[u32; 3]>())
             .ok_or(MetalError::SizeOverflow("native presentation upload count"))?;
         let render_pipeline = match pipeline {
-            NativeRenderPipeline::TwoD => &self.renderer.raster,
-            NativeRenderPipeline::ThreeD => &self.renderer.three_d,
+            NativeRenderPipeline::TwoD => &renderer.raster,
+            NativeRenderPipeline::ThreeD => &renderer.three_d,
         };
-        let mut metal = self.renderer.report(
+        let mut metal = renderer.report(
             render_pipeline,
             dispatch.threads_per_threadgroup,
             upload_bytes,
             0,
             dispatch.raw_surface_reused,
             dispatch.output_surface_reused,
-            started.elapsed(),
+            before + started.elapsed(),
             PixelFormat::Rgba8,
             None,
             None,
@@ -6148,6 +6665,149 @@ mod tests {
             "{as_long} as long"
         );
         assert_eq!(as_long, 4 * cases);
+    }
+
+    #[test]
+    fn frames_drawn_through_a_pipeline_are_the_frames_rendered_in_one_call() {
+        // FL-034: a ThreeDPipeline draws each frame on a thread of its own
+        // while the calling thread prepares the next. Over cloud frames and
+        // bloomed frames of their backdrops, each frame's bytes and report
+        // are those render_three_d_rgba8 gives the same frames in the same
+        // order, also when the drawing thread cannot start (the calling
+        // thread draws). While a frame is in flight the pipeline refuses
+        // another and lends out no renderer; a refusal of the device work
+        // comes back at collection, the renderer back and idle.
+        if !MetalRenderer::is_available() {
+            return;
+        }
+        let frames = cloud_frames();
+        let bloom = Bloom::new(0.4, 2.0).expect("bloom");
+        let mut sequence = Vec::new();
+        for (camera, backdrop, plain, lit, fine) in &frames {
+            sequence.push((
+                camera,
+                cloud_draws(backdrop, plain, lit).to_vec(),
+                *fine,
+                false,
+            ));
+            sequence.push((
+                camera,
+                vec![ThreeDDraw::Surface(SurfaceDraw::new(backdrop))],
+                *fine,
+                true,
+            ));
+        }
+        let jobs = sequence
+            .iter()
+            .map(|(camera, draws, fine, bloomed)| {
+                let tiling = crate::bin::Tiling {
+                    macro_tile: 32,
+                    fine_tile: *fine,
+                };
+                let job = ThreeDJob::new(camera, draws, tiling).expect("job");
+                if *bloomed {
+                    job.with_bloom(bloom.clone())
+                } else {
+                    job
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut serial = MetalRenderer::new().expect("Metal renderer");
+        let expected = jobs
+            .iter()
+            .map(|job| serial.render_three_d_rgba8(job).expect("frame"))
+            .collect::<Vec<_>>();
+        for refused in [false, true] {
+            PIPELINE_THREAD_REFUSED.set(refused);
+            let mut pipeline = ThreeDPipeline::new(MetalRenderer::new().expect("Metal renderer"));
+            assert!(pipeline.collect_rgba8().expect("nothing").is_none());
+            let mut prepared = PreparedThreeDFrame::new(&jobs[0], Vec::new()).expect("prepared");
+            for (index, (bytes, report)) in expected.iter().enumerate() {
+                let label = format!("frame {index}, thread refused {refused}");
+                pipeline.submit_rgba8(&prepared).expect("submits");
+                assert!(pipeline.in_flight(), "{label}");
+                assert!(
+                    matches!(
+                        pipeline.submit_rgba8(&prepared),
+                        Err(MetalError::Pipeline(_))
+                    ),
+                    "{label}"
+                );
+                assert!(
+                    matches!(pipeline.renderer(), Err(MetalError::Pipeline(_))),
+                    "{label}"
+                );
+                // The next frame, prepared over this one's rows while this
+                // one is drawn.
+                let rows = prepared.into_rows();
+                let next = jobs
+                    .get(index + 1)
+                    .map(|job| PreparedThreeDFrame::new(job, rows).expect("prepared"));
+                let (frame, ours) = pipeline
+                    .collect_rgba8()
+                    .expect("drawn")
+                    .expect("a frame in flight");
+                assert!(!pipeline.in_flight(), "{label}");
+                assert_eq!(
+                    first_difference(frame.as_bytes(), bytes.as_bytes()),
+                    None,
+                    "{label}"
+                );
+                assert_eq!(
+                    (
+                        ours.upload_bytes,
+                        ours.readback_bytes,
+                        ours.raw_surface_reused,
+                        ours.output_surface_reused,
+                        ours.threads_per_threadgroup,
+                    ),
+                    (
+                        report.upload_bytes,
+                        report.readback_bytes,
+                        report.raw_surface_reused,
+                        report.output_surface_reused,
+                        report.threads_per_threadgroup,
+                    ),
+                    "{label}"
+                );
+                assert!(ours.prepare.is_some() && ours.device_seconds.is_some());
+                assert!(ours.elapsed >= ours.prepare.unwrap_or_default(), "{label}");
+                match next {
+                    Some(next) => prepared = next,
+                    None => break,
+                }
+            }
+            // A frame whose tiles are too large for the kernel is refused by
+            // its device work, as render_three_d_rgba8 refuses it; the
+            // pipeline then draws the next frame.
+            let (camera, draws, _, _) = &sequence[0];
+            let oversized = ThreeDJob::new(
+                camera,
+                draws,
+                crate::bin::Tiling {
+                    macro_tile: 64,
+                    fine_tile: 64,
+                },
+            )
+            .expect("job");
+            let refusal = serial
+                .render_three_d_rgba8(&oversized)
+                .expect_err("tiles too large");
+            assert!(matches!(refusal, MetalError::ThreadgroupTooLarge { .. }));
+            let prepared = PreparedThreeDFrame::new(&oversized, Vec::new()).expect("prepared");
+            pipeline.submit_rgba8(&prepared).expect("submits");
+            let error = pipeline.collect_rgba8().expect_err("refused");
+            assert_eq!(error.to_string(), refusal.to_string());
+            assert!(!pipeline.in_flight());
+            let prepared = PreparedThreeDFrame::new(&jobs[0], Vec::new()).expect("prepared");
+            pipeline.submit_rgba8(&prepared).expect("submits");
+            let (frame, _) = pipeline.collect_rgba8().expect("drawn").expect("a frame");
+            let (again, _) = serial.render_three_d_rgba8(&jobs[0]).expect("frame");
+            assert_eq!(first_difference(frame.as_bytes(), again.as_bytes()), None);
+            let renderer = pipeline.into_renderer().expect("the renderer");
+            assert!(renderer.resident_table_bytes() > 0);
+        }
+        PIPELINE_THREAD_REFUSED.set(false);
     }
 
     /// The triangle rows as the frame wrote them before threads, verbatim:
