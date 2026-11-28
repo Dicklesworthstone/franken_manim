@@ -1945,6 +1945,7 @@ fn get_native_leaf(
                 all_submobs,
                 int_round,
                 one_by_one: reader.get_bool()?,
+                error: None,
             })
         }
         8 => {

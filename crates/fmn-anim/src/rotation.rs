@@ -12,7 +12,8 @@ use fmn_core::types::Vec3;
 use fmn_mobject::{Mob, Stage};
 
 use crate::animation::{
-    AnimConfig, AnimError, AnimState, Animation, AnimationSignature, RateFunc, time_spanned_alpha,
+    AnimConfig, AnimError, AnimState, Animation, AnimationSignature, RateFunc, check_updater_error,
+    time_spanned_alpha, validate_begin_state,
 };
 use crate::composition::AnimationGroup;
 
@@ -25,6 +26,7 @@ pub struct Rotating {
     pub(crate) axis: Vec3,
     pub(crate) about_point: Option<Vec3>,
     pub(crate) about_edge: Option<Vec3>,
+    error: Option<AnimError>,
 }
 
 impl Rotating {
@@ -43,6 +45,7 @@ impl Rotating {
             axis: OUT,
             about_point: None,
             about_edge: None,
+            error: None,
         }
     }
 
@@ -80,6 +83,32 @@ impl Rotating {
         self.state.config = config;
         self
     }
+
+    fn validate_parameters(&self) -> Result<(), AnimError> {
+        if !self.angle.is_finite() {
+            return Err(AnimError::InvalidPath("rotation angle must be finite"));
+        }
+        if self.axis.iter().any(|value| !value.is_finite()) {
+            return Err(AnimError::InvalidPath("rotation axis must be finite"));
+        }
+        if self
+            .about_point
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(AnimError::InvalidPath("rotation pivot must be finite"));
+        }
+        if self
+            .about_edge
+            .iter()
+            .flatten()
+            .any(|value| !value.is_finite())
+        {
+            return Err(AnimError::InvalidPath("rotation pivot edge must be finite"));
+        }
+        Ok(())
+    }
 }
 
 impl Animation for Rotating {
@@ -99,15 +128,21 @@ impl Animation for Rotating {
     }
 
     fn freeze_interpolation(&self) -> Option<crate::pure_frame::FrozenAnimation> {
+        if self.deferred_error().is_some() {
+            return None;
+        }
         crate::pure_frame::FrozenAnimation::rotation(self.clone())
     }
 
+    fn validate_begin(&self, stage: &Stage) -> Result<(), AnimError> {
+        check_updater_error(stage)?;
+        validate_begin_state(&self.state, stage, self.preflight_mobjects())?;
+        self.validate_parameters()
+    }
+
     fn setup(&mut self, stage: &mut Stage) -> Result<(), AnimError> {
-        let mobject = self.state.mobject();
-        if !stage.contains(mobject) {
-            return Err(AnimError::StaleHandle(mobject));
-        }
-        Ok(())
+        self.error = None;
+        self.validate_begin(stage)
     }
 
     /// rotation.py:42 `interpolate_mobject`: restore pointlike data
@@ -115,19 +150,54 @@ impl Animation for Rotating {
     /// `rate(time_spanned(α))·angle`. Lag never applies (the Reference's
     /// override bypasses the per-submobject pipeline).
     fn interpolate(&mut self, stage: &mut Stage, alpha: f64) {
+        if self.deferred_error().is_some() || stage.updater_error().is_some() {
+            return;
+        }
         let Some(starting) = self.state.starting_mobject() else {
             return;
         };
         let mobject = self.state.mobject();
+        for mob in [mobject, starting] {
+            if !stage.contains(mob) {
+                self.error = Some(AnimError::StaleHandle(mob));
+                return;
+            }
+        }
+        let config = &self.state.config;
+        let spanned = time_spanned_alpha(alpha, config.run_time, config.time_span);
+        if !alpha.is_finite() || !spanned.is_finite() {
+            self.error = Some(AnimError::InvalidPath(
+                "rotation sample proportion must be finite",
+            ));
+            return;
+        }
+        let rated = config.rate_func.eval(spanned);
+        // Exact/preparing rates return a finite placeholder on failure.
+        // Resolve the rate before restoring any member: otherwise a refused
+        // sample replaces the last good pose with the begin-state geometry.
+        if let Some(error) = config.rate_func.error() {
+            self.error = Some(error);
+            return;
+        }
+        let turn = rated * self.angle;
+        if !rated.is_finite() || !turn.is_finite() {
+            self.error = Some(AnimError::InvalidPath(
+                "rotation rate and resulting angle must be finite",
+            ));
+            return;
+        }
         let family = stage.family(mobject);
         let start_family = stage.family(starting);
         for (&sub, &start) in family.iter().zip(start_family.iter()) {
             stage.match_points(sub, start);
         }
-        let config = &self.state.config;
-        let spanned = time_spanned_alpha(alpha, config.run_time, config.time_span);
-        let turn = config.rate_func.eval(spanned) * self.angle;
         stage.rotate(mobject, turn, self.axis, self.about_point, self.about_edge);
+    }
+
+    fn deferred_error(&self) -> Option<AnimError> {
+        self.error
+            .clone()
+            .or_else(|| self.state.config.rate_func.error())
     }
 
     fn interpolate_submobject(&mut self, _stage: &mut Stage, _mobs: &[Mob], _sub_alpha: f64) {

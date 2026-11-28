@@ -46,7 +46,10 @@
 use fmn_core::rate;
 use fmn_mobject::{Mob, Stage, StageError};
 
-use crate::animation::{AnimConfig, AnimError, AnimState, Animation, AnimationSignature, RateFunc};
+use crate::animation::{
+    AnimConfig, AnimError, AnimState, Animation, AnimationSignature, RateFunc,
+    check_animation_error,
+};
 use crate::transform::{FieldInterpolationScratch, PathFunc, interpolate_fields_with_scratch};
 
 /// `integer_interpolate` over a two-piece window — a private copy of
@@ -699,6 +702,7 @@ pub struct ShowIncreasingSubsets {
     pub(crate) all_submobs: Vec<Mob>,
     pub(crate) int_round: IntRound,
     pub(crate) one_by_one: bool,
+    pub(crate) error: Option<AnimError>,
 }
 
 impl ShowIncreasingSubsets {
@@ -739,10 +743,10 @@ impl ShowIncreasingSubsets {
     }
 
     /// creation.py:196 / creation.py:207 `update_submobject_list`.
-    fn update_submobject_list(&self, stage: &mut Stage, index: i64) {
+    fn update_submobject_list(&self, stage: &mut Stage, index: i64) -> Result<(), AnimError> {
         let n = self.all_submobs.len();
         if n == 0 {
-            return;
+            return Ok(());
         }
         let desired: Vec<Mob> = if self.one_by_one {
             // Index zero is the empty start; 1..=n selects child index-1.
@@ -761,31 +765,31 @@ impl ShowIncreasingSubsets {
             self.all_submobs[..idx].to_vec()
         };
         let root = self.state.mobject();
-        let current = match stage.get(root) {
-            Some(entry) => entry.submobjects().to_vec(),
-            None => return,
-        };
-        if current == desired {
-            return; // set_submobjects' identity short-circuit
+        let current = stage.get(root).ok_or(AnimError::StaleHandle(root))?;
+        if current.submobjects() == desired.as_slice() {
+            return Ok(()); // set_submobjects' identity short-circuit
         }
-        // One pass for the usual case; a child `attach` would refuse (a
-        // stale construction-time child) keeps the per-edge loop, which
-        // skips it.
-        if stage.replace_children(root, &desired).is_err() {
-            for &child in &current {
-                stage.detach(root, child);
-            }
-            for &child in &desired {
-                // Re-attaching a construction-time child cannot form a cycle.
-                let _ = stage.attach(root, child);
-            }
-        }
+        // The Stage validates the complete replacement before changing an
+        // edge. A hidden child may have been deleted or reparented meanwhile;
+        // preserve the visible subset and report that failure, never detach
+        // valid children and silently omit whichever reattachments fail.
+        stage
+            .replace_children(root, &desired)
+            .map_err(AnimError::Stage)
     }
 }
 
 impl Animation for ShowIncreasingSubsets {
     fn finish(&mut self, stage: &mut Stage) {
+        if check_animation_error(stage, self).is_err() {
+            self.abort(stage);
+            return;
+        }
         self.interpolate(stage, self.state.config.final_alpha_value);
+        if check_animation_error(stage, self).is_err() {
+            self.abort(stage);
+            return;
+        }
         self.release_lifetime(stage, true);
     }
 
@@ -808,7 +812,15 @@ impl Animation for ShowIncreasingSubsets {
     }
 
     fn freeze_interpolation(&self) -> Option<crate::pure_frame::FrozenAnimation> {
+        if self.deferred_error().is_some() {
+            return None;
+        }
         crate::pure_frame::FrozenAnimation::subsets(self.clone())
+    }
+
+    fn setup(&mut self, stage: &mut Stage) -> Result<(), AnimError> {
+        self.error = None;
+        self.validate_begin(stage)
     }
 
     fn preflight_mobjects(&self) -> Vec<Mob> {
@@ -821,10 +833,38 @@ impl Animation for ShowIncreasingSubsets {
     /// the rate function applies to the raw alpha, and the lag/time-span
     /// pipeline is bypassed — mirrored by overriding `interpolate` itself.
     fn interpolate(&mut self, stage: &mut Stage, alpha: f64) {
+        if self.deferred_error().is_some() || stage.updater_error().is_some() {
+            return;
+        }
+        let root = self.state.mobject();
+        if !stage.contains(root) {
+            self.error = Some(AnimError::StaleHandle(root));
+            return;
+        }
+        if !alpha.is_finite() {
+            self.error = Some(AnimError::InvalidPath(
+                "subset reveal proportion must be finite",
+            ));
+            return;
+        }
         let rated = self.state.config.rate_func.eval(alpha);
+        if let Some(error) = self.state.config.rate_func.error() {
+            self.error = Some(error);
+            return;
+        }
+        if !rated.is_finite() {
+            self.error = Some(AnimError::InvalidPath("subset reveal rate must be finite"));
+            return;
+        }
         #[allow(clippy::cast_precision_loss)]
         let index = self.int_round.apply(rated * self.all_submobs.len() as f64);
-        self.update_submobject_list(stage, index);
+        self.error = self.update_submobject_list(stage, index).err();
+    }
+
+    fn deferred_error(&self) -> Option<AnimError> {
+        self.error
+            .clone()
+            .or_else(|| self.state.config.rate_func.error())
     }
 
     fn interpolate_submobject(&mut self, _stage: &mut Stage, _mobs: &[Mob], _sub_alpha: f64) {
@@ -856,6 +896,7 @@ pub fn show_increasing_subsets(
         all_submobs,
         int_round: IntRound::Round,
         one_by_one: false,
+        error: None,
     })
 }
 

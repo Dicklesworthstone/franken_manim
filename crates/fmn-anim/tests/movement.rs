@@ -184,6 +184,131 @@ fn rotate_lands_the_absolute_pose_without_accumulating() {
     assert_close(&coords(&stage, mob, 1), &[-2.0, -1.0, 0.0, 1.0, 2.0], 1e-5);
 }
 
+#[test]
+fn rotation_rejects_invalid_parameters_before_begin_mutates_the_stage() {
+    let mut stage = Stage::new();
+    let mob = line5(&mut stage);
+    for mut animation in [
+        rotate(mob, f64::NAN),
+        rotate(mob, f64::INFINITY),
+        rotate(mob, 1.0).with_axis([1.0, f64::NAN, 0.0]),
+        rotate(mob, 1.0).with_axis([0.0, 0.0, f64::INFINITY]),
+        rotate(mob, 1.0).with_about_point([f64::NEG_INFINITY, 0.0, 0.0]),
+        rotate(mob, 1.0).with_about_edge([0.0, f64::NAN, 0.0]),
+    ] {
+        let before = stage.snapshot_bytes().unwrap();
+        assert!(matches!(
+            animation.validate_begin(&stage),
+            Err(AnimError::InvalidPath(_))
+        ));
+        assert!(matches!(
+            animation.begin(&mut stage),
+            Err(AnimError::InvalidPath(_))
+        ));
+        assert_eq!(stage.snapshot_bytes().unwrap(), before);
+        assert!(animation.state().starting_mobject().is_none());
+    }
+}
+
+#[test]
+fn failed_rotation_rate_preserves_the_last_pose_and_stops_later_group_members() {
+    let mut stage = Stage::new();
+    let mob = line5(&mut stage);
+    stage.add_to_scene(mob).unwrap();
+    let follower = stage.add(Mobject::from_points(&[[8.0, 0.0, 0.0]]));
+    stage.add_to_scene(follower).unwrap();
+    let sampler = fmn_anim::rate_table::RateSampler::new(3, Ok);
+    let preparing = RateFunc::Preparing(sampler.clone());
+    for alpha in [0.0, 0.25, 1.0] {
+        assert_eq!(preparing.eval(alpha), alpha);
+    }
+    let rotation = rotate(mob, std::f64::consts::FRAC_PI_2).with_config(AnimConfig {
+        run_time: 1.0,
+        rate_func: sampler.finish().unwrap(),
+        suspend_mobject_updating: true,
+        remover: true,
+        ..AnimConfig::default()
+    });
+    let calls = Rc::new(Cell::new(0));
+    let seen = Rc::clone(&calls);
+    let later = UpdateFromFunc::new(follower, move |stage, mob| {
+        seen.set(seen.get() + 1);
+        stage.shift(mob, [1.0, 0.0, 0.0]);
+    });
+    let group =
+        fmn_anim::AnimationGroup::new(&mut stage, vec![Box::new(rotation), Box::new(later)])
+            .unwrap();
+    let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(group)];
+    let mut clock = fmn_anim::RationalFrameClock::new(4).unwrap();
+    let rng = fmn_core::rng::RngRoot::from_seed(81);
+    let mut captures = Vec::new();
+    let error = fmn_anim::play_segment(
+        &mut stage,
+        &mut clock,
+        &rng,
+        &mut animations,
+        false,
+        &mut |frame| captures.push(frame),
+    )
+    .unwrap_err();
+    assert!(matches!(error, AnimError::UpdateFailed { .. }));
+    assert_eq!(captures.len(), 1, "the failed sample cannot reach capture");
+    let previous = captures[0].state().materialize();
+    assert_eq!(stage.get_points(mob), previous.get_points(mob));
+    assert_eq!(stage.placement(mob), previous.placement(mob));
+    assert_eq!(stage.get_points(follower), previous.get_points(follower));
+    assert_eq!(calls.get(), 2, "begin plus the one valid frame only");
+    assert!(!stage.is_animating(mob));
+    assert!(!stage.is_updating_suspended(mob));
+    assert!(animations[0].freeze_interpolation().is_none());
+    assert!(
+        stage
+            .roots()
+            .iter()
+            .any(|&root| stage.family(root).contains(&mob)),
+        "a failed remover must not clean up"
+    );
+}
+
+#[test]
+fn nonfinite_rotation_samples_preserve_attached_views_until_a_new_begin() {
+    let mut stage = Stage::new();
+    let mob = line5(&mut stage);
+    let view = stage.get_mut(mob).unwrap().buffer.export_view(false);
+    for rate in [
+        RateFunc::Base(|alpha| if alpha > 0.25 { f64::NAN } else { alpha }),
+        RateFunc::Base(|alpha| if alpha > 0.25 { f64::INFINITY } else { alpha }),
+        RateFunc::Base(|alpha| if alpha > 0.25 { f64::MAX } else { alpha }),
+    ] {
+        let mut animation = rotate(mob, 2.0).with_config(AnimConfig {
+            rate_func: rate,
+            ..AnimConfig::default()
+        });
+        animation.begin(&mut stage).unwrap();
+        animation.interpolate(&mut stage, 0.25);
+        let points = stage.get_points(mob).unwrap();
+        let placement = stage.placement(mob);
+        let records = view.read(0, "point").unwrap();
+        animation.interpolate(&mut stage, 0.5);
+        assert!(matches!(
+            animation.deferred_error(),
+            Some(AnimError::InvalidPath(_))
+        ));
+        assert_eq!(stage.get_points(mob).unwrap(), points);
+        assert_eq!(stage.placement(mob), placement);
+        assert_eq!(view.read(0, "point").unwrap(), records);
+        assert!(view.is_attached_to(&stage.get(mob).unwrap().buffer));
+        assert!(animation.freeze_interpolation().is_none());
+        animation.interpolate(&mut stage, 0.125);
+        animation.finish(&mut stage);
+        assert_eq!(stage.get_points(mob).unwrap(), points);
+        animation.state_mut().config.rate_func = RateFunc::linear();
+        animation.begin(&mut stage).unwrap();
+        assert!(animation.deferred_error().is_none());
+        animation.finish(&mut stage);
+    }
+}
+
 // ------------------------------------------------------------ update.py
 
 #[test]

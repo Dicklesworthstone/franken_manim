@@ -3517,9 +3517,7 @@ impl Stage {
         );
         // The validation context may detach every page while the retained
         // snapshot still owns the original radix table.
-        needed = needed.saturating_add(
-            SnapshotSlots::allocation_bytes(slots).saturating_mul(2),
-        );
+        needed = needed.saturating_add(SnapshotSlots::allocation_bytes(slots).saturating_mul(2));
         // Queries may populate one descendant table per live handle. Charge
         // an arena-wide upper bound, including temporary traversal/index
         // storage, instead of trusting the shape of an untrusted history.
