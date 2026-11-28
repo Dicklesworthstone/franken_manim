@@ -39,5 +39,6 @@ pub use wav::{
     encode_wav_with_layout,
 };
 pub use y4m::{
-    DecodedY4m, Y4mColorspace, Y4mError, Y4mWriter, append_y4m_frame_nv12, decode_y4m, y4m_header,
+    DecodedY4m, Y4mColorspace, Y4mError, Y4mLimits, Y4mWriter, append_y4m_frame_nv12, decode_y4m,
+    decode_y4m_with_limits, y4m_header,
 };

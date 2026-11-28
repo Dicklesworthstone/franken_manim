@@ -5,8 +5,9 @@
 
 use fmn_codec::{
     ChannelLayout, CompressionLevel, GifStreamEncoder, PngLimits, SampleFormat, WavAudio, WavError,
-    WavLimits, Y4mColorspace, Y4mWriter, decode_png, decode_wav, decode_y4m, encode_gif,
-    encode_png_sequence, encode_rgba8_segmented, encode_wav, encode_wav_with_layout,
+    WavLimits, Y4mColorspace, Y4mError, Y4mLimits, Y4mWriter, decode_png, decode_wav, decode_y4m,
+    decode_y4m_with_limits, encode_gif, encode_png_sequence, encode_rgba8_segmented, encode_wav,
+    encode_wav_with_layout,
 };
 use fmn_frame::{FrameBuffer, FrameLayout, PixelFormat};
 
@@ -428,7 +429,7 @@ fn nv12_frame(w: u32, h: u32, seed: u8) -> FrameBuffer {
 
 #[test]
 fn y4m_round_trip_and_header_conformance() {
-    let mut writer = Y4mWriter::new(16, 8, (30000, 1001), Y4mColorspace::C420Mpeg2);
+    let mut writer = Y4mWriter::new(16, 8, (30000, 1001), Y4mColorspace::C420Mpeg2).unwrap();
     writer.write_frame_nv12(&nv12_frame(16, 8, 1)).unwrap();
     writer.write_frame_nv12(&nv12_frame(16, 8, 2)).unwrap();
     let bytes = writer.finish();
@@ -458,10 +459,272 @@ fn y4m_round_trip_and_header_conformance() {
     }
 
     // Wrong geometry and wrong format are refusals.
-    let mut writer = Y4mWriter::new(16, 8, (30, 1), Y4mColorspace::C420Jpeg);
+    let mut writer = Y4mWriter::new(16, 8, (30, 1), Y4mColorspace::C420Jpeg).unwrap();
     assert!(writer.write_frame_nv12(&nv12_frame(8, 8, 0)).is_err());
     let rgba = FrameBuffer::new(FrameLayout::tight(PixelFormat::Rgba8, 16, 8).unwrap());
     assert!(writer.write_frame_nv12(&rgba).is_err());
+    writer.write_frame_nv12(&nv12_frame(16, 8, 7)).unwrap();
+    let mut clean = Y4mWriter::new(16, 8, (30, 1), Y4mColorspace::C420Jpeg).unwrap();
+    clean.write_frame_nv12(&nv12_frame(16, 8, 7)).unwrap();
+    assert_eq!(
+        writer.finish(),
+        clean.finish(),
+        "refused frames wrote partial records"
+    );
+
+    let mut pending = b"already accepted bytes".to_vec();
+    let before = pending.clone();
+    assert!(fmn_codec::append_y4m_frame_nv12(&mut pending, 16, 8, &rgba).is_err());
+    assert_eq!(pending, before);
+    assert!(fmn_codec::append_y4m_frame_nv12(&mut pending, 16, 8, &nv12_frame(8, 8, 0),).is_err());
+    assert_eq!(pending, before);
+}
+
+#[test]
+fn y4m_reads_external_odd_geometry_and_preserves_chroma_siting() {
+    // Independent wire fixture: 3x3 luma and two 2x2 chroma planes. Computing
+    // width*height*3/2 loses four bytes and misreads the following FRAME tag.
+    for tag in ["", " C420", " C420jpeg", " C420mpeg2"] {
+        let mut bytes =
+            format!("YUV4MPEG2 W3 H3 F30000:1001 Ip A0:0{tag} Xsource=test\n").into_bytes();
+        let first: Vec<u8> = (0..17).collect();
+        let second: Vec<u8> = (17..34).collect();
+        bytes.extend_from_slice(b"FRAME Xsequence=first\n");
+        bytes.extend_from_slice(&first);
+        bytes.extend_from_slice(b"FRAME\n");
+        bytes.extend_from_slice(&second);
+        let decoded = decode_y4m(&bytes).unwrap();
+        assert_eq!((decoded.width, decoded.height), (3, 3));
+        assert_eq!(decoded.fps, (30000, 1001));
+        assert_eq!(decoded.frames, [first, second]);
+        assert_eq!(
+            decoded.colorspace,
+            if tag.is_empty() { "C420" } else { &tag[1..] }
+        );
+    }
+}
+
+#[test]
+fn y4m_refuses_layouts_it_cannot_interpret_instead_of_misframing() {
+    for tag in [
+        "C444",
+        "C422",
+        "Cmono",
+        "C420p10",
+        "C420paldv",
+        "C420jpegjunk",
+    ] {
+        let bytes = format!("YUV4MPEG2 W2 H2 F30:1 {tag}\nFRAME\nabcdef");
+        assert!(
+            matches!(decode_y4m(bytes.as_bytes()), Err(Y4mError::Unsupported(_))),
+            "{tag}"
+        );
+    }
+    for tag in ["It", "Ib", "Im", "I?"] {
+        let bytes = format!("YUV4MPEG2 W2 H2 F30:1 C420 {tag}\nFRAME\nabcdef");
+        assert!(
+            matches!(decode_y4m(bytes.as_bytes()), Err(Y4mError::Unsupported(_))),
+            "{tag}"
+        );
+    }
+    assert!(matches!(
+        decode_y4m(b"YUV4MPEG2 W2 H2 F30:1 Ip\nFRAME Ippp\nabcdef"),
+        Err(Y4mError::Unsupported(_)),
+    ));
+}
+
+#[test]
+fn y4m_malformed_headers_and_frame_markers_are_errors_not_panics() {
+    for bytes in [
+        b"YUV4MPEG2 W2 H2 F30:1 \xc3\xa9\n".as_slice(),
+        b"YUV4MPEG2 W2 H2 F30:1 X\xff\n",
+        b"YUV4MPEG2 W2\tH2 F30:1\n",
+        b"YUV4MPEG2 W2 H2 F30:1 X\0\n",
+        b"YUV4MPEG2 W2 H2 F30:1 W4\n",
+        b"YUV4MPEG2 W2 H2 F30:1 H4\n",
+        b"YUV4MPEG2 W2 H2 F30:1 F24:1\n",
+        b"YUV4MPEG2 W2 H2 F30:1 C420 C420jpeg\n",
+        b"YUV4MPEG2 W2 H2 F30:1 Ip Ip\n",
+        b"YUV4MPEG2 W2 H2 F30:1 A1:1 A1:1\n",
+        b"YUV4MPEG2 W+2 H2 F30:1\n",
+        b"YUV4MPEG2 W2 H-2 F30:1\n",
+        b"YUV4MPEG2 W2 H2 F0:1\n",
+        b"YUV4MPEG2 W2 H2 F30:0\n",
+        b"YUV4MPEG2 W2 H2 F30:1:2\n",
+        b"YUV4MPEG2 W2 H2 F30:1 A0:1\n",
+        b"YUV4MPEG2 W2 H2 F30:1 Ibad\n",
+        b"YUV4MPEG2 W H2 F30:1\n",
+        b"YUV4MPEG2 W2 F30:1\n",
+        b"YUV4MPEG2 W2 H2\n",
+        b"YUV4MPEG2 W0 H2 F30:1\n",
+        b"YUV4MPEG2 W4294967296 H2 F30:1\n",
+        b"YUV4MPEG2 W2 H2 F30:1\nFRAMEwrong\nabcdef",
+        b"YUV4MPEG2 W2 H2 F30:1\nFRAME X\nabcdef",
+        b"YUV4MPEG2 W2 H2 F30:1\nFRAME \xc3\xa9\nabcdef",
+    ] {
+        assert!(
+            decode_y4m(bytes).is_err(),
+            "accepted malformed input {bytes:?}"
+        );
+    }
+    assert!(matches!(
+        decode_y4m(b"YUV4MPEG2 W4294967295 H4294967295 F1:1\n"),
+        Err(Y4mError::LimitExceeded {
+            resource: "pixels",
+            ..
+        }),
+    ));
+    assert_eq!(
+        decode_y4m_with_limits(
+            b"YUV4MPEG2 W4294967295 H4294967295 F1:1\n",
+            &Y4mLimits {
+                max_pixels: u64::MAX,
+                ..Y4mLimits::default()
+            },
+        ),
+        Err(Y4mError::SizeOverflow),
+    );
+}
+
+#[test]
+fn y4m_refuses_partial_headers_payloads_and_trailing_garbage() {
+    let header = b"YUV4MPEG2 W2 H2 F30:1\n";
+    let mut bytes = header.to_vec();
+    bytes.extend_from_slice(b"FRAME\nabcdef");
+    for length in 0..bytes.len() {
+        let result = decode_y4m(&bytes[..length]);
+        if length == header.len() {
+            assert!(result.unwrap().frames.is_empty());
+        } else {
+            assert_eq!(result, Err(Y4mError::Truncated), "cut at {length}");
+        }
+    }
+    assert_eq!(decode_y4m(&bytes).unwrap().frames, [b"abcdef".to_vec()]);
+    bytes.extend_from_slice(b"garbage\n");
+    assert_eq!(
+        decode_y4m(&bytes),
+        Err(Y4mError::BadHeader("expected FRAME"))
+    );
+}
+
+#[test]
+fn y4m_resource_limits_are_inclusive_and_checked_before_copying() {
+    let header = b"YUV4MPEG2 W2 H2 F30:1\n";
+    let mut bytes = header.to_vec();
+    bytes.extend_from_slice(b"FRAME\nabcdefFRAME\nghijkl");
+    let exact = Y4mLimits {
+        max_pixels: 4,
+        max_frames: 2,
+        max_decoded_bytes: 12,
+        max_header_bytes: header.len() - 1,
+    };
+    assert_eq!(
+        decode_y4m_with_limits(&bytes, &exact).unwrap().frames.len(),
+        2
+    );
+    for (limits, resource, requested, limit) in [
+        (
+            Y4mLimits {
+                max_pixels: 3,
+                ..exact
+            },
+            "pixels",
+            4,
+            3,
+        ),
+        (
+            Y4mLimits {
+                max_frames: 1,
+                ..exact
+            },
+            "frames",
+            2,
+            1,
+        ),
+        (
+            Y4mLimits {
+                max_decoded_bytes: 11,
+                ..exact
+            },
+            "decoded bytes",
+            12,
+            11,
+        ),
+        (
+            Y4mLimits {
+                max_header_bytes: header.len() - 2,
+                ..exact
+            },
+            "header bytes",
+            (header.len() - 1) as u64,
+            (header.len() - 2) as u64,
+        ),
+    ] {
+        assert_eq!(
+            decode_y4m_with_limits(&bytes, &limits),
+            Err(Y4mError::LimitExceeded {
+                resource,
+                requested,
+                limit
+            }),
+        );
+    }
+    let mut oversized_frame_header = header.to_vec();
+    oversized_frame_header.extend_from_slice(b"FRAME X012345678901234567890123456789\nabcdef");
+    assert!(matches!(
+        decode_y4m_with_limits(&oversized_frame_header, &exact),
+        Err(Y4mError::LimitExceeded {
+            resource: "header bytes",
+            ..
+        }),
+    ));
+    assert!(matches!(
+        decode_y4m_with_limits(&[b'X'; 32], &exact),
+        Err(Y4mError::LimitExceeded {
+            resource: "header bytes",
+            ..
+        }),
+    ));
+}
+
+#[test]
+fn y4m_small_adversarial_byte_mutations_never_panic() {
+    let seed = b"YUV4MPEG2 W2 H2 F30:1 C420jpeg\nFRAME\nabcdef";
+    let mut bytes = seed.to_vec();
+    for index in 0..seed.len() {
+        for byte in 0..=u8::MAX {
+            bytes[index] = byte;
+            if let Ok(decoded) = decode_y4m(&bytes) {
+                assert!(decoded.width > 0 && decoded.height > 0);
+                let expected = u64::from(decoded.width) * u64::from(decoded.height)
+                    + 2 * u64::from(decoded.width.div_ceil(2))
+                        * u64::from(decoded.height.div_ceil(2));
+                assert!(
+                    decoded
+                        .frames
+                        .iter()
+                        .all(|frame| frame.len() as u64 == expected)
+                );
+            }
+        }
+        bytes[index] = seed[index];
+    }
+}
+
+#[test]
+fn y4m_writer_refuses_invalid_configuration_before_emitting_a_header() {
+    for (width, height, fps) in [
+        (0, 2, (30, 1)),
+        (2, 0, (30, 1)),
+        (3, 2, (30, 1)),
+        (2, 3, (30, 1)),
+        (2, 2, (0, 1)),
+        (2, 2, (30, 0)),
+        (u32::MAX - 1, u32::MAX - 1, (30, 1)),
+    ] {
+        assert!(Y4mWriter::new(width, height, fps, Y4mColorspace::C420Jpeg).is_err());
+        assert!(fmn_codec::y4m_header(width, height, fps, Y4mColorspace::C420Jpeg).is_err());
+    }
 }
 
 // ---- GIF ------------------------------------------------------------

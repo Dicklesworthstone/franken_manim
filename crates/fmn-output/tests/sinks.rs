@@ -1016,7 +1016,7 @@ fn y4m_sink_strips_nv12_padding_and_preserves_exact_timeline() {
     sink.finish().expect("y4m finish");
 
     let bytes = fs.read(&destination).expect("y4m bytes");
-    let mut expected = Y4mWriter::new(4, 2, (24, 1), Y4mColorspace::C420Mpeg2);
+    let mut expected = Y4mWriter::new(4, 2, (24, 1), Y4mColorspace::C420Mpeg2).unwrap();
     expected
         .write_frame_nv12(&frame)
         .expect("reference y4m writer");

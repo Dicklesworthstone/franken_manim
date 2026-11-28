@@ -1511,7 +1511,11 @@ impl Y4mSink {
         validate_destination(&config.destination)?;
         validate_fps(config.fps)?;
         let expected_layout = tight_layout(PixelFormat::Nv12, config.width, config.height)?;
-        let header = y4m_header(config.width, config.height, config.fps, config.colorspace);
+        let header = y4m_header(config.width, config.height, config.fps, config.colorspace)
+            .map_err(|error| SinkAdapterError::Codec {
+                codec: "y4m",
+                detail: error.to_string(),
+            })?;
         let header_bytes = byte_len(&header)?;
         enforce_artifact_limit(header_bytes, config.limits.max_artifact_bytes)?;
         let state = FrameState::new(config.first_sequence, config.limits);
