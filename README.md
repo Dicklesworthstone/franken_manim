@@ -312,6 +312,59 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 Native WAV sources may also carry an explicit speaker layout: use `channel_mask: Some(ChannelLayout::Surround5Point1.mask())` for interleaved 5.1 PCM, or preserve the mask by admitting WAV bytes through `SoundData::from_wav_bytes`. The native mixer accepts the documented 2.1 through 7.1 layouts and deterministically downmixes them to mono or stereo; unlabelled multichannel sources return a typed layout error. The exact matrix and LFE policy are documented in [BN-14](docs/behavior_notes/BN-14-sample-exact-sound.md).
 
+### Live complex numbers and formulas (Rust)
+
+`DecimalNumber::new((real, imaginary))` and `DecimalMatrix::new` accept
+complex values directly. Real readouts still use `f64`. The same cached native
+glyphs, bounded formatting, and value animations serve both types; a complex
+animation interpolates its real and imaginary components together. Zero
+components are hidden by default, and `.hide_zero_components_on_complex(false)`
+keeps both visible.
+
+To animate a value inside a formula, bind the source selection to an explicit
+decimal. This accepts a complex literal or a symbol without parsing it as a
+real number. The installed slot inherits the selected ink's paint and affine
+placement, fits its initial width, and keeps its handle and fixed edge as
+its glyphs change:
+
+```rust,no_run
+use fmn::prelude::*;
+
+struct ComplexReadout;
+
+impl SceneConstruct for ComplexReadout {
+    fn construct(&mut self, stage: &mut Stage<'_>) -> fmn::Result<()> {
+        let book = FontBook::bundled().map_err(fmn::library::TextMobjectError::Text)?;
+        let formula = Tex::new("z=1.0+2.0i").build(stage.tex_engine()?)?;
+        let spans = formula.span_map();
+        let root = stage.add(formula)?;
+        let mut formula = TexSpanBinding::new(stage.arena(), root, spans)?;
+        let number = formula.make_value_changeable(
+            stage.arena_mut(),
+            "1.0+2.0i",
+            0,
+            DecimalNumber::new((1.0, 2.0)).num_decimal_places(1),
+            &book,
+        )?;
+        let (slot, decimal) = number.into_parts();
+        stage.play(change_decimal_to_value(slot, decimal, book, (0.0, -3.0))?)?;
+        Ok(())
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    render(&mut ComplexReadout, RenderOptions::new("media/complex-readout")?)?;
+    Ok(())
+}
+```
+
+`make_values_changeable` binds every occurrence to its own independent slot.
+The existing `make_number_changeable` method still reads an initial real value
+from its source literal. Invalid complex components, excessive formatting,
+and ambiguous source selections return errors before changing the live formula.
+See [BN-08](docs/behavior_notes/BN-08-de-texed-natives.md) for exact zero,
+rounding, and character-budget behavior.
+
 ### Live speech and thought bubbles (Rust)
 
 `SpeechBubble::add_to` and `ThoughtBubble::add_to` wrap existing native content

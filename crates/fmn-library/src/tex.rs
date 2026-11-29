@@ -33,7 +33,7 @@ pub use fmn_tex::LineAlign;
 use fmn_tex::{Mode, PathContour, PathSeg, Prim, Style as MathStyle, TexEngine, TexError, Typeset};
 use fmn_text::FontBook;
 
-use crate::numbers::DecimalNumber;
+use crate::numbers::{DecimalNumber, DecimalValue};
 use crate::spans::{SpanKindU8, SpanMapData, SpanMapEntry};
 use crate::style::Style;
 use crate::text::{
@@ -310,12 +310,12 @@ impl From<TextMobjectError> for TexBindingError {
 /// [change_decimal_to_value](crate::numbers::change_decimal_to_value).
 /// The handle remains stable as its numeric glyph children regenerate.
 #[derive(Debug, Clone)]
-pub struct TexNumberBinding {
+pub struct TexNumberBinding<T: DecimalValue = f64> {
     mob: Mob,
-    decimal: DecimalNumber,
+    decimal: DecimalNumber<T>,
 }
 
-impl TexNumberBinding {
+impl<T: DecimalValue> TexNumberBinding<T> {
     /// The numeric root actually installed in the formula.
     #[must_use]
     pub fn mobject(&self) -> Mob {
@@ -325,14 +325,14 @@ impl TexNumberBinding {
     /// The initial value and formatting configuration of the installed number.
     /// Subsequent animations own their own model; this is not a live readback.
     #[must_use]
-    pub fn decimal(&self) -> &DecimalNumber {
+    pub fn decimal(&self) -> &DecimalNumber<T> {
         &self.decimal
     }
 
     /// Consume the binding into the handle and model accepted by native
     /// ChangingDecimal, ChangeDecimalToValue, and CountInFrom helpers.
     #[must_use]
-    pub fn into_parts(self) -> (Mob, DecimalNumber) {
+    pub fn into_parts(self) -> (Mob, DecimalNumber<T>) {
         (self.mob, self.decimal)
     }
 }
@@ -496,6 +496,51 @@ impl TexSpanBinding {
         self.replace_numbers(stage, literal, None, format, book)
     }
 
+    /// Replace one source occurrence with an explicitly valued readout.
+    ///
+    /// Unlike [Self::make_number_changeable], `literal` selects source ink;
+    /// it is not parsed as a number. The supplied decimal owns both its
+    /// initial value and formatting, so a symbol such as `z` can become a
+    /// complex readout built with `DecimalNumber::new((1.0, 2.0))`.
+    /// The installed root retains the selection's paint and affine placement
+    /// and can be passed directly to the native numeric animations.
+    ///
+    /// # Errors
+    /// As [Self::make_number_changeable]. A selection must own complete,
+    /// unambiguous native ink; no live graph changes occur on a refused value,
+    /// layout, or selection.
+    pub fn make_value_changeable<T: DecimalValue>(
+        &mut self,
+        stage: &mut Stage,
+        literal: &str,
+        index: usize,
+        decimal: DecimalNumber<T>,
+        book: &FontBook,
+    ) -> Result<TexNumberBinding<T>, TexBindingError> {
+        let value = decimal.value();
+        let mut numbers =
+            self.replace_values(stage, literal, Some(index), (decimal, value), book)?;
+        Ok(numbers.remove(0))
+    }
+
+    /// Replace all source occurrences with independent, explicitly valued
+    /// readouts, in source order. The decimal may carry a real or complex
+    /// value. A missing selection returns an empty list.
+    ///
+    /// # Errors
+    /// As [Self::make_value_changeable]. Every replacement is validated and
+    /// prepared before the first live graph edit.
+    pub fn make_values_changeable<T: DecimalValue>(
+        &mut self,
+        stage: &mut Stage,
+        literal: &str,
+        decimal: DecimalNumber<T>,
+        book: &FontBook,
+    ) -> Result<Vec<TexNumberBinding<T>>, TexBindingError> {
+        let value = decimal.value();
+        self.replace_values(stage, literal, None, (decimal, value), book)
+    }
+
     pub(crate) fn numeric_slots(&self) -> &[Mob] {
         &self.numeric_slots
     }
@@ -629,11 +674,11 @@ impl TexSpanBinding {
         stage: &mut Stage,
         literal: &str,
         selected: Option<usize>,
-        mut format: DecimalNumber,
+        format: DecimalNumber,
         book: &FontBook,
     ) -> Result<Vec<TexNumberBinding>, TexBindingError> {
         self.validate(stage)?;
-        let ranges = self.literal_ranges(literal)?;
+        self.literal_ranges(literal)?;
         let value = literal
             .trim()
             .parse::<f64>()
@@ -642,6 +687,19 @@ impl TexSpanBinding {
             .ok_or_else(|| TexBindingError::InvalidNumber {
                 literal: literal.to_owned(),
             })?;
+        self.replace_values(stage, literal, selected, (format, value), book)
+    }
+
+    fn replace_values<T: DecimalValue>(
+        &mut self,
+        stage: &mut Stage,
+        literal: &str,
+        selected: Option<usize>,
+        (mut format, value): (DecimalNumber<T>, T),
+        book: &FontBook,
+    ) -> Result<Vec<TexNumberBinding<T>>, TexBindingError> {
+        self.validate(stage)?;
+        let ranges = self.literal_ranges(literal)?;
         let ranges = if let Some(index) = selected {
             vec![
                 *ranges

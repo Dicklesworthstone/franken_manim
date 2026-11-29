@@ -30,6 +30,122 @@ fn decimal() -> DecimalNumber {
         .group_with_commas(false)
 }
 
+#[test]
+fn explicit_complex_slots_keep_source_ownership_and_independent_values() {
+    let mut stage = Stage::new();
+    let mut binding = formula(&mut stage, "z+z=w");
+    let root = binding.mobject();
+    stage.add_to_scene(root).unwrap();
+    let selected = binding.occurrences(&stage, "z").unwrap();
+    stage.set_fill(selected[0][0], Some(RED), Some(1.0), None, false);
+    stage.set_fill(selected[1][0], Some(BLUE), Some(1.0), None, false);
+    let untouched = stage
+        .get(root)
+        .unwrap()
+        .submobjects()
+        .iter()
+        .copied()
+        .filter(|mob| !selected.iter().flatten().any(|selected| mob == selected))
+        .map(|mob| (mob, stage.get_points(mob).unwrap()))
+        .collect::<Vec<_>>();
+    let numbers = binding
+        .make_values_changeable(
+            &mut stage,
+            "z",
+            DecimalNumber::new((1.0, -2.0)).num_decimal_places(1),
+            &book(),
+        )
+        .unwrap();
+    assert_eq!(numbers.len(), 2);
+    assert_eq!(numbers[0].decimal().value(), (1.0, -2.0));
+    assert_eq!(numbers[1].decimal().value(), (1.0, -2.0));
+    assert_ne!(numbers[0].mobject(), numbers[1].mobject());
+    assert_eq!(
+        binding.span_map().source.as_ref(),
+        r"\decimalmob+\decimalmob=w"
+    );
+    let first = numbers[0].mobject();
+    let second = numbers[1].mobject();
+    let first_before = family_points(&stage, first);
+    let second_anchor = stage.get_bounding_box_point(second, LEFT);
+    let (_, model) = numbers.into_iter().nth(1).unwrap().into_parts();
+    let mut animation = change_decimal_to_value(second, model, book(), (0.0, 3.0)).unwrap();
+    animation.begin(&mut stage).unwrap();
+    animation.interpolate(&mut stage, 1.0);
+    animation.finish(&mut stage);
+    assert!(animation.deferred_error().is_none());
+    assert_eq!(family_points(&stage, first), first_before);
+    close(stage.get_bounding_box_point(second, LEFT), second_anchor);
+    assert_eq!(
+        stage.get_fill_color(first).unwrap().to_rgb8(),
+        RED.to_rgb8()
+    );
+    assert_eq!(
+        stage.get_fill_color(second).unwrap().to_rgb8(),
+        BLUE.to_rgb8()
+    );
+    assert_eq!(
+        binding.occurrences(&stage, r"\decimalmob").unwrap(),
+        [vec![first], vec![second]],
+        "source selections follow stable roots after glyph regeneration",
+    );
+    for (mob, points) in untouched {
+        assert_eq!(stage.get_points(mob).unwrap(), points);
+    }
+}
+
+#[test]
+fn explicit_value_binding_preserves_literal_number_contract_and_refuses_atomically() {
+    let mut stage = Stage::new();
+    let mut binding = formula(&mut stage, r"z=\frac{x}{y}");
+    let before = stage.snapshot_bytes().unwrap();
+    let spans = binding.span_map().clone();
+    assert!(matches!(
+        binding.make_number_changeable(&mut stage, "z", 0, decimal(), &book()),
+        Err(TexBindingError::InvalidNumber { .. }),
+    ));
+    for model in [
+        DecimalNumber::new((f64::NAN, 1.0)),
+        DecimalNumber::new((1.0, f64::INFINITY)),
+        DecimalNumber::new((1.0, 2.0)).character_limit(3),
+    ] {
+        assert!(
+            binding
+                .make_value_changeable(&mut stage, "z", 0, model, &book())
+                .is_err()
+        );
+        assert_eq!(stage.snapshot_bytes().unwrap(), before);
+        assert_eq!(binding.span_map(), &spans);
+    }
+    assert!(
+        binding
+            .make_value_changeable(&mut stage, "z", 1, DecimalNumber::new((1.0, 2.0)), &book())
+            .is_err()
+    );
+    assert!(
+        binding
+            .make_value_changeable(
+                &mut stage,
+                "frac",
+                0,
+                DecimalNumber::new((1.0, 2.0)),
+                &book()
+            )
+            .is_err(),
+        "a command name does not own independently replaceable ink"
+    );
+    assert_eq!(stage.snapshot_bytes().unwrap(), before);
+    assert_eq!(binding.span_map(), &spans);
+    let number = binding
+        .make_value_changeable(&mut stage, "z", 0, DecimalNumber::new(42.0), &book())
+        .unwrap();
+    assert_eq!(number.decimal().value(), 42.0);
+    assert_eq!(
+        binding.span_map().source.as_ref(),
+        r"\decimalmob=\frac{x}{y}"
+    );
+}
+
 fn close(actual: Vec3, expected: Vec3) {
     for (actual, expected) in actual.into_iter().zip(expected) {
         assert!((actual - expected).abs() < 2e-6, "{actual} != {expected}");

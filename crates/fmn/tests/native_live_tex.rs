@@ -167,6 +167,111 @@ fn second_live_tex_number_matches_independently_placed_endpoint_pixels() {
     assert!(rgba.iter().any(|pixel| pixel[0] > 128 && pixel[1] > 128));
 }
 
+struct ExplicitComplexFormula(NumberMode);
+
+impl SceneConstruct for ExplicitComplexFormula {
+    fn construct(&mut self, stage: &mut Stage<'_>) -> fmn::Result<()> {
+        let formula = Tex::new("z=1.0+2.0i")
+            .font_size(64.0)
+            .build(stage.tex_engine()?)?;
+        let spans = formula.span_map();
+        let root = stage.add(formula)?;
+        stage.scale(root, 1.3);
+        stage.rotate(root, 0.23, OUT, None, None);
+        stage.shift(root, [-0.4, 0.2, 0.0]);
+        let mut binding = TexSpanBinding::new(stage.arena(), root, spans)?;
+        for part in binding
+            .occurrences(stage.arena(), "1.0+2.0i")?
+            .into_iter()
+            .flatten()
+        {
+            stage.set_fill(part, Some(BLUE), Some(1.0), None, false);
+        }
+        let book = FontBook::bundled().expect("bundled fonts parse");
+        let number = binding.make_value_changeable(
+            stage.arena_mut(),
+            "1.0+2.0i",
+            0,
+            DecimalNumber::new((1.0, 2.0))
+                .num_decimal_places(1)
+                .group_with_commas(false)
+                .edge_to_fix(LEFT),
+            &book,
+        )?;
+        assert_eq!(binding.span_map().source.as_ref(), "z=\\decimalmob");
+        let (slot, decimal) = number.into_parts();
+        let anchor = stage.get_bounding_box_point(slot, LEFT);
+        let target = (0.0, -3.0);
+        match self.0 {
+            NumberMode::Animate => {
+                stage.play(
+                    change_decimal_to_value(slot, decimal, book, target)?.with_config(AnimConfig {
+                        run_time: 0.5,
+                        rate_func: RateFunc::linear(),
+                        ..AnimConfig::default()
+                    }),
+                )?;
+            }
+            NumberMode::Endpoint => {
+                let placement = stage.get(slot).unwrap().placement();
+                // Construct the pure-imaginary endpoint without the animation
+                // callback, then apply the formula's recorded world placement.
+                let endpoint = DecimalNumber::new(target)
+                    .num_decimal_places(1)
+                    .group_with_commas(false)
+                    .edge_to_fix(LEFT)
+                    .build(&book)?;
+                stage.arena_mut().install(slot, endpoint.into_vmob())?;
+                for member in stage.arena().family(slot) {
+                    stage.arena_mut().set_placement(member, placement)?;
+                }
+                stage.set_fill(slot, Some(BLUE), Some(1.0), None, true);
+                stage.move_to(slot, anchor, LEFT);
+            }
+            NumberMode::Original => {}
+        }
+        assert!(stage.get(root).unwrap().submobjects().contains(&slot));
+        let current = stage.get_bounding_box_point(slot, LEFT);
+        for axis in 0..3 {
+            assert!((current[axis] - anchor[axis]).abs() < 2e-6);
+        }
+        Ok(())
+    }
+}
+
+#[test]
+fn complex_formula_slot_matches_independent_pure_imaginary_endpoint_pixels() {
+    let fs = Arc::new(VirtualFs::new());
+    for (path, mode, threads) in [
+        ("/complex-live-tex.png", NumberMode::Animate, 1),
+        ("/complex-parallel-tex.png", NumberMode::Animate, 4),
+        ("/complex-many-tex.png", NumberMode::Animate, 16),
+        ("/complex-expected-tex.png", NumberMode::Endpoint, 1),
+        ("/complex-original-tex.png", NumberMode::Original, 1),
+    ] {
+        let report = render_with_fs(
+            &mut ExplicitComplexFormula(mode),
+            options(path, threads),
+            fs.clone(),
+        )
+        .unwrap();
+        assert_eq!(report.artifact.frame_count, 1);
+        assert_eq!(report.frame_pipeline.unwrap().outstanding_slots, 0);
+    }
+    let actual = pixels(&fs, "/complex-live-tex.png");
+    assert_eq!(actual, pixels(&fs, "/complex-expected-tex.png"));
+    assert_eq!(actual, pixels(&fs, "/complex-parallel-tex.png"));
+    assert_eq!(actual, pixels(&fs, "/complex-many-tex.png"));
+    assert_ne!(actual, pixels(&fs, "/complex-original-tex.png"));
+    assert!(
+        actual
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[2] > pixel[0] && pixel[2] > 64)
+    );
+}
+
 struct MatchLiveFormula;
 
 impl SceneConstruct for MatchLiveFormula {
