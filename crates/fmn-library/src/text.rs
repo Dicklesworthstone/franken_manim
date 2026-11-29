@@ -79,6 +79,11 @@ pub enum TextMobjectError {
         /// The geometry kernel's report.
         what: String,
     },
+    /// A complex number has a non-finite real or imaginary component.
+    InvalidNumber {
+        /// The rejected component: `real` or `imaginary`.
+        component: &'static str,
+    },
     /// A native text-backed surface refused proportional work above its
     /// declared limit.
     ResourceLimit {
@@ -113,6 +118,9 @@ impl core::fmt::Display for TextMobjectError {
                  text scale calibration is impossible"
             ),
             Self::Geometry { what } => write!(f, "glyph path commit failed: {what}"),
+            Self::InvalidNumber { component } => {
+                write!(f, "decimal-number {component} component must be finite")
+            }
             Self::ResourceLimit {
                 context,
                 requested,

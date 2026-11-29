@@ -193,7 +193,7 @@ pub use neural_network::{
     MAX_NEURAL_NETWORK_PARTS, MAX_NEURAL_NETWORK_VALUES, NeuralNetworkBinding, NeuralNetworkConfig,
     NeuralNetworkError, NeuralNetworkMobject,
 };
-pub use numbers::{DEFAULT_MAX_NUMBER_CHARACTERS, DecimalNumber, Integer};
+pub use numbers::{DEFAULT_MAX_NUMBER_CHARACTERS, DecimalNumber, DecimalValue, Integer};
 pub use obj_materials::{
     ObjAssetError, ObjAssetLimits, ObjDocument, ObjMaterial, ObjMaterialRun, ObjTextureOptions,
     parse_mtl,

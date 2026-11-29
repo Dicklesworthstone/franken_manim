@@ -22,10 +22,13 @@
 //! height exactly the Reference's way (aligned `UP` to the next glyph,
 //! then shifted down half the next glyph's height).
 //!
+//! Real values use `f64`; complex values use `(real, imaginary)` pairs.
+//! Both share the same scalar formatter, glyph cache and live-replacement
+//! path. Zero components can be hidden before formatting (the default),
+//! while a displayed second component always carries its sign and `i`.
+//!
 //! Deliberate divergences from the Reference (all BN-08 territory):
 //!
-//! * **No complex values.** `DecimalNumber` is `f64`; the complex
-//!   formatter and `hide_zero_components_on_complex` are not ported.
 //! * **`unit` is plain text.** The Reference routes `^\circ` through
 //!   `Tex`; here a leading `^` is an alignment marker (stripped before
 //!   typesetting, unit aligned `UP`), and TeX commands are not
@@ -71,6 +74,63 @@ const ELLIPSIS: char = '\u{2026}';
 /// formatting or child-layout work.
 pub const DEFAULT_MAX_NUMBER_CHARACTERS: usize = 4_096;
 
+mod decimal_value {
+    pub trait Sealed {}
+
+    impl Sealed for f64 {}
+    impl Sealed for (f64, f64) {}
+}
+
+/// Values supported by native decimal readouts, matrices and value animations.
+///
+/// `f64` is a real value and `(f64, f64)` is `(real, imaginary)`. The trait is
+/// sealed so every value uses the same bounded formatter and component-wise
+/// interpolation. Complex components must be finite when a number is built
+/// or updated; a refused update preserves the previous value and geometry.
+pub trait DecimalValue: decimal_value::Sealed + Copy + core::fmt::Debug + 'static {
+    /// The real part and, for a complex value, its imaginary part.
+    fn components(self) -> (f64, Option<f64>);
+
+    /// Add a real increment or a pair of complex component increments.
+    #[must_use]
+    fn plus(self, delta: Self) -> Self;
+
+    /// Interpolate real and imaginary components with the animation's alpha.
+    #[must_use]
+    fn interpolate(self, target: Self, alpha: f64) -> Self;
+}
+
+impl DecimalValue for f64 {
+    fn components(self) -> (f64, Option<f64>) {
+        (self, None)
+    }
+
+    fn plus(self, delta: Self) -> Self {
+        self + delta
+    }
+
+    fn interpolate(self, target: Self, alpha: f64) -> Self {
+        (1.0 - alpha) * self + alpha * target
+    }
+}
+
+impl DecimalValue for (f64, f64) {
+    fn components(self) -> (f64, Option<f64>) {
+        (self.0, Some(self.1))
+    }
+
+    fn plus(self, delta: Self) -> Self {
+        (self.0 + delta.0, self.1 + delta.1)
+    }
+
+    fn interpolate(self, target: Self, alpha: f64) -> Self {
+        (
+            self.0.interpolate(target.0, alpha),
+            self.1.interpolate(target.1, alpha),
+        )
+    }
+}
+
 /// `DecimalNumber` (Appendix A `mobject/numbers`): a native decimal
 /// readout — one glyph child per displayed character, a per-character
 /// glyph cache, and `set_value` updates that typeset only new characters.
@@ -82,14 +142,27 @@ pub const DEFAULT_MAX_NUMBER_CHARACTERS: usize = 4_096;
 /// Setters called *after* `build` re-apply on the next
 /// [`DecimalNumber::set_value`] (style and font setters invalidate the
 /// glyph cache; formatting setters keep it).
+/// ```
+/// use fmn_library::DecimalNumber;
+/// use fmn_text::FontBook;
+///
+/// let book = FontBook::bundled()?;
+/// let mut readout = DecimalNumber::new((1.0, 2.0)).build(&book)?;
+/// assert_eq!(readout.num_string(), "1.00+2.00i");
+/// readout.set_value((0.0, -3.0), &book)?;
+/// assert_eq!(readout.num_string(), "–3.00i");
+/// assert_eq!(readout.value(), (0.0, -3.0));
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 #[derive(Debug, Clone)]
-pub struct DecimalNumber {
+pub struct DecimalNumber<T = f64> {
     // --- the Reference's constructor surface ---------------------------
-    number: f64,
+    number: T,
     style: Style,
     num_decimal_places: usize,
     min_total_width: usize,
     include_sign: bool,
+    hide_zero_components_on_complex: bool,
     group_with_commas: bool,
     digit_buff_per_font_unit: f64,
     show_ellipsis: bool,
@@ -116,20 +189,21 @@ pub struct DecimalNumber {
     typesets: usize,
 }
 
-impl DecimalNumber {
+impl<T: DecimalValue> DecimalNumber<T> {
     /// The Reference defaults: `num_decimal_places=2`,
     /// `min_total_width=0`, no sign, comma grouping on,
     /// `digit_buff_per_font_unit=0.001`, no ellipsis, no unit, no
     /// background rectangle, `edge_to_fix=LEFT`, `font_size=48` over
     /// 144-per-unit, stroke 0 / fill 1 / border 0.5 in the default color.
     #[must_use]
-    pub fn new(number: f64) -> Self {
+    pub fn new(number: T) -> Self {
         Self {
             number,
             style: text_style(),
             num_decimal_places: 2,
             min_total_width: 0,
             include_sign: false,
+            hide_zero_components_on_complex: true,
             group_with_commas: true,
             digit_buff_per_font_unit: 0.001,
             show_ellipsis: false,
@@ -156,7 +230,7 @@ impl DecimalNumber {
     }
 
     /// `min_total_width=` — zero-pad (re-grouping included, CPython's
-    /// overshoot semantics) until the whole string is this wide.
+    /// overshoot semantics) until each displayed component is this wide.
     #[must_use]
     pub fn min_total_width(mut self, width: usize) -> Self {
         self.min_total_width = width;
@@ -179,6 +253,18 @@ impl DecimalNumber {
     #[must_use]
     pub fn include_sign(mut self, on: bool) -> Self {
         self.include_sign = on;
+        self
+    }
+
+    /// Hide an exactly zero real or imaginary component of a complex value.
+    ///
+    /// Enabled by default. `(0, 0)` displays one real zero; a nonzero component
+    /// that rounds to zero remains visible. Disabling this always displays
+    /// both components, with a sign before the imaginary part. Real values
+    /// are unaffected.
+    #[must_use]
+    pub fn hide_zero_components_on_complex(mut self, hide: bool) -> Self {
+        self.hide_zero_components_on_complex = hide;
         self
     }
 
@@ -291,8 +377,9 @@ impl DecimalNumber {
     ///
     /// # Errors
     ///
-    /// [`TextMobjectError`]: an unmapped character (a unit glyph the
-    /// book lacks) or a font-policy failure surfaces at typeset time.
+    /// [`TextMobjectError`]: a non-finite complex component, formatting or
+    /// layout exceeding its resource limits, an unmapped character (a unit
+    /// glyph the book lacks), or a font-policy failure.
     pub fn build(mut self, book: &FontBook) -> Result<Self, TextMobjectError> {
         self.refresh(book)?;
         Ok(self)
@@ -304,10 +391,11 @@ impl DecimalNumber {
     /// # Errors
     ///
     /// [`TextMobjectError`]: a newly displayed character the book cannot
-    /// typeset, or formatting/layout exceeds the declared resource limits.
+    /// typeset, a non-finite complex component, or formatting/layout exceeds
+    /// the declared resource limits.
     /// A refusal keeps the previous value, displayed string, and geometry.
     /// Glyphs successfully cached before a later refusal remain reusable.
-    pub fn set_value(&mut self, number: f64, book: &FontBook) -> Result<(), TextMobjectError> {
+    pub fn set_value(&mut self, number: T, book: &FontBook) -> Result<(), TextMobjectError> {
         let move_to = self.vmob.bbox_point(self.edge_to_fix);
         self.refresh_value(number, book)?;
         if let Some(point) = move_to {
@@ -321,13 +409,13 @@ impl DecimalNumber {
     /// # Errors
     ///
     /// As [`DecimalNumber::set_value`].
-    pub fn increment_value(&mut self, delta: f64, book: &FontBook) -> Result<(), TextMobjectError> {
-        self.set_value(self.number + delta, book)
+    pub fn increment_value(&mut self, delta: T, book: &FontBook) -> Result<(), TextMobjectError> {
+        self.set_value(self.number.plus(delta), book)
     }
 
     /// `get_value` — the current number.
     #[must_use]
-    pub fn value(&self) -> f64 {
+    pub fn value(&self) -> T {
         self.number
     }
 
@@ -374,7 +462,7 @@ impl DecimalNumber {
     /// value only with its displayed string and geometry. Staged animations
     /// anchor after record conversion in world space, avoiding a cumulative
     /// f64-to-f32 translation roundtrip in the cached glyph layout.
-    fn refresh_value(&mut self, number: f64, book: &FontBook) -> Result<(), TextMobjectError> {
+    fn refresh_value(&mut self, number: T, book: &FontBook) -> Result<(), TextMobjectError> {
         let previous = core::mem::replace(&mut self.number, number);
         if let Err(error) = self.refresh(book) {
             self.number = previous;
@@ -547,13 +635,69 @@ impl DecimalNumber {
         Ok(())
     }
 
-    /// The Reference's `get_num_string` for a real number: CPython
+    /// Select the visible components before rounding, then format both with
+    /// the same scalar rules. The imaginary marker belongs to the number,
+    /// before any ellipsis or user unit, and consumes its character budget.
+    fn format_number(&self) -> Result<String, TextMobjectError> {
+        let (real, imaginary) = self.number.components();
+        let Some(imaginary) = imaginary else {
+            return self.format_component(real, self.include_sign);
+        };
+        for (component, value) in [("real", real), ("imaginary", imaginary)] {
+            if !value.is_finite() {
+                return Err(TextMobjectError::InvalidNumber { component });
+            }
+        }
+        if self.hide_zero_components_on_complex && imaginary == 0.0 {
+            return self.format_component(real, self.include_sign);
+        }
+        let real = if self.hide_zero_components_on_complex && real == 0.0 {
+            None
+        } else {
+            Some(self.format_component(real, self.include_sign)?)
+        };
+        let imaginary = self.format_component(imaginary, real.is_some() || self.include_sign)?;
+        let real = real.as_deref().unwrap_or("");
+        let characters = checked_add(
+            "decimal-number complex characters",
+            checked_add(
+                "decimal-number complex characters",
+                real.chars().count(),
+                imaginary.chars().count(),
+            )?,
+            1,
+        )?;
+        ensure_resource_limit(
+            "decimal-number numeric characters",
+            characters,
+            self.character_limit,
+        )?;
+        let bytes = checked_add(
+            "decimal-number complex output bytes",
+            checked_add(
+                "decimal-number complex output bytes",
+                real.len(),
+                imaginary.len(),
+            )?,
+            1,
+        )?;
+        let mut output = try_string_with_capacity("decimal-number complex output", bytes)?;
+        output.push_str(real);
+        output.push_str(&imaginary);
+        output.push('i');
+        Ok(output)
+    }
+
+    /// The Reference's `get_num_string` for a real component: CPython
     /// `str.format` semantics for sign, zero-padding (re-grouping
     /// included), comma grouping, and precision, then negative-zero
     /// suppression against round-half-even, then the en-dash swap.
-    fn format_number(&self) -> Result<String, TextMobjectError> {
+    fn format_component(
+        &self,
+        number: f64,
+        include_sign: bool,
+    ) -> Result<String, TextMobjectError> {
         let ndp = self.num_decimal_places;
-        let number = self.number;
         ensure_resource_limit("decimal-number precision", ndp, self.character_limit)?;
         ensure_resource_limit(
             "decimal-number minimum width",
@@ -611,7 +755,7 @@ impl DecimalNumber {
         // + fraction reach the width. Determine the bounded final length
         // first, then prepend once; comma-boundary overshoot remains
         // CPython's exactly without repeated front insertion.
-        let sign_len = usize::from(neg || self.include_sign);
+        let sign_len = usize::from(neg || include_sign);
         let mut digits = int_digits;
         let fixed_width = checked_add("decimal-number fixed width", sign_len, frac_len)?;
         let padded_digits = padded_digit_count(
@@ -637,9 +781,9 @@ impl DecimalNumber {
         }
         let grouped_characters = grouped_len(digits.len(), self.group_with_commas)?;
         let emitted_sign_len = usize::from(if neg {
-            !rounded_is_zero || self.include_sign
+            !rounded_is_zero || include_sign
         } else {
-            self.include_sign
+            include_sign
         });
         let output_characters = checked_add(
             "decimal-number rendered width",
@@ -673,13 +817,13 @@ impl DecimalNumber {
         let mut out = try_string_with_capacity("decimal-number output", output_bytes)?;
         if neg {
             if rounded_is_zero {
-                if self.include_sign {
+                if include_sign {
                     out.push('+');
                 }
             } else {
                 out.push(EN_DASH);
             }
-        } else if self.include_sign {
+        } else if include_sign {
             out.push('+');
         }
         out.push_str(&grouped);
@@ -691,8 +835,8 @@ impl DecimalNumber {
     }
 }
 
-impl From<DecimalNumber> for fmn_mobject::Mobject {
-    fn from(d: DecimalNumber) -> Self {
+impl<T: DecimalValue> From<DecimalNumber<T>> for fmn_mobject::Mobject {
+    fn from(d: DecimalNumber<T>) -> Self {
         d.vmob.into()
     }
 }
@@ -1194,7 +1338,7 @@ fn number_update_error(error: impl core::fmt::Display) -> AnimError {
     }
 }
 
-impl DecimalNumber {
+impl<T: DecimalValue> DecimalNumber<T> {
     /// Prepare a native numeric slot using an existing glyph as its paint
     /// donor. Keep the background's own paint while propagating placement-
     /// independent render settings to every member. The caller can validate
@@ -1227,9 +1371,9 @@ impl DecimalNumber {
 /// [`TextMobjectError`] if the current number cannot be built against `book`
 /// within its declared formatting/layout limits. No stage entry is added on
 /// failure.
-pub fn add_decimal_for_value_animation(
+pub fn add_decimal_for_value_animation<T: DecimalValue>(
     stage: &mut Stage,
-    decimal: &DecimalNumber,
+    decimal: &DecimalNumber<T>,
     book: &FontBook,
 ) -> Result<Mob, TextMobjectError> {
     let mut prepared = decimal.clone();
@@ -1261,11 +1405,11 @@ pub fn add_decimal_for_value_animation(
 /// [`TextMobjectError`] if the current value cannot be built. A later layout
 /// refusal surfaces as [`AnimError::UpdateFailed`]; a stale `mob` as
 /// [`AnimError::StaleHandle`], through the animation's frame boundary.
-pub fn changing_decimal(
+pub fn changing_decimal<T: DecimalValue>(
     mob: Mob,
-    mut decimal: DecimalNumber,
+    mut decimal: DecimalNumber<T>,
     book: FontBook,
-    number_update_func: impl FnMut(f64) -> f64 + 'static,
+    number_update_func: impl FnMut(f64) -> T + 'static,
 ) -> Result<UpdateFromFunc, TextMobjectError> {
     decimal.set_value(decimal.value(), &book)?;
     let mut update = number_update_func;
@@ -1335,15 +1479,15 @@ pub fn changing_decimal(
 ///
 /// # Errors
 /// As [`changing_decimal`].
-pub fn change_decimal_to_value(
+pub fn change_decimal_to_value<T: DecimalValue>(
     mob: Mob,
-    decimal: DecimalNumber,
+    decimal: DecimalNumber<T>,
     book: FontBook,
-    target_number: f64,
+    target_number: T,
 ) -> Result<UpdateFromFunc, TextMobjectError> {
     let start_number = decimal.value();
     changing_decimal(mob, decimal, book, move |alpha| {
-        (1.0 - alpha) * start_number + alpha * target_number
+        start_number.interpolate(target_number, alpha)
     })
 }
 
@@ -1352,16 +1496,16 @@ pub fn change_decimal_to_value(
 ///
 /// # Errors
 /// As [`changing_decimal`].
-pub fn count_in_from(
+pub fn count_in_from<T: DecimalValue>(
     mob: Mob,
-    decimal: DecimalNumber,
+    decimal: DecimalNumber<T>,
     book: FontBook,
-    source_number: f64,
+    source_number: T,
 ) -> Result<UpdateFromFunc, TextMobjectError> {
     let target_number = decimal.value();
     changing_decimal(mob, decimal, book, move |alpha| {
         let alpha = alpha.clamp(0.0, 1.0);
-        (1.0 - alpha) * source_number + alpha * target_number
+        source_number.interpolate(target_number, alpha)
     })
 }
 
@@ -1427,6 +1571,254 @@ mod tests {
         // A genuine negative keeps its sign.
         let d = DecimalNumber::new(-0.5).build(&book).expect("builds");
         assert_eq!(d.num_string(), "\u{2013}0.50");
+    }
+
+    #[test]
+    fn complex_formatting_selects_exact_zero_components_before_rounding() {
+        for (value, expected) in [
+            ((1.0, 2.0), "1.00+2.00i"),
+            ((-3.0, -4.0), "–3.00–4.00i"),
+            ((0.0, 2.0), "2.00i"),
+            ((0.0, -2.0), "–2.00i"),
+            ((3.0, 0.0), "3.00"),
+            ((0.0, 0.0), "0.00"),
+            ((-0.0, -0.0), "0.00"),
+            ((-0.0001, -0.0001), "0.00+0.00i"),
+            ((1.0, -0.001), "1.00+0.00i"),
+            ((0.0, -0.001), "0.00i"),
+        ] {
+            assert_eq!(
+                DecimalNumber::new(value).format_number().unwrap(),
+                expected,
+                "value {value:?}"
+            );
+        }
+        for (value, expected) in [
+            ((0.0, 0.0), "0.00+0.00i"),
+            ((-0.0, -0.0), "0.00+0.00i"),
+            ((0.0, 2.0), "0.00+2.00i"),
+            ((3.0, 0.0), "3.00+0.00i"),
+        ] {
+            assert_eq!(
+                DecimalNumber::new(value)
+                    .hide_zero_components_on_complex(false)
+                    .format_number()
+                    .unwrap(),
+                expected,
+                "value {value:?} with both components visible"
+            );
+        }
+        for (value, expected) in [
+            ((1.0, 2.0), "+1.00+2.00i"),
+            ((0.0, 2.0), "+2.00i"),
+            ((0.0, -2.0), "–2.00i"),
+            ((0.0, 0.0), "+0.00"),
+        ] {
+            assert_eq!(
+                DecimalNumber::new(value)
+                    .include_sign(true)
+                    .format_number()
+                    .unwrap(),
+                expected,
+                "signed value {value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn complex_components_share_grouping_padding_and_integer_precision() {
+        assert_eq!(
+            DecimalNumber::new((1234.25, -5678.5))
+                .format_number()
+                .unwrap(),
+            "1,234.25–5,678.50i"
+        );
+        assert_eq!(
+            DecimalNumber::new((1234.25, -5678.5))
+                .group_with_commas(false)
+                .format_number()
+                .unwrap(),
+            "1234.25–5678.50i"
+        );
+        assert_eq!(
+            DecimalNumber::new((1.25, 2.5))
+                .min_total_width(6)
+                .format_number()
+                .unwrap(),
+            "001.25+02.50i"
+        );
+        assert_eq!(
+            DecimalNumber::new((1.9, -2.9))
+                .num_decimal_places(0)
+                .format_number()
+                .unwrap(),
+            "1–2i"
+        );
+    }
+
+    #[test]
+    fn complex_character_budget_includes_both_components_i_and_decorations() {
+        assert_eq!(
+            DecimalNumber::new((1.0, 2.0))
+                .num_decimal_places(0)
+                .character_limit(4)
+                .format_number()
+                .unwrap(),
+            "1+2i"
+        );
+        assert!(matches!(
+            DecimalNumber::new((1.0, 2.0))
+                .num_decimal_places(0)
+                .character_limit(3)
+                .format_number(),
+            Err(TextMobjectError::ResourceLimit {
+                requested: 4,
+                limit: 3,
+                ..
+            })
+        ));
+        // Unicode minus signs consume one character each, not three bytes.
+        assert_eq!(
+            DecimalNumber::new((-1.0, -2.0))
+                .num_decimal_places(0)
+                .character_limit(5)
+                .format_number()
+                .unwrap(),
+            "–1–2i"
+        );
+        assert!(matches!(
+            DecimalNumber::new((1.0, 2.0))
+                .num_decimal_places(511)
+                .character_limit(1024)
+                .format_number(),
+            Err(TextMobjectError::ResourceLimit {
+                requested: 1028,
+                limit: 1024,
+                ..
+            })
+        ));
+        let book = book();
+        let decorated = DecimalNumber::new((1.0, 2.0))
+            .num_decimal_places(0)
+            .show_ellipsis(true)
+            .unit("^m")
+            .include_background_rectangle(true)
+            .character_limit(6)
+            .build(&book)
+            .unwrap();
+        assert_eq!(decorated.num_string(), "1+2i");
+        assert_eq!(decorated.vmob().children().len(), 7);
+        let children = decorated.vmob().children();
+        let imaginary_right = extent(&children[4]).1[0];
+        assert!(
+            extent(&children[5]).0[0] > imaginary_right,
+            "ellipsis follows i"
+        );
+        assert!(
+            extent(&children[6]).0[0] > extent(&children[5]).1[0],
+            "unit follows ellipsis"
+        );
+        assert!(matches!(
+            decorated.character_limit(5).build(&book),
+            Err(TextMobjectError::ResourceLimit {
+                context: "decimal-number characters",
+                requested: 6,
+                limit: 5,
+            })
+        ));
+    }
+
+    #[test]
+    fn complex_zero_imaginary_component_keeps_the_real_glyph_family_exact() {
+        let book = book();
+        for value in [0.0, -2.5, 1234.25] {
+            let real = DecimalNumber::new(value)
+                .include_sign(true)
+                .show_ellipsis(true)
+                .unit("^m")
+                .include_background_rectangle(true)
+                .build(&book)
+                .unwrap();
+            let complex = DecimalNumber::new((value, 0.0))
+                .include_sign(true)
+                .show_ellipsis(true)
+                .unit("^m")
+                .include_background_rectangle(true)
+                .build(&book)
+                .unwrap();
+            assert_eq!(real.num_string(), complex.num_string());
+            assert_eq!(real.vmob(), complex.vmob());
+            assert_eq!(real.typesets(), complex.typesets());
+        }
+    }
+
+    #[test]
+    fn complex_updates_recycle_glyphs_across_zero_component_transitions() {
+        let book = book();
+        let mut decimal = DecimalNumber::new((12.0, 21.0))
+            .num_decimal_places(0)
+            .edge_to_fix(RIGHT)
+            .build(&book)
+            .unwrap();
+        let anchor = decimal.vmob().bbox_point(RIGHT).unwrap();
+        assert_eq!(decimal.typesets(), 4, "1, 2, + and i");
+        for (value, expected, typesets) in [
+            ((21.0, 12.0), "21+12i", 4),
+            ((0.0, 12.0), "12i", 4),
+            ((21.0, 0.0), "21", 4),
+            ((0.0, 0.0), "0", 5),
+            ((-12.0, -21.0), "–12–21i", 6),
+        ] {
+            decimal.set_value(value, &book).unwrap();
+            assert_eq!(decimal.value(), value);
+            assert_eq!(decimal.num_string(), expected);
+            assert_eq!(decimal.typesets(), typesets);
+            assert_eq!(decimal.vmob().children().len(), expected.chars().count());
+            assert_point_close(decimal.vmob().bbox_point(RIGHT).unwrap(), anchor);
+        }
+        decimal.increment_value((12.0, 21.0), &book).unwrap();
+        assert_eq!(decimal.value(), (0.0, 0.0));
+        assert_eq!(decimal.num_string(), "0");
+        assert_eq!(decimal.typesets(), 6);
+        assert_point_close(decimal.vmob().bbox_point(RIGHT).unwrap(), anchor);
+    }
+
+    #[test]
+    fn refused_complex_components_preserve_value_string_geometry_and_cache() {
+        let book = book();
+        let mut decimal = DecimalNumber::new((1.0, 2.0))
+            .num_decimal_places(0)
+            .character_limit(4)
+            .build(&book)
+            .unwrap();
+        let before = decimal.vmob().clone();
+        let before_typesets = decimal.typesets();
+        for (value, component) in [
+            ((f64::NAN, 0.0), "real"),
+            ((f64::INFINITY, 0.0), "real"),
+            ((0.0, f64::NAN), "imaginary"),
+            ((0.0, f64::NEG_INFINITY), "imaginary"),
+        ] {
+            assert!(matches!(
+                decimal.set_value(value, &book),
+                Err(TextMobjectError::InvalidNumber { component: actual }) if actual == component
+            ));
+            assert_eq!(decimal.value(), (1.0, 2.0));
+            assert_eq!(decimal.num_string(), "1+2i");
+            assert_eq!(decimal.vmob(), &before);
+            assert_eq!(decimal.typesets(), before_typesets);
+        }
+        assert!(matches!(
+            decimal.set_value((10.0, 20.0), &book),
+            Err(TextMobjectError::ResourceLimit { .. })
+        ));
+        assert_eq!(decimal.value(), (1.0, 2.0));
+        assert_eq!(decimal.num_string(), "1+2i");
+        assert_eq!(decimal.vmob(), &before);
+        assert_eq!(decimal.typesets(), before_typesets);
+        decimal.set_value((2.0, 1.0), &book).unwrap();
+        assert_eq!(decimal.num_string(), "2+1i");
+        assert_eq!(decimal.typesets(), before_typesets);
     }
 
     #[test]
@@ -1847,6 +2239,102 @@ mod tests {
         );
         stage.move_to(expected, anchor, LEFT);
         assert_number_geometry(&stage, mob, expected);
+    }
+
+    #[test]
+    fn complex_change_and_count_in_animate_each_component_through_zero() {
+        use fmn_anim::{AnimConfig, RateFunc};
+
+        let expected_book = book();
+        for count_in in [false, true] {
+            let book = book();
+            let source = (-4.0, 2.0);
+            let target = (4.0, -2.0);
+            let decimal = DecimalNumber::new(if count_in { target } else { source })
+                .num_decimal_places(0)
+                .include_background_rectangle(true)
+                .edge_to_fix(RIGHT)
+                .build(&book)
+                .unwrap();
+            let mut stage = Stage::new();
+            let mob = add_decimal_for_value_animation(&mut stage, &decimal, &book).unwrap();
+            stage.shift(mob, [2.0, -1.0, 0.5]);
+            let anchor = stage.get_bounding_box_point(mob, RIGHT);
+            let animation = if count_in {
+                count_in_from(mob, decimal, book, source)
+            } else {
+                change_decimal_to_value(mob, decimal, book, target)
+            };
+            let mut animation = animation.unwrap().with_config(AnimConfig {
+                rate_func: RateFunc::linear(),
+                ..AnimConfig::default()
+            });
+            animation.begin(&mut stage).unwrap();
+            for (alpha, value, displayed) in [
+                (0.0, source, "–4+2i"),
+                (0.25, (-2.0, 1.0), "–2+1i"),
+                (0.5, (0.0, 0.0), "0"),
+                (0.75, (2.0, -1.0), "2–1i"),
+                (1.0, target, "4–2i"),
+            ] {
+                if alpha == 1.0 {
+                    animation.finish(&mut stage);
+                } else {
+                    animation.interpolate(&mut stage, alpha);
+                }
+                assert!(animation.deferred_error().is_none());
+                assert_point_close(stage.get_bounding_box_point(mob, RIGHT), anchor);
+                let expected = DecimalNumber::new(value)
+                    .num_decimal_places(0)
+                    .include_background_rectangle(true)
+                    .build(&expected_book)
+                    .unwrap();
+                assert_eq!(expected.num_string(), displayed);
+                assert_eq!(
+                    stage.get(mob).unwrap().submobjects().len(),
+                    displayed.chars().count() + 1,
+                    "count_in={count_in}, alpha={alpha}"
+                );
+                let expected = stage.add(expected);
+                stage.move_to(expected, anchor, RIGHT);
+                assert_number_geometry(&stage, mob, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn complex_animation_rejects_a_nonfinite_sample_without_replacing_the_family() {
+        use fmn_anim::{AnimConfig, RateFunc};
+
+        let book = book();
+        let decimal = DecimalNumber::new((1.0, 2.0)).build(&book).unwrap();
+        let mut stage = Stage::new();
+        let mob = add_decimal_for_value_animation(&mut stage, &decimal, &book).unwrap();
+        let mut animation = changing_decimal(mob, decimal, book, |alpha| {
+            if alpha < 0.5 {
+                (3.0, 4.0)
+            } else {
+                (f64::NAN, -5.0)
+            }
+        })
+        .unwrap()
+        .with_config(AnimConfig {
+            rate_func: RateFunc::linear(),
+            ..AnimConfig::default()
+        });
+        animation.begin(&mut stage).unwrap();
+        let good_frame = stage.snapshot_bytes().unwrap();
+        animation.interpolate(&mut stage, 0.5);
+        assert!(matches!(
+            animation.deferred_error(),
+            Some(AnimError::UpdateFailed {
+                operation: "DecimalNumber::set_value",
+                detail,
+            }) if detail.contains("real component must be finite")
+        ));
+        assert_eq!(stage.snapshot_bytes().unwrap(), good_frame);
+        animation.finish(&mut stage);
+        assert_eq!(stage.snapshot_bytes().unwrap(), good_frame);
     }
 
     #[test]

@@ -6,7 +6,8 @@
 //! becomes `Tex`. Rust has no such dispatch, so the family here is four
 //! typed fronts over one grid engine: [`Matrix`] takes already-built
 //! [`VMobject`] entries (the base's post-`element_to_mobject` state),
-//! [`DecimalMatrix`] and [`IntegerMatrix`] typeset `f64` entries through
+//! [`DecimalMatrix`] typesets real `f64` or complex `(real, imaginary)`
+//! entries and [`IntegerMatrix`] typesets `f64` entries through
 //! [`crate::numbers`], [`TexMatrix`] typesets string entries through
 //! [`crate::tex::Tex`], and [`MobjectMatrix`] partitions a flat list of
 //! mobjects into rows the Reference's way. The layout itself — step math,
@@ -57,7 +58,7 @@ use fmn_mobject::Mobject;
 use fmn_tex::{Prim, TexEngine};
 use fmn_text::FontBook;
 
-use crate::numbers::{DecimalNumber, Integer};
+use crate::numbers::{DecimalNumber, DecimalValue, Integer};
 use crate::tex::{Tex, TexMobjectError};
 use crate::text::{DEFAULT_FONT_SIZE, TextMobjectError};
 use crate::vmobject::{VMobject, v_group};
@@ -501,24 +502,28 @@ impl<'a> TexMatrix<'a> {
     }
 }
 
-/// `DecimalMatrix(matrix, num_decimal_places=2)` — `f64` entries typeset
-/// through [`DecimalNumber`], then laid out by the shared engine.
+/// `DecimalMatrix(matrix, num_decimal_places=2)` — real `f64` or complex
+/// `(real, imaginary)` entries typeset through [`DecimalNumber`], then laid
+/// out by the shared engine. Use `num_decimal_places(0)` for complex integer
+/// readouts; each component follows the same truncation and sign rules.
 #[derive(Debug, Clone)]
-pub struct DecimalMatrix {
+pub struct DecimalMatrix<T = f64> {
     spec: Spec,
-    entries: Vec<Vec<f64>>,
+    entries: Vec<Vec<T>>,
     num_decimal_places: usize,
+    hide_zero_components_on_complex: bool,
     font_size: f64,
 }
 
-impl DecimalMatrix {
+impl<T: DecimalValue> DecimalMatrix<T> {
     /// A matrix of decimal entries.
     #[must_use]
-    pub fn new(entries: Vec<Vec<f64>>) -> Self {
+    pub fn new(entries: Vec<Vec<T>>) -> Self {
         Self {
             spec: Spec::BASE,
             entries,
             num_decimal_places: DEFAULT_NUM_DECIMAL_PLACES,
+            hide_zero_components_on_complex: true,
             font_size: DEFAULT_FONT_SIZE,
         }
     }
@@ -529,6 +534,16 @@ impl DecimalMatrix {
     #[must_use]
     pub fn num_decimal_places(mut self, num_decimal_places: usize) -> Self {
         self.num_decimal_places = num_decimal_places;
+        self
+    }
+
+    /// Hide exactly zero components of complex entries (enabled by default).
+    ///
+    /// See [`DecimalNumber::hide_zero_components_on_complex`]. Real entries
+    /// are unaffected.
+    #[must_use]
+    pub fn hide_zero_components_on_complex(mut self, hide: bool) -> Self {
+        self.hide_zero_components_on_complex = hide;
         self
     }
 
@@ -554,6 +569,7 @@ impl DecimalMatrix {
             for entry in row {
                 let number = DecimalNumber::new(*entry)
                     .num_decimal_places(self.num_decimal_places)
+                    .hide_zero_components_on_complex(self.hide_zero_components_on_complex)
                     .font_size(self.font_size)
                     .build(book)?;
                 placed.push(number.into_vmob());
@@ -1526,6 +1542,89 @@ mod tests {
             // one-digit value (1, 3 after rounding).
             assert_eq!(child.children().len(), 1, "one digit, no point");
         }
+    }
+
+    #[test]
+    fn complex_decimal_matrices_keep_component_layout_and_zero_suppression() {
+        let book = book();
+        let engine = engine();
+        let matrix = DecimalMatrix::new(vec![
+            vec![(1.0, 2.0), (0.0, -3.0)],
+            vec![(4.0, 0.0), (5.25, -6.75)],
+        ])
+        .build(&engine, &book)
+        .unwrap();
+        assert_eq!((matrix.n_rows(), matrix.n_cols()), (2, 2));
+        assert_eq!(
+            matrix.vmob.children().len(),
+            6,
+            "four entries and two brackets"
+        );
+        for (entry, displayed) in
+            matrix.vmob.children()[..4]
+                .iter()
+                .zip(["1.00+2.00i", "–3.00i", "4.00", "5.25–6.75i"])
+        {
+            assert_eq!(
+                entry.children().len(),
+                displayed.chars().count(),
+                "{displayed}"
+            );
+            assert!(entry.extent().is_some());
+        }
+
+        let visible = DecimalMatrix::new(vec![vec![(0.0, 2.0), (3.0, 0.0)]])
+            .num_decimal_places(0)
+            .hide_zero_components_on_complex(false)
+            .build(&engine, &book)
+            .unwrap();
+        for entry in &visible.vmob.children()[..2] {
+            assert_eq!(entry.children().len(), 4, "0+2i and 3+0i");
+        }
+
+        let complex_real = DecimalMatrix::new(vec![vec![(1.25, 0.0), (-3.0, 0.0)]])
+            .build(&engine, &book)
+            .unwrap();
+        let real = DecimalMatrix::new(vec![vec![1.25, -3.0]])
+            .build(&engine, &book)
+            .unwrap();
+        assert_eq!(
+            complex_real.vmob, real.vmob,
+            "purely real entries keep their exact layout"
+        );
+    }
+
+    #[test]
+    fn complex_decimal_matrices_refuse_invalid_components_and_malformed_grids() {
+        let book = book();
+        let engine = engine();
+        assert!(matches!(
+            DecimalMatrix::new(vec![vec![(1.0, 2.0), (0.0, f64::INFINITY)]]).build(&engine, &book),
+            Err(MatrixError::Text(TextMobjectError::InvalidNumber {
+                component: "imaginary"
+            }))
+        ));
+        assert!(matches!(
+            DecimalMatrix::new(vec![vec![(1.0, 2.0)], vec![]]).build(&engine, &book),
+            Err(MatrixError::Ragged {
+                expected: 1,
+                found: 0
+            })
+        ));
+        assert!(matches!(
+            DecimalMatrix::<(f64, f64)>::new(vec![]).build(&engine, &book),
+            Err(MatrixError::Empty)
+        ));
+        assert!(matches!(
+            DecimalMatrix::new(vec![vec![(1.0, 2.0), (3.0, 4.0)]])
+                .entry_limit(1)
+                .build(&engine, &book),
+            Err(MatrixError::ResourceLimit {
+                requested: 2,
+                limit: 1,
+                ..
+            })
+        ));
     }
 
     #[test]

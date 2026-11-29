@@ -307,9 +307,7 @@ impl RateFunc {
     pub(crate) fn has_exact_samples(&self) -> bool {
         match self {
             Self::Exact(_) => true,
-            Self::Squish { inner, .. } | Self::Scaled { inner, .. } => {
-                inner.has_exact_samples()
-            }
+            Self::Squish { inner, .. } | Self::Scaled { inner, .. } => inner.has_exact_samples(),
             _ => false,
         }
     }
@@ -319,16 +317,12 @@ impl RateFunc {
     /// first allocation and catches invalid nested rate wrappers too.
     fn validate_parameters(&self) -> Result<(), AnimError> {
         match self {
-            Self::Sampled(values) if values.iter().any(|value| !value.is_finite()) => {
-                Err(AnimError::InvalidPath(
-                    "sampled rate table contains a non-finite value",
-                ))
-            }
+            Self::Sampled(values) if values.iter().any(|value| !value.is_finite()) => Err(
+                AnimError::InvalidPath("sampled rate table contains a non-finite value"),
+            ),
             Self::Squish { inner, a, b } => {
                 if !a.is_finite() || !b.is_finite() {
-                    return Err(AnimError::InvalidPath(
-                        "rate squish bounds must be finite",
-                    ));
+                    return Err(AnimError::InvalidPath("rate squish bounds must be finite"));
                 }
                 inner.validate_parameters()
             }

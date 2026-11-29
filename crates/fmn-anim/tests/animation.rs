@@ -13,9 +13,9 @@ use std::rc::Rc;
 
 use fmn_anim::{
     AnimConfig, AnimError, AnimState, Animation, AnimationGroup, DrawBorderThenFill,
-    MaintainPositionRelativeTo,
-    MethodAnimation, MoveAlongPath, RateFunc, RationalFrameClock, fade_transform, play_segment,
-    prepare_animation, prepare_animations, replacement_transform, sub_alpha, time_spanned_alpha,
+    MaintainPositionRelativeTo, MethodAnimation, MoveAlongPath, RateFunc, RationalFrameClock,
+    fade_transform, play_segment, prepare_animation, prepare_animations, replacement_transform,
+    sub_alpha, time_spanned_alpha,
 };
 use fmn_core::rate;
 use fmn_core::rng::RngRoot;
@@ -170,12 +170,31 @@ fn invalid_animation_parameters_fail_before_outlines_or_starting_copies_exist() 
     let mut stage = Stage::new();
     let mob = square(&mut stage);
     let configs = [
-        AnimConfig { run_time: f64::NAN, ..AnimConfig::default() },
-        AnimConfig { run_time: f64::INFINITY, run_time_frames: Some(3), ..AnimConfig::default() },
-        AnimConfig { lag_ratio: f64::NEG_INFINITY, ..AnimConfig::default() },
-        AnimConfig { final_alpha_value: f64::NAN, ..AnimConfig::default() },
-        AnimConfig { time_span: Some((f64::NAN, 1.0)), ..AnimConfig::default() },
-        AnimConfig { time_span: Some((0.0, f64::INFINITY)), ..AnimConfig::default() },
+        AnimConfig {
+            run_time: f64::NAN,
+            ..AnimConfig::default()
+        },
+        AnimConfig {
+            run_time: f64::INFINITY,
+            run_time_frames: Some(3),
+            ..AnimConfig::default()
+        },
+        AnimConfig {
+            lag_ratio: f64::NEG_INFINITY,
+            ..AnimConfig::default()
+        },
+        AnimConfig {
+            final_alpha_value: f64::NAN,
+            ..AnimConfig::default()
+        },
+        AnimConfig {
+            time_span: Some((f64::NAN, 1.0)),
+            ..AnimConfig::default()
+        },
+        AnimConfig {
+            time_span: Some((0.0, f64::INFINITY)),
+            ..AnimConfig::default()
+        },
         AnimConfig {
             rate_func: RateFunc::Sampled(std::sync::Arc::from([0.0, f64::NAN, 1.0].as_slice())),
             ..AnimConfig::default()
@@ -207,7 +226,10 @@ fn invalid_animation_parameters_fail_before_outlines_or_starting_copies_exist() 
         let mut animation = DrawBorderThenFill::new(mob).with_config(config);
         let before = stage.snapshot_bytes().unwrap();
         assert!(
-            matches!(animation.validate_begin(&stage), Err(AnimError::InvalidPath(_))),
+            matches!(
+                animation.validate_begin(&stage),
+                Err(AnimError::InvalidPath(_))
+            ),
             "preflight accepted invalid case {index}"
         );
         assert!(
@@ -216,7 +238,10 @@ fn invalid_animation_parameters_fail_before_outlines_or_starting_copies_exist() 
         );
         assert_eq!(stage.snapshot_bytes().unwrap(), before, "case {index}");
         assert!(animation.outline().is_none(), "case {index}");
-        assert!(animation.state().starting_mobject().is_none(), "case {index}");
+        assert!(
+            animation.state().starting_mobject().is_none(),
+            "case {index}"
+        );
     }
 
     let mut inverted = DrawBorderThenFill::new(mob).with_config(AnimConfig {
@@ -226,7 +251,10 @@ fn invalid_animation_parameters_fail_before_outlines_or_starting_copies_exist() 
     let before = stage.snapshot_bytes().unwrap();
     assert!(matches!(
         inverted.begin(&mut stage),
-        Err(AnimError::InvalidTimeSpan { start: 2.0, end: 1.0 })
+        Err(AnimError::InvalidTimeSpan {
+            start: 2.0,
+            end: 1.0
+        })
     ));
     assert_eq!(stage.snapshot_bytes().unwrap(), before);
     assert!(inverted.outline().is_none());

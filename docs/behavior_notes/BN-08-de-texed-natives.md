@@ -156,12 +156,25 @@ verified against live Python for the whole corpus). `Integer.value()`
 rounds half-to-even (`np.round` semantics); its *display* truncates, as
 the Reference's does.
 
-The native Rust scalar readout accepts `f64`. The Python portal composes
-those same native readouts for general complex values, including
-`hide_zero_components_on_complex`, signed imaginary components, and live
-transitions between real, imaginary and full-complex displays. Matrix
-constructors route complex cells through that composition rather than
-float-coercing or stringifying them. No Python glyph engine is involved.
+Native Rust readouts accept `f64` or an explicit `(real, imaginary)` pair:
+`DecimalNumber::new((1.0, -2.0))` displays `1.00–2.00i` and retains both
+components in its typed value. `DecimalMatrix` accepts the same pairs for
+its cells. The native value-animation helpers interpolate both components
+while preserving the installed readout's handle, paint, affine placement,
+and fixed edge. The Python portal composes scalar readouts for its own
+complex values; both front doors use the same native glyph machinery.
+
+`hide_zero_components_on_complex` defaults to true and tests actual zero
+components before formatting, so `(1.0, 0.0001)` still displays a second
+component at two decimal places. A displayed second component always has
+its own sign and `i`; `include_sign` controls the leading component.
+Native complex readouts normalize rounded negative zero independently in
+each component and support zero decimal places. These are deliberate
+extensions to the pinned Reference, which can retain a negative-zero
+imaginary sign and rejects some two-component values at zero decimal
+places. Nonfinite complex components are typed errors; refused live
+updates preserve the previous value and geometry. The shared character
+budget counts both components, the `i`, any ellipsis, and the unit.
 `unit` remains plain text — a leading `^` is an alignment marker, never a
 TeX command; write the glyph itself (`°`), which the bundled faces map.
 See [complex-valued live readouts](../python/complex-readouts.md).
@@ -222,7 +235,7 @@ mouse/keyboard wiring is Proscenium's (W9), not the library's.
 - **`DecimalNumber.unit` is text.** A scene passing `unit="^\\circ"` gets
   the alignment marker and then literal characters — write `unit="°"`
   instead (or `unit="^°"` for raised alignment). Python callers can pass a
-  complex value directly; native Rust callers compose scalar readouts.
+  complex value directly; native Rust callers pass `(real, imaginary)`.
 - **Rust-side typing is explicit.** The Reference's runtime dispatch in
   `Matrix` (float → `DecimalNumber`, str → `Tex`) is a constructor choice
   here: `DecimalMatrix`/`IntegerMatrix`/`TexMatrix`/`MobjectMatrix` own the
@@ -249,7 +262,9 @@ mouse/keyboard wiring is Proscenium's (W9), not the library's.
 - `crates/fmn-library/src/numbers.rs` — the glyph cache (`typesets()` is
   the recycling witness: an update inside the cached alphabet typesets
   nothing, test-proven), the formatting corpus, and exact-limit,
-  just-over-limit, and `usize` boundary tests.
+  just-over-limit, and `usize` boundary tests. Complex regressions cover
+  signs, exact versus rounded zero, glyph reuse, atomic refusals, and
+  component-wise animation endpoints.
 - `crates/fmn-library/src/matrix.rs` — the delimiter construction, with
   bracket height held to grid height plus `v_buff` across the glyph and
   drawn-path stages at row counts 1–8, plus checked entry, partition,
@@ -266,3 +281,6 @@ mouse/keyboard wiring is Proscenium's (W9), not the library's.
 - `crates/fmn-python/tests/complex_readouts_render.py` — live TeX readouts and
   matrix cells in six native PNG frames, byte-equal at 1/4/16 threads, with
   failed-generation publication cancelled.
+- `crates/fmn/tests/support/native_complex_readouts.rs` — native Rust
+  readouts and matrix cells through certified rendering and compact FMTL
+  replay; also registered in the e2e render matrix.

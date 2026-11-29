@@ -75,6 +75,8 @@ mod hdr_pq;
 mod live_bar_chart_example;
 #[path = "../../fmn/tests/support/native_bubbles.rs"]
 mod native_bubbles;
+#[path = "../../fmn/tests/support/native_complex_readouts.rs"]
+mod native_complex_readouts;
 #[path = "support/near_linear_strokes.rs"]
 mod near_linear_strokes;
 #[path = "../../fmn/tests/support/obj_smoothing.rs"]
@@ -2608,6 +2610,22 @@ fn metadata_only_capture_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioErr
         .with_counter("metadata_capture_packets", metadata_packets)
         .with_counter("metadata_capture_equivalent", u64::from(equivalent))
         .with_counter("metadata_facade_samples", 2))
+}
+
+/// Native complex values retain every sampled frame through compact FMTL replay.
+fn native_complex_readouts_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    let checked = native_complex_readouts::verify().map_err(fail)?;
+    ctx.event(
+        LogEvent::new("e2e.render_matrix.native_complex_readouts")
+            .field("frames", checked.frames)
+            .field("thread_counts", 3_u64)
+            .field("routes", 2_u64),
+    );
+    Ok(RunOutcome::ok()
+        .with_artifact("complex-first.png", checked.first)
+        .with_artifact("complex-last.png", checked.last)
+        .with_counter("native_complex_frames", checked.frames)
+        .with_counter("native_complex_thread_counts", 3))
 }
 
 /// CSS-styled imports stay editable and render like independently resolved paints.
@@ -20880,6 +20898,29 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             vec![
                 FieldPred::u64_eq("frames", 12),
                 FieldPred::u64_eq("thread_counts", 3),
+            ],
+        )],
+    ));
+    specs.push(spec(
+        "render_matrix.native_complex_readouts.v1",
+        ScenarioClass::RenderMatrix,
+        Surface::RustApi,
+        Invocation::new(native_complex_readouts_run),
+        vec![
+            Assertion::ExitCode(0),
+            Assertion::FileInventory(vec![
+                "complex-first.png".to_owned(),
+                "complex-last.png".to_owned(),
+            ]),
+            counter_eq("native_complex_frames", 30),
+            counter_eq("native_complex_thread_counts", 3),
+        ],
+        vec![LogExpect::span_present(
+            "e2e.render_matrix.native_complex_readouts",
+            vec![
+                FieldPred::u64_eq("frames", 30),
+                FieldPred::u64_eq("thread_counts", 3),
+                FieldPred::u64_eq("routes", 2),
             ],
         )],
     ));
