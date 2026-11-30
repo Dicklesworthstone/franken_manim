@@ -129,6 +129,76 @@ class RasterLifecycleTests(unittest.TestCase):
         image.set_z_index(7)
         self.assertNotEqual(image._engine_state()['snapshot'], snapshot)
 
+    def test_fractional_camera_lock_matches_native_mix_during_camera_motion(self):
+        camera = m.Camera(resolution=(96, 64))
+        world, fixed = direct_image(), direct_image()
+        fixed.fix_in_frame()
+        for mix in (.25, .75):
+            image = m.ImageMobject(_PIXELS, height=2, opacity=.6, is_fixed_in_frame=mix)
+            expected = direct_image()
+            expected.uniforms['is_fixed_in_frame'] = mix
+            self.assertEqual(image.uniforms['is_fixed_in_frame'], mix)
+            for position in (2 * m.RIGHT + m.UP, m.LEFT + .5 * m.DOWN):
+                camera.frame.move_to(position)
+                actual = camera.capture_snapshot(image).png()
+                self.assertEqual(actual, camera.capture_snapshot(expected).png())
+                self.assertNotEqual(actual, camera.capture_snapshot(world).png())
+                self.assertNotEqual(actual, camera.capture_snapshot(fixed).png())
+            for clone in (image.copy(), copy.deepcopy(image), pickle.loads(pickle.dumps(image))):
+                self.assertEqual(clone.uniforms['is_fixed_in_frame'], mix)
+                self.assertEqual(camera.capture_snapshot(clone).png(), actual)
+
+    def test_camera_lock_converts_once_without_truth_testing_and_hooks_may_override(self):
+        calls = []
+        class Mix:
+            def __float__(self):
+                calls.append('float')
+                return .25
+            def __bool__(self):
+                raise AssertionError('a camera mix is a scalar, not a boolean')
+        class Authored(m.ImageMobject):
+            def init_uniforms(self):
+                super().init_uniforms()
+                self.fixed_seen = self.uniforms['is_fixed_in_frame']
+                self.uniforms['is_fixed_in_frame'] = .75
+        image = Authored(_PIXELS, is_fixed_in_frame=Mix())
+        self.assertEqual(calls, ['float'])
+        self.assertEqual(image.fixed_seen, .25)
+        self.assertEqual(image.uniforms['is_fixed_in_frame'], .75)
+
+    def test_nonzero_camera_lock_preserves_constructor_family_attachment(self):
+        class Authored(m.ImageMobject):
+            def init_data(self):
+                super().init_data()
+                self.decoration = m.Dot()
+                self.decoration.uniforms['is_fixed_in_frame'] = .75
+                self.detail = m.Dot(radius=.05)
+                self.detail.uniforms['is_fixed_in_frame'] = .5
+                self.decoration.add(self.detail)
+                self.add(self.decoration)
+        for mix in (True, .25, None):
+            options = {} if mix is None else {'is_fixed_in_frame': mix}
+            image = Authored(_PIXELS, **options)
+            expected = [0.0, .75, .5] if mix is None else [float(mix)] * 3
+            with self.subTest(mix=mix):
+                self.assertEqual(
+                    [member.uniforms['is_fixed_in_frame']
+                     for member in (image, image.decoration, image.detail)], expected)
+
+    def test_invalid_camera_lock_refuses_before_pixels_and_preserves_existing_image(self):
+        class UnreadablePixels:
+            def __array__(self, *args, **kwargs):
+                raise AssertionError('invalid image options must refuse before pixel conversion')
+        image = m.ImageMobject(_PIXELS, is_fixed_in_frame=.25)
+        before = image._engine_state()['snapshot']
+        for mix in (float('nan'), float('inf'), -float('inf')):
+            with self.subTest(mix=mix), self.assertRaisesRegex(ValueError, 'fixed-in-frame mix'):
+                image.__init__(UnreadablePixels(), is_fixed_in_frame=mix)
+            self.assertEqual(image._engine_state()['snapshot'], before)
+            np.testing.assert_array_equal(image.get_pixel_array(), _PIXELS)
+            self.assertEqual(image.uniforms['is_fixed_in_frame'], .25)
+            self.assertNotIn('_fmn_image_authoring_busy', vars(image))
+
     def test_classmethod_preserves_subclass_and_native_pixels(self):
         class Authored(m.ImageMobject):
             def init_points(self):
@@ -280,6 +350,7 @@ def run_raster_lifecycle():
         unittest.defaultTestLoader.loadTestsFromTestCase(RasterLifecycleTests))
     if not result.wasSuccessful():
         raise AssertionError('native image lifecycle acceptance failed')
+    return result.testsRun
 
 
 if __name__ == '__main__':

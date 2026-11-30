@@ -23825,10 +23825,10 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             ScenarioClass::LifecycleDrill,
             Surface::PythonInProcess,
             Invocation::new(python_image_inputs_run),
-            vec![Assertion::ExitCode(0), counter_eq("image_input_checks", 3)],
+            vec![Assertion::ExitCode(0), counter_eq("image_input_checks", 23)],
             vec![LogExpect::span_present(
                 "e2e.python.image_inputs",
-                vec![FieldPred::u64_eq("checks", 3)],
+                vec![FieldPred::u64_eq("checks", 23)],
             )],
         )
         .tier(Tier::Fast),

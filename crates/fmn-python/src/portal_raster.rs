@@ -745,8 +745,8 @@ pub fn run_portal_gauntlet_asset_root() -> Result<u64, String> {
 }
 
 /// Production image preparation, rendering and certification through the
-/// embedded portal. The three native cases need no optional host executable;
-/// the complete acceptance suite additionally exercises real external decoding.
+/// embedded portal. Native input and subclass lifecycle cases need no optional
+/// host executable; the complete input suite also exercises external decoding.
 #[cfg(feature = "gauntlet")]
 pub fn run_portal_gauntlet_image_inputs() -> Result<u64, String> {
     crate::with_python_test_module("native image input Gauntlet", |py, _module, globals| {
@@ -758,13 +758,27 @@ pub fn run_portal_gauntlet_image_inputs() -> Result<u64, String> {
         py.run(source.as_c_str(), Some(globals), Some(globals))
             .inspect_err(|error| error.print(py))
             .map_err(|error| error.to_string())?;
-        globals
+        let input_checks = globals
             .get_item("result")
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "image acceptance omitted its test result".to_owned())?
             .getattr("testsRun")
-            .and_then(|count| count.extract())
-            .map_err(|error| error.to_string())
+            .and_then(|count| count.extract::<u64>())
+            .map_err(|error| error.to_string())?;
+        let source = std::ffi::CString::new(include_str!("../tests/raster_lifecycle.py"))
+            .map_err(|error| error.to_string())?;
+        py.run(source.as_c_str(), Some(globals), Some(globals))
+            .inspect_err(|error| error.print(py))
+            .map_err(|error| error.to_string())?;
+        let lifecycle_checks = globals
+            .get_item("run_raster_lifecycle")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "image lifecycle acceptance omitted its runner".to_owned())?
+            .call0()
+            .inspect_err(|error| error.print(py))
+            .and_then(|count| count.extract::<u64>())
+            .map_err(|error| error.to_string())?;
+        Ok(input_checks + lifecycle_checks)
     })
 }
 

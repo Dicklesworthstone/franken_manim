@@ -114,7 +114,7 @@ def install_image_authoring(native):
         with _editing(self):
             opacity = float(kwargs.pop("opacity", 1.0))
             z_index = int(kwargs.pop("z_index", 0))
-            fixed = bool(kwargs.pop("is_fixed_in_frame", False))
+            fixed = float(kwargs.pop("is_fixed_in_frame", 0.0))
             depth = bool(kwargs.pop("depth_test", False))
             color = kwargs.pop("color", None)
             ffmpeg_bin = kwargs.pop("ffmpeg_bin", None)
@@ -124,6 +124,8 @@ def install_image_authoring(native):
             if (not math.isfinite(height) or height <= 0 or height > np.finfo(np.float32).max
                     or not math.isfinite(opacity) or abs(opacity) > np.finfo(np.float32).max):
                 raise ValueError("image height/opacity must be finite and f32-representable; height must be positive")
+            if not math.isfinite(fixed):
+                raise ValueError("image fixed-in-frame mix must be finite")
             if not -(1 << 31) <= z_index < (1 << 31):
                 raise ValueError("image z_index must fit a signed 32-bit integer")
             raster, path = _source(g, filename, ffmpeg_bin)
@@ -228,8 +230,13 @@ def install_image_authoring(native):
     def init_uniforms(self):
         super(Image, self).init_uniforms()
         self.set_z_index(getattr(self, "_fmn_image_z_index", 0))
-        if getattr(self, "_fmn_image_fixed", False):
-            self.fix_in_frame()
+        # Camera projection mixes world and frame coordinates by this scalar.
+        # A fractional value is a partial camera lock, not a truth-valued flag.
+        # Nonzero constructor attachment covers the existing family, while
+        # the default zero leaves authored children's own camera locks alone.
+        fixed = getattr(self, "_fmn_image_fixed", 0.0)
+        for member in g["_family_preorder"](self) if fixed != 0.0 else (self,):
+            member.uniforms["is_fixed_in_frame"] = fixed
         if getattr(self, "_fmn_image_depth", False):
             self.apply_depth_test()
         return self
