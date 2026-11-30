@@ -2612,6 +2612,121 @@ fn metadata_only_capture_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioErr
         .with_counter("metadata_facade_samples", 2))
 }
 
+/// Consumed plays reclaim private copies while retained packets still render
+/// exactly like borrowed playback, even after later plays reuse arena slots.
+fn native_temporary_families_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    use fmn_anim::{AnimConfig, Animation, RationalFrameClock, Transform};
+
+    const PLAYS: usize = 12;
+    ctx.set_fps((FPS, 1));
+    let mut scene = Scene::new(
+        RuntimeConfig {
+            fps: FPS,
+            ..RuntimeConfig::default()
+        },
+        ctx.seed,
+    )
+    .map_err(|error| fail(format!("temporary-family scene: {error}")))?;
+    let source = scene
+        .add_mobject(Circle::new().radius(0.7))
+        .map_err(|error| fail(format!("temporary-family source: {error}")))?;
+    let targets = [
+        scene.stage_mut().add(Circle::new().radius(0.5)),
+        scene.stage_mut().add(Circle::new().radius(1.1)),
+    ];
+    scene.stage_mut().shift(targets[0], [-1.2, 0.0, 0.0]);
+    scene.stage_mut().shift(targets[1], [1.2, 0.0, 0.0]);
+    for mob in [source, targets[0], targets[1]] {
+        scene
+            .stage_mut()
+            .set_fill(mob, Some(BLUE_C), Some(0.8), None, true);
+    }
+    let initial_entries = scene.stage().live_entry_count();
+    let mut reference = scene.stage().snapshot().materialize();
+    let mut reference_clock = RationalFrameClock::new(FPS)
+        .map_err(|error| fail(format!("temporary-family clock: {error}")))?;
+    let rng = RngRoot::from_seed(ctx.seed);
+    let mut reference_packets = Vec::new();
+    let mut sink = PacketSink::default();
+    for index in 0..PLAYS {
+        let animation =
+            Transform::new(source, targets[index % targets.len()]).with_config(AnimConfig {
+                run_time_frames: Some(2),
+                rate_func: RateFunc::linear(),
+                ..AnimConfig::default()
+            });
+        let mut borrowed: Vec<Box<dyn Animation>> = vec![Box::new(animation.clone())];
+        fmn_anim::play_segment(
+            &mut reference,
+            &mut reference_clock,
+            &rng,
+            &mut borrowed,
+            false,
+            &mut |packet| reference_packets.push(packet),
+        )
+        .map_err(|error| fail(format!("borrowed temporary-family playback: {error}")))?;
+        scene
+            .play(
+                vec![Box::new(animation)],
+                PlayOverrides::default(),
+                &mut sink,
+            )
+            .map_err(|error| fail(format!("consumed temporary-family playback: {error}")))?;
+        if scene.stage().live_entry_count() != initial_entries
+            || ![source, targets[0], targets[1]]
+                .iter()
+                .all(|&mob| scene.stage().contains(mob))
+        {
+            return Err(fail(
+                "consumed play retained private history or retired an authored handle",
+            ));
+        }
+    }
+    if sink.packets.len() != PLAYS * 2
+        || reference_packets.len() != sink.packets.len()
+        || reference.live_entry_count() <= initial_entries
+    {
+        return Err(fail(
+            "temporary-family playback lost samples or the borrowed lifetime",
+        ));
+    }
+
+    let config = preset_frame_config(&Preset {
+        flag: "temporary-families",
+        width: 64,
+        height: 48,
+        tier: Tier::Fast,
+    });
+    let mut digests = Vec::new();
+    for (owned, borrowed) in sink.packets.iter().zip(&reference_packets) {
+        let actual = render_packet(owned, EngineIdentity::certified(), config, 1)?;
+        let expected = render_packet(borrowed, EngineIdentity::certified(), config, 1)?;
+        if owned.metadata() != borrowed.metadata() || actual.as_bytes() != expected.as_bytes() {
+            return Err(fail(
+                "released temporary families changed a retained certified frame",
+            ));
+        }
+        digests.extend_from_slice(sha256(actual.as_bytes()).as_bytes());
+    }
+    if digests[..32] == digests[32..64] {
+        return Err(fail(
+            "temporary-family render oracle did not observe animated pixels",
+        ));
+    }
+    ctx.event(
+        LogEvent::new("e2e.lifecycle.native_temporary_families")
+            .field("plays", PLAYS as u64)
+            .field("frames", sink.packets.len() as u64)
+            .field("arena_growth", 0_u64)
+            .field("retained_frames_equal", "true"),
+    );
+    Ok(RunOutcome::ok()
+        .with_artifact("temporary_families.frame_digests", digests)
+        .with_counter("temporary_family_plays", PLAYS as u64)
+        .with_counter("temporary_family_frames", sink.packets.len() as u64)
+        .with_counter("temporary_family_arena_growth", 0))
+}
+
 /// Native complex values retain every sampled frame through compact FMTL replay.
 fn native_complex_readouts_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
     let checked = native_complex_readouts::verify().map_err(fail)?;
@@ -20723,6 +20838,25 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             )],
         ),
         spec(
+            "lifecycle.native_temporary_families.v1",
+            ScenarioClass::LifecycleDrill,
+            Surface::RustApi,
+            Invocation::new(native_temporary_families_run),
+            vec![
+                Assertion::ExitCode(0),
+                counter_eq("temporary_family_plays", 12),
+                counter_eq("temporary_family_frames", 24),
+                counter_eq("temporary_family_arena_growth", 0),
+            ],
+            vec![LogExpect::span_present(
+                "e2e.lifecycle.native_temporary_families",
+                vec![
+                    FieldPred::u64_eq("arena_growth", 0),
+                    FieldPred::str_eq("retained_frames_equal", "true"),
+                ],
+            )],
+        ),
+        spec(
             "determinism.cli_pure_segments.v1",
             ScenarioClass::DeterminismDrill,
             Surface::CliInProcess,
@@ -27832,6 +27966,16 @@ fn typeset_cache_and_preflight_scenarios_pass() {
         let report = Runner::from_env().run(scenario);
         assert!(report.is_pass(), "{}", report.summary());
     }
+}
+
+#[test]
+fn native_temporary_families_scenario_passes() {
+    let scenario = catalog()
+        .into_iter()
+        .find(|scenario| scenario.name == "lifecycle.native_temporary_families.v1")
+        .expect("native temporary-family lifecycle is registered");
+    let report = Runner::from_env().run(scenario);
+    assert!(report.is_pass(), "{}", report.summary());
 }
 
 #[test]

@@ -440,6 +440,56 @@ fn closed_tree_supported(animation: &dyn Animation, depth: usize, remaining: &mu
     })
 }
 
+/// Whether a consumed native play can reclaim its begin-time family copies.
+///
+/// The complete animation tree must use known native lifecycles and closed
+/// rates, and no scene or animation input family may contain an updater. This
+/// check deliberately includes suspended updaters and the authored inputs of
+/// future Succession members. Unknown wrappers are refused before invoking
+/// their trait hooks, regardless of their advertised interpolation purity.
+///
+/// The caller must separately exclude host callbacks and keep the temporary
+/// family scope alive through the entire play, including finish and cleanup.
+/// A child finishing inside a reversing Succession may still be replayed.
+#[must_use]
+pub fn temporary_families_supported(stage: &Stage, animations: &[Box<dyn Animation>]) -> bool {
+    let mut remaining = MAX_ITEMS;
+    if !animations
+        .iter()
+        .all(|animation| closed_tree_supported(animation.as_ref(), 0, &mut remaining))
+    {
+        return false;
+    }
+
+    fn family_supported(stage: &Stage, mob: Mob) -> bool {
+        stage.contains(mob) && stage.family_updater_kinds(mob) == (0, 0)
+    }
+
+    // Only reached after the complete exact-type and resource-bounded proof.
+    // A composition's interpolation inventory need not include its children's
+    // authored targets or already prepared starting copies, so recurse too.
+    fn inputs_supported(stage: &Stage, animation: &dyn Animation) -> bool {
+        animation
+            .all_mobjects()
+            .into_iter()
+            .chain(animation.preflight_mobjects())
+            .all(|mob| family_supported(stage, mob))
+            && declaration_composition(animation).is_none_or(|(_, children)| {
+                children
+                    .iter()
+                    .all(|child| inputs_supported(stage, child.as_ref()))
+            })
+    }
+
+    stage
+        .roots()
+        .iter()
+        .all(|&root| family_supported(stage, root))
+        && animations
+            .iter()
+            .all(|animation| inputs_supported(stage, animation.as_ref()))
+}
+
 fn contains_succession(animation: &dyn Animation) -> bool {
     (animation as &dyn Any).is::<Succession>()
         || declaration_composition(animation).is_some_and(|(_, children)| {
@@ -4805,6 +4855,9 @@ mod tests {
             fn state_mut(&mut self) -> &mut AnimState {
                 panic!("declaration must not invoke a nested mutable state hook")
             }
+            fn effect_signature(&self) -> crate::AnimationSignature {
+                crate::AnimationSignature::Pure
+            }
             fn interpolate_submobject(&mut self, _: &mut Stage, _: &[Mob], _: f64) {
                 panic!("declaration must not invoke interpolation")
             }
@@ -4825,6 +4878,7 @@ mod tests {
             };
             let animations = vec![composed];
             refuse_hooks.store(true, Ordering::SeqCst);
+            assert!(!temporary_families_supported(&stage, &animations));
             assert!(
                 declaration_bytes(
                     &stage,
@@ -4846,6 +4900,184 @@ mod tests {
                 .unwrap()
                 .is_none()
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod temporary_family_tests {
+    use super::*;
+    use crate::rate_table::RateSampler;
+    use fmn_mobject::Mobject;
+
+    fn native_case(case: usize) -> (Stage, Box<dyn Animation>, Mob, Mob) {
+        let mut stage = Stage::new();
+        let source = stage.add(Mobject::vector_from_points(&[
+            [0.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ]));
+        let target = stage.add(Mobject::vector_from_points(&[
+            [2.0, 0.0, 0.0],
+            [2.5, -1.0, 0.0],
+            [3.0, 0.0, 0.0],
+        ]));
+        stage.add_to_scene(source).unwrap();
+        let animation: Box<dyn Animation> = match case {
+            0 => Box::new(Rotating::new(source)),
+            1 => Box::new(Transform::new(source, target)),
+            2 => Box::new(DrawBorderThenFill::new(source)),
+            _ => Box::new(crate::fade_transform(&mut stage, source, target).unwrap()),
+        };
+        (stage, animation, source, target)
+    }
+
+    #[test]
+    fn borrowed_native_lifecycles_retain_starting_and_auxiliary_copies() {
+        for case in 0..4 {
+            let (mut stage, mut animation, source, target) = native_case(case);
+            animation.begin(&mut stage).unwrap();
+            let copies = animation
+                .all_mobjects()
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>();
+            assert!(!copies.is_empty());
+            animation.finish(&mut stage);
+            animation.clean_up_from_scene(&mut stage);
+            assert!(copies.iter().all(|&mob| stage.contains(mob)), "case={case}");
+            assert!(stage.contains(source));
+            assert!(stage.contains(target));
+            drop(animation);
+            assert!(copies.iter().all(|&mob| stage.contains(mob)), "case={case}");
+        }
+    }
+
+    #[test]
+    fn scoped_native_copies_survive_finish_and_release_at_the_outer_boundary() {
+        for case in 0..4 {
+            let (mut stage, mut animation, source, target) = native_case(case);
+            let scope = stage.begin_temporary_family_scope();
+            animation.begin(&mut stage).unwrap();
+            let copies = animation
+                .all_mobjects()
+                .into_iter()
+                .skip(1)
+                .collect::<Vec<_>>();
+            let members = copies
+                .iter()
+                .flat_map(|&mob| stage.family(mob))
+                .collect::<Vec<_>>();
+            assert!(!members.is_empty());
+            animation.finish(&mut stage);
+            animation.clean_up_from_scene(&mut stage);
+            assert!(
+                members.iter().all(|&mob| stage.contains(mob)),
+                "case={case}"
+            );
+            drop(animation);
+            assert_eq!(
+                stage.finish_temporary_family_scope(scope).unwrap(),
+                members.len()
+            );
+            assert!(
+                members.iter().all(|&mob| !stage.contains(mob)),
+                "case={case}"
+            );
+            assert!(stage.contains(source));
+            assert!(stage.contains(target));
+        }
+    }
+
+    #[test]
+    fn temporary_admission_accepts_native_reversing_successions_without_mutation() {
+        let (mut stage, first, source, target) = native_case(1);
+        let second = Box::new(Transform::new(source, target));
+        let sequence = Succession::new(&mut stage, vec![first, second])
+            .unwrap()
+            .with_rate_func(RateFunc::Catalog(fmn_core::rate::CatalogRate::ThereAndBack));
+        let group = AnimationGroup::new(&mut stage, vec![Box::new(sequence)]).unwrap();
+        let animations: Vec<Box<dyn Animation>> = vec![Box::new(group)];
+        let before = stage.snapshot_bytes().unwrap();
+        assert!(temporary_families_supported(&stage, &animations));
+        assert_eq!(stage.snapshot_bytes().unwrap(), before);
+    }
+
+    #[test]
+    fn temporary_admission_refuses_callback_rates_even_in_future_members() {
+        fn custom_rate(_: f64) -> f64 {
+            panic!("admission must not evaluate an arbitrary rate");
+        }
+
+        for preparing in [false, true] {
+            let (mut stage, mut animation, _, _) = native_case(1);
+            animation.state_mut().config.rate_func = if preparing {
+                RateFunc::Preparing(RateSampler::new(8, |_| {
+                    panic!("admission must not evaluate a preparing rate");
+                }))
+                .squish(0.25, 0.75)
+            } else {
+                RateFunc::Base(custom_rate).squish(0.25, 0.75)
+            };
+            let sequence = Succession::new(&mut stage, vec![animation]).unwrap();
+            let animations: Vec<Box<dyn Animation>> = vec![Box::new(sequence)];
+            assert!(!temporary_families_supported(&stage, &animations));
+        }
+    }
+
+    #[test]
+    fn temporary_admission_refuses_suspended_updaters_on_every_input_family() {
+        for location in 0..4 {
+            for dt in [false, true] {
+                let (mut stage, mut animation, source, target) = native_case(1);
+                let source_child = stage.add(Mobject::new());
+                let target_child = stage.add(Mobject::new());
+                stage.attach(source, source_child).unwrap();
+                stage.attach(target, target_child).unwrap();
+                let bystander = stage.add(Mobject::new());
+                let bystander_child = stage.add(Mobject::new());
+                stage.attach(bystander, bystander_child).unwrap();
+                stage.add_to_scene(bystander).unwrap();
+                let updater_owner = match location {
+                    0 => source_child,
+                    1 => target_child,
+                    2 => bystander_child,
+                    _ => {
+                        animation.begin(&mut stage).unwrap();
+                        stage.family(animation.state().starting_mobject().unwrap())[1]
+                    }
+                };
+                let sequence = Succession::new(&mut stage, vec![animation]).unwrap();
+                let group = AnimationGroup::new(&mut stage, vec![Box::new(sequence)]).unwrap();
+                let animations: Vec<Box<dyn Animation>> = vec![Box::new(group)];
+                assert!(temporary_families_supported(&stage, &animations));
+                if dt {
+                    stage
+                        .add_dt_updater(
+                            updater_owner,
+                            |_, _, _| {
+                                panic!("admission must not call updaters");
+                            },
+                            false,
+                        )
+                        .unwrap();
+                } else {
+                    stage
+                        .add_updater(
+                            updater_owner,
+                            |_, _| {
+                                panic!("admission must not call updaters");
+                            },
+                            false,
+                        )
+                        .unwrap();
+                }
+                stage.suspend_updating(updater_owner, false);
+                assert!(
+                    !temporary_families_supported(&stage, &animations),
+                    "location={location}, dt={dt}"
+                );
+            }
         }
     }
 }

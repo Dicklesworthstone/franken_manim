@@ -611,7 +611,7 @@ impl Animation for Transform {
         {
             self.target
         } else {
-            stage.copy_family(self.target)?
+            stage.copy_temporary_family(self.target)?
         };
         if let Some(prep) = &self.target_prep {
             prep.apply(stage, target_copy)?;
@@ -632,7 +632,7 @@ impl Animation for Transform {
         // exception because it changes stored coordinates; preserve the user's
         // target by switching to a private family copy first.
         if needs_geometry_bake && target_copy == self.target {
-            target_copy = stage.copy_family(self.target)?;
+            target_copy = stage.copy_temporary_family(self.target)?;
         }
         let source_family = stage.family(mobject);
         let target_family = stage.family(target_copy);
@@ -651,7 +651,7 @@ impl Animation for Transform {
     fn create_starting_mobject(&self, stage: &mut Stage) -> Result<Mob, AnimError> {
         let mobject = self.state().mobject();
         let starting = stage
-            .copy_family(mobject)
+            .copy_temporary_family(mobject)
             .map_err(|_| AnimError::StaleHandle(mobject))?;
         if let Some(prep) = &self.start_prep {
             prep.apply(stage, starting);

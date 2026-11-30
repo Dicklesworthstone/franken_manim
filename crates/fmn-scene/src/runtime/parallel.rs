@@ -83,8 +83,14 @@ impl super::Scene {
     // An empty inbox may still have an external producer. Share this proof
     // between plays and waits rather than giving quiet segments weaker rules.
     pub(super) fn allows_pure_dispatch(&self) -> bool {
-        !self.skipping
-            && !self.config.windowed
+        !self.skipping && self.allows_temporary_families()
+    }
+
+    // Skipped native plays still allocate interpolation inputs and run their
+    // full lifecycle. Reclamation needs the same exclusion of external
+    // observers, but does not require publishing any frames.
+    pub(super) fn allows_temporary_families(&self) -> bool {
+        !self.config.windowed
             && !self.config.presenter_mode
             && self.event_dispatcher.listener_count() == 0
             && self.event_inbox.is_exclusive_empty()

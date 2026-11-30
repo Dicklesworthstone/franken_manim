@@ -425,7 +425,7 @@ impl DrawBorderThenFill {
     /// and the configured stroke on every member with points.
     fn make_outline(&self, stage: &mut Stage) -> Result<Mob, AnimError> {
         let mobject = self.state.mobject();
-        let outline = stage.copy_family(mobject)?;
+        let outline = stage.copy_temporary_family(mobject)?;
         let behind = stage
             .get(mobject)
             .is_some_and(|e| e.uniforms().stroke_behind);

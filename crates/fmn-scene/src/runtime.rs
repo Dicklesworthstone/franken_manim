@@ -2034,6 +2034,10 @@ impl Scene {
     /// `Ok(None)`. A sink failure during capture is surfaced at the segment
     /// boundary after Choreo has deterministically finished the segment and
     /// post-play has incremented the counter; later captures are suppressed.
+    /// Closed native plays reclaim their private begin-time copies after the
+    /// complete play lifecycle. Authored objects and retained snapshots keep
+    /// their ordinary lifetimes; borrowed and host-stepped animations retain
+    /// their prepared state for inspection and replay.
     pub fn play(
         &mut self,
         mut animations: Vec<Box<dyn Animation>>,
@@ -2067,12 +2071,48 @@ impl Scene {
         self.pre_play(SegmentKind::Play, &animation_anchors, sink)?;
         self.emit_event(sink, LifecyclePhase::DriveSegment, Some(SegmentKind::Play))?;
 
-        let mut sink_error = None;
-        let skipping = self.skipping;
         // Admission is after preflight and lifecycle events: those hooks may
         // install an event producer. A live but currently empty inbox clone
         // still requires every owner-thread boundary to run.
         let allow_pure = self.allows_pure_dispatch();
+        if !self.allows_temporary_families()
+            || !fmn_anim::continuation::temporary_families_supported(&self.stage, &animations)
+        {
+            return self.drive_consumed_play(&mut animations, sink, allow_pure);
+        }
+
+        // Only internal copy operations enroll in this scope. In particular,
+        // consuming the animation list does not make authored targets or
+        // objects allocated by a callback disposable. Succession may revisit
+        // a finished child, so its copies live until the OUTER play returns.
+        let scope = self.stage.begin_temporary_family_scope();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.drive_consumed_play(&mut animations, sink, allow_pure)
+        }));
+        let released = self.stage.finish_temporary_family_scope(scope);
+        match result {
+            Ok(Ok(report)) => {
+                released?;
+                Ok(report)
+            }
+            // Reclamation still runs, but never replaces the original
+            // lifecycle/sink error or the payload of an unwinding sink.
+            Ok(Err(error)) => Err(error),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// The existing lifecycle of an already validated, consumed play. Keeping
+    /// every early return inside this boundary lets its owner release private
+    /// copies after both successful cleanup and any refusal.
+    fn drive_consumed_play(
+        &mut self,
+        animations: &mut [Box<dyn Animation>],
+        sink: &mut dyn SceneSink,
+        allow_pure: bool,
+    ) -> Result<Option<SegmentReport>, SceneError> {
+        let mut sink_error = None;
+        let skipping = self.skipping;
         let report = {
             let Scene {
                 stage,
@@ -2103,7 +2143,7 @@ impl Scene {
                 stage,
                 clock,
                 rng_root,
-                &mut animations,
+                animations,
                 skipping,
                 allow_pure,
                 &mut boundary,

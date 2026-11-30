@@ -1004,7 +1004,7 @@ pub trait Animation: std::any::Any {
     fn create_starting_mobject(&self, stage: &mut Stage) -> Result<Mob, AnimError> {
         let mobject = self.state().mobject();
         stage
-            .copy_family(mobject)
+            .copy_temporary_family(mobject)
             .map_err(|_| AnimError::StaleHandle(mobject))
     }
 

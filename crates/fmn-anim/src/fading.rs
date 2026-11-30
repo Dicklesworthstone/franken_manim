@@ -398,7 +398,7 @@ impl Animation for FadeTransform {
         if self.pieces {
             stage.align_family(source, target_copy)?;
         }
-        self.ending = Some(stage.copy_family(group)?);
+        self.ending = Some(stage.copy_temporary_family(group)?);
         Ok(())
     }
 

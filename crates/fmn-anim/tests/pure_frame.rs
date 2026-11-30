@@ -471,7 +471,22 @@ fn captured_path_jobs_propagate_sample_failures_and_owner_cannot_skip_them() {
     let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(motion)];
     let mut clock = RationalFrameClock::new(8).unwrap();
     let rng = RngRoot::from_seed(17);
+    let unprepared = stage.snapshot().to_bytes().unwrap();
+    assert!(matches!(
+        open_play(&mut stage, &clock, &mut animations),
+        Err(fmn_anim::AnimError::InvalidPath(
+            "sampled rate table contains a non-finite value"
+        ))
+    ));
+    assert_eq!(stage.snapshot().to_bytes().unwrap(), unprepared);
+
+    // Begin validates authored tables before allocating. A later edit through
+    // the public animation config must still fail at the sampled frame, and
+    // owner catch-up must not skip that failure for a valid endpoint.
+    let invalid_rate = animations[0].state().config.rate_func.clone();
+    animations[0].state_mut().config.rate_func = RateFunc::linear();
     let mut open = open_play(&mut stage, &clock, &mut animations).unwrap();
+    animations[0].state_mut().config.rate_func = invalid_rate;
     let program = PureSegment::freeze(&stage, &clock, &rng, &animations, &open).unwrap();
     let before = stage.snapshot().to_bytes().unwrap();
     assert!(program.job(1).unwrap().try_materialize().is_ok());
