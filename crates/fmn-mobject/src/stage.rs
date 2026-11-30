@@ -1017,6 +1017,7 @@ impl Snapshot {
             topology_epoch: fresh_epoch(),
             updater_failure: None,
             updater_callbacks: Rc::new(()),
+            temporary_families: Vec::new(),
             frame_shape: self.frame_shape,
             path_queries: RefCell::default(),
             linear_bounds: RefCell::default(),
@@ -1160,6 +1161,33 @@ impl CopyMap {
     }
 }
 
+/// Identity of an explicit engine-owned temporary-family lifetime.
+///
+/// Scopes belong to one physical arena, even when a snapshot materializes
+/// another arena with the same logical mobject handles. Close scopes in
+/// reverse creation order with [`Stage::finish_temporary_family_scope`].
+/// Dropping a token does not destroy mobjects. Cloning it permits a caller
+/// to recover after a refused out-of-order close; a completed token is stale.
+#[derive(Clone, Debug)]
+#[must_use = "close the scope after its final owner has finished using its copies"]
+pub struct TemporaryFamilyScope(Rc<()>);
+
+struct TemporaryFamilies {
+    identity: Rc<()>,
+    members: Vec<Mob>,
+    membership: HashSet<Mob, IdBuildHasher>,
+}
+
+impl TemporaryFamilies {
+    fn record(&mut self, copies: &CopyMap) {
+        for &(_, member) in copies.pairs() {
+            if self.membership.insert(member) {
+                self.members.push(member);
+            }
+        }
+    }
+}
+
 /// The arena.
 pub struct Stage {
     id: u64,
@@ -1181,6 +1209,9 @@ pub struct Stage {
     // automatic Rc destruction also restores the guard when a callback panics.
     updater_failure: Option<UpdaterFailure>,
     updater_callbacks: Rc<()>,
+    // Explicit execution ownership, never snapshot content. Only allocations
+    // made through copy_temporary_family (and their alignment padding) enter.
+    temporary_families: Vec<TemporaryFamilies>,
     // The frame `to_edge`, `to_corner` and `shift_onto_screen` align against
     // (the Reference's FRAME_SHAPE, derived from the configured resolution).
     // Configuration, not scene content: snapshots neither save nor restore it.
@@ -1238,6 +1269,7 @@ impl Stage {
             topology_epoch: fresh_epoch(),
             updater_failure: None,
             updater_callbacks: Rc::new(()),
+            temporary_families: Vec::new(),
             frame_shape: [FRAME_WIDTH, FRAME_HEIGHT],
             path_queries: RefCell::default(),
             linear_bounds: RefCell::default(),
@@ -1467,6 +1499,17 @@ impl Stage {
     #[must_use]
     pub fn contains(&self, mob: Mob) -> bool {
         self.get(mob).is_some()
+    }
+
+    /// Number of live arena entries, including detached families and pins.
+    ///
+    /// This diagnostic scans the slot table; frame rendering does not call it.
+    #[must_use]
+    pub fn live_entry_count(&self) -> usize {
+        self.slots
+            .iter()
+            .filter(|slot| slot.entry.is_some())
+            .count()
     }
 
     /// Durable coordinates of a live handle in this arena's snapshot.
@@ -2127,6 +2170,141 @@ impl Stage {
     pub fn copy_family_mapped(&mut self, mob: Mob) -> Result<CopyMap, StageError> {
         let entries = self.detached_family_entries(mob)?;
         Ok(Self::install_detached_family(self, entries))
+    }
+
+    /// Begin an explicit lifetime for private engine-created family copies.
+    ///
+    /// Ordinary [`Self::add`], [`Self::copy_family`], targets and saved states
+    /// remain arena-owned. Only [`Self::copy_temporary_family`] opts into this
+    /// lifetime. Owners must keep the scope open through every interpolation,
+    /// nested composition rewind, and final cleanup that reads those copies.
+    /// Native Scene playback admits this only for a closed callback-free play;
+    /// hosts executing arbitrary callbacks keep the ordinary arena lifetime.
+    pub fn begin_temporary_family_scope(&mut self) -> TemporaryFamilyScope {
+        let identity = Rc::new(());
+        self.temporary_families.push(TemporaryFamilies {
+            identity: Rc::clone(&identity),
+            members: Vec::new(),
+            membership: HashSet::default(),
+        });
+        TemporaryFamilyScope(identity)
+    }
+
+    /// Copy a private engine family into the innermost explicit scope.
+    ///
+    /// Without a scope this is exactly [`Self::copy_family`], preserving the
+    /// lifetime of copies made by borrowed animation lifecycle APIs. Within a
+    /// scope, plain cached handles do not extend its lifetime: retain a copy
+    /// by rooting, externally attaching or pinning it before closing the scope.
+    /// Existing snapshots and record views retain their ordinary CoW semantics.
+    ///
+    /// # Errors
+    /// As [`Self::copy_family`].
+    pub fn copy_temporary_family(&mut self, mob: Mob) -> Result<Mob, StageError> {
+        let copies = self.copy_family_mapped(mob)?;
+        if let Some(scope) = self.temporary_families.last_mut() {
+            scope.record(&copies);
+        }
+        Ok(copies.root())
+    }
+
+    // Alignment can grow a temporary family after it was copied. Register
+    // exactly those fresh padding allocations in the parent's owning scope;
+    // authored source padding must remain ordinary arena content.
+    pub(crate) fn record_temporary_padding(&mut self, parent: Mob, copies: &CopyMap) {
+        if let Some(scope) = self
+            .temporary_families
+            .iter_mut()
+            .rev()
+            .find(|scope| scope.membership.contains(&parent))
+        {
+            scope.record(copies);
+        }
+    }
+
+    /// Release unretained copies from an engine-owned lifetime, returning the
+    /// number of entries reclaimed. This never collects arbitrary detached
+    /// mobjects or superseded authored targets/saved states.
+    ///
+    /// Rooted, externally parented, pinned or viewed candidates survive with
+    /// their full descendant/link closure. An authored target or saved-state
+    /// link into a candidate also retains it. Retained entries return to the
+    /// ordinary arena lifetime. Snapshots remain independent, and stale
+    /// candidate generations from a rollback cannot delete reused slots.
+    ///
+    /// # Errors
+    /// [`StageError::InvalidTemporaryFamilyScope`] for a completed, foreign,
+    /// or out-of-order scope. No arena state changes on that refusal.
+    pub fn finish_temporary_family_scope(
+        &mut self,
+        scope: TemporaryFamilyScope,
+    ) -> Result<usize, StageError> {
+        if self
+            .temporary_families
+            .last()
+            .is_none_or(|active| !Rc::ptr_eq(&active.identity, &scope.0))
+        {
+            return Err(StageError::InvalidTemporaryFamilyScope);
+        }
+        let owned = self.temporary_families.pop().expect("scope was checked");
+        if owned.members.is_empty() {
+            return Ok(0);
+        }
+        let mut pending = Vec::new();
+        for &member in &owned.members {
+            let Some(entry) = self.get(member) else {
+                continue;
+            };
+            if entry.pins > 0
+                || entry.buffer.live_view_count() > 0
+                || self.roots.contains(&member)
+                || entry
+                    .parents
+                    .iter()
+                    .any(|parent| !owned.membership.contains(parent))
+            {
+                pending.push(member);
+            }
+        }
+        for (index, slot) in self.slots.iter().enumerate() {
+            let Some(entry) = &slot.entry else {
+                continue;
+            };
+            let member = Mob::from_parts(self.id, index as u32, slot.generation);
+            if !owned.membership.contains(&member) {
+                pending.extend(
+                    [entry.target, entry.saved_state]
+                        .into_iter()
+                        .flatten()
+                        .filter(|linked| owned.membership.contains(linked)),
+                );
+            }
+        }
+        let mut retained: HashSet<Mob, IdBuildHasher> = HashSet::default();
+        while let Some(member) = pending.pop() {
+            if !owned.membership.contains(&member) || !retained.insert(member) {
+                continue;
+            }
+            if let Some(entry) = self.get(member) {
+                pending.extend_from_slice(&entry.submobjects);
+                pending.extend([entry.target, entry.saved_state].into_iter().flatten());
+            }
+        }
+        // Detach all retired outgoing edges before any destructor's recursive
+        // scene-removal path can observe a retained/shared descendant.
+        for &member in &owned.members {
+            if !retained.contains(&member) && self.contains(member) {
+                self.replace_children(member, &[])?;
+            }
+        }
+        let mut reclaimed = 0;
+        for member in owned.members {
+            if !retained.contains(&member) && self.contains(member) {
+                self.delete(member)?;
+                reclaimed += 1;
+            }
+        }
+        Ok(reclaimed)
     }
 
     // ------------------------------------------- target / saved state (§8.3)

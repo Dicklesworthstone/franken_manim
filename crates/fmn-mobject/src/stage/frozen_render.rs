@@ -326,6 +326,7 @@ impl FrozenRenderState {
             topology_epoch: fresh_epoch(),
             updater_failure: None,
             updater_callbacks: std::rc::Rc::new(()),
+            temporary_families: Vec::new(),
             frame_shape: self.frame_shape,
             path_queries: RefCell::default(),
             linear_bounds: RefCell::default(),

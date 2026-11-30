@@ -64,7 +64,7 @@ pub use render_snapshot::{RenderSnapshotError, RenderSnapshotLimits};
 pub use shape::ShapeTag;
 pub use stage::{
     CopyMap, Entry, FamilyCheckpoint, FrozenRenderState, IdBuildHasher, IdHasher, Mob, Snapshot,
-    Stage, UpdaterError, UpdaterFailure, UpdaterFn, UpdaterId, UpdaterSlot,
+    Stage, TemporaryFamilyScope, UpdaterError, UpdaterFailure, UpdaterFn, UpdaterId, UpdaterSlot,
 };
 pub use uniforms::{JointType, Uniforms};
 
@@ -107,6 +107,9 @@ pub enum StageError {
     /// The proxy pin counter is exhausted. Wrapping it to zero would make a
     /// live proxy look unpinned and could finalize a deferred deletion.
     PinCountExhausted,
+    /// An engine-owned temporary-family scope was already closed, belongs
+    /// to another physical arena, or is not the innermost active scope.
+    InvalidTemporaryFamilyScope,
     /// Durable replay attempted to install updater callables against a
     /// different target/identity set than the decoded manifest named.
     UpdaterBindingMismatch,
@@ -169,6 +172,12 @@ impl std::fmt::Display for StageError {
             }
             Self::PinCountExhausted => {
                 write!(f, "proxy pin count is exhausted")
+            }
+            Self::InvalidTemporaryFamilyScope => {
+                write!(
+                    f,
+                    "temporary family scope is stale, foreign, or out of order"
+                )
             }
             Self::UpdaterBindingMismatch => {
                 write!(f, "updater binding does not match the decoded manifest")

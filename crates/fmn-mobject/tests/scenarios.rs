@@ -13,6 +13,152 @@ fn square() -> Mobject {
     ])
 }
 
+#[test]
+fn temporary_family_scopes_reclaim_only_explicit_engine_copies() {
+    let mut stage = Stage::new();
+    let source = stage.add(Mobject::group(vec![square(), square()]));
+    let borrowed = stage.copy_temporary_family(source).unwrap();
+    let scope = stage.begin_temporary_family_scope();
+    let authored = stage.add(square());
+    let ordinary_copy = stage.copy_family(source).unwrap();
+    let target = stage.generate_target(source).unwrap();
+    let saved = stage.save_state(source).unwrap();
+    let temporary = stage.copy_temporary_family(source).unwrap();
+    let temporary_members = stage.family(temporary);
+    assert_eq!(stage.finish_temporary_family_scope(scope), Ok(3));
+    assert!(temporary_members.iter().all(|&mob| !stage.contains(mob)));
+    for mob in [source, borrowed, authored, ordinary_copy, target, saved] {
+        assert!(stage.contains(mob));
+    }
+    let baseline = stage.live_entry_count();
+    for _ in 0..128 {
+        let scope = stage.begin_temporary_family_scope();
+        stage.copy_temporary_family(source).unwrap();
+        assert_eq!(stage.finish_temporary_family_scope(scope), Ok(3));
+        assert_eq!(stage.live_entry_count(), baseline);
+    }
+}
+
+#[test]
+fn retained_temporary_descendants_survive_without_retaining_their_private_parent() {
+    let mut stage = Stage::new();
+    let source = stage.add(Mobject::group(vec![
+        Mobject::group(vec![square()]),
+        square(),
+    ]));
+    let outside = stage.add(Mobject::new());
+    stage.add_to_scene(outside).unwrap();
+    let scope = stage.begin_temporary_family_scope();
+    let temporary = stage.copy_temporary_family(source).unwrap();
+    let children = stage.get(temporary).unwrap().submobjects().to_vec();
+    let kept = children[0];
+    let grandchild = stage.get(kept).unwrap().submobjects()[0];
+    stage.attach(outside, kept).unwrap();
+    stage.add_to_scene(kept).unwrap();
+    assert_eq!(stage.finish_temporary_family_scope(scope), Ok(2));
+    assert!(!stage.contains(temporary));
+    assert!(!stage.contains(children[1]));
+    assert_eq!(stage.family(outside), vec![outside, kept, grandchild]);
+    assert_eq!(stage.get(kept).unwrap().parents(), &[outside]);
+    assert!(stage.roots().contains(&kept));
+}
+
+#[test]
+fn temporary_retention_follows_roots_pins_views_and_saved_state_links() {
+    let mut stage = Stage::new();
+    let source = stage.add(Mobject::group(vec![square()]));
+    let scope = stage.begin_temporary_family_scope();
+    let rooted = stage.copy_temporary_family(source).unwrap();
+    let pinned = stage.copy_temporary_family(source).unwrap();
+    let viewed = stage.copy_temporary_family(source).unwrap();
+    let linked = stage.copy_temporary_family(source).unwrap();
+    let linked_again = stage.copy_temporary_family(source).unwrap();
+    stage.add_to_scene(rooted).unwrap();
+    stage.pin(pinned).unwrap();
+    let view = stage.get_mut(viewed).unwrap().buffer.export_view(true);
+    stage.link_saved_state(source, linked).unwrap();
+    stage.link_saved_state(linked, linked_again).unwrap();
+    // Retention must terminate even when a retained link closure cycles.
+    stage.link_saved_state(linked_again, linked).unwrap();
+    assert_eq!(stage.finish_temporary_family_scope(scope), Ok(0));
+    for mob in [rooted, pinned, viewed, linked, linked_again] {
+        assert_eq!(stage.family(mob).len(), 2);
+    }
+    drop(view);
+    stage.unpin(pinned);
+    assert!(stage.contains(pinned));
+    assert!(stage.contains(viewed));
+}
+
+#[test]
+fn temporary_scope_tokens_are_physical_lifo_and_single_use() {
+    let mut stage = Stage::new();
+    let source = stage.add(square());
+    let outer = stage.begin_temporary_family_scope();
+    let outer_copy = stage.copy_temporary_family(source).unwrap();
+    let inner = stage.begin_temporary_family_scope();
+    let inner_copy = stage.copy_temporary_family(source).unwrap();
+    let mut materialized = stage.snapshot().materialize();
+    assert_eq!(
+        materialized.finish_temporary_family_scope(inner.clone()),
+        Err(StageError::InvalidTemporaryFamilyScope)
+    );
+    assert_eq!(
+        stage.finish_temporary_family_scope(outer.clone()),
+        Err(StageError::InvalidTemporaryFamilyScope)
+    );
+    assert!(stage.contains(outer_copy));
+    assert!(stage.contains(inner_copy));
+    assert_eq!(stage.finish_temporary_family_scope(inner.clone()), Ok(1));
+    assert_eq!(
+        stage.finish_temporary_family_scope(inner),
+        Err(StageError::InvalidTemporaryFamilyScope)
+    );
+    assert_eq!(stage.finish_temporary_family_scope(outer), Ok(1));
+    assert_eq!(stage.live_entry_count(), 1);
+    assert!(materialized.contains(outer_copy));
+    assert!(materialized.contains(inner_copy));
+}
+
+#[test]
+fn temporary_cleanup_keeps_snapshots_and_rollback_replacements_independent() {
+    let mut stage = Stage::new();
+    let source = stage.add(square());
+    let before = stage.snapshot();
+    let scope = stage.begin_temporary_family_scope();
+    let temporary = stage.copy_temporary_family(source).unwrap();
+    let captured = stage.snapshot();
+    stage.restore(&before);
+    let replacement = stage.add(square());
+    assert_ne!(temporary, replacement);
+    assert_eq!(stage.finish_temporary_family_scope(scope), Ok(0));
+    assert!(stage.contains(replacement));
+    assert!(!stage.contains(temporary));
+    let frozen = captured.materialize();
+    assert!(frozen.contains(temporary));
+    assert!(!frozen.contains(replacement));
+    assert_eq!(frozen.get(temporary).unwrap().buffer.len(), 4);
+}
+
+#[test]
+fn temporary_alignment_padding_is_owned_but_authored_padding_survives() {
+    let mut stage = Stage::new();
+    let source = stage.add(Mobject::group(vec![square()]));
+    let scope = stage.begin_temporary_family_scope();
+    let temporary = stage.copy_temporary_family(source).unwrap();
+    stage.add_n_more_submobjects(temporary, 3).unwrap();
+    let temporary_members = stage.family(temporary);
+    stage.add_n_more_submobjects(source, 2).unwrap();
+    let authored_members = stage.family(source);
+    assert_eq!(temporary_members.len(), 5);
+    assert_eq!(authored_members.len(), 4);
+    assert_eq!(stage.finish_temporary_family_scope(scope), Ok(5));
+    assert!(temporary_members.iter().all(|&mob| !stage.contains(mob)));
+    assert!(authored_members.iter().all(|&mob| stage.contains(mob)));
+    assert_eq!(stage.family(source), authored_members);
+    assert_eq!(stage.live_entry_count(), 4);
+}
+
 // Scenario 1: detached construction.
 #[test]
 fn s1_detached_construction() {

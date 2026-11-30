@@ -171,6 +171,7 @@ impl Stage {
             let mut pads = Vec::with_capacity(target);
             for _ in 0..target {
                 let copied = self.copy_family_mapped(mob)?;
+                self.record_temporary_padding(mob, &copied);
                 self.mark_padding(&copied);
                 let copy = copied.root();
                 write_points(self, copy, &[center])?;
@@ -190,6 +191,7 @@ impl Stage {
             new_children.push(child);
             for _ in 1..sf {
                 let copied = self.copy_family_mapped(child)?;
+                self.record_temporary_padding(mob, &copied);
                 self.mark_padding(&copied);
                 let ghost = copied.root();
                 self.set_family_opacity_zero(ghost);
