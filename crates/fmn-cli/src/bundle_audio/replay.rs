@@ -128,132 +128,146 @@ pub(super) fn execute_prepared(
         } else {
             request.segments.clone()
         };
-        let (artifact_bytes, digest, frames, rate, channels, samples, video, publication) =
-            match request.target {
-                Target::Wav => {
-                    let pcm = wav_window(&mut soundtrack, fps, &range, selection.is_none())?;
-                    let rate = pcm.sample_rate();
-                    let channels = pcm.channels();
-                    let samples = pcm.sample_frames();
-                    let mix = MixReport {
-                        audio: WavAudio {
-                            channels,
-                            channel_mask: None,
-                            sample_rate: rate,
-                            format: SampleFormat::F32,
-                            samples: pcm.into_samples(),
-                        },
-                        clipped_samples: 0,
-                        cues_mixed: 1,
-                        workers_used: 0,
-                        kernel: MixKernel::Scalar,
-                    };
-                    let report = publish_wav_new(
-                        fs.as_ref(),
-                        &WavPublicationConfig {
-                            destination: destination.clone(),
-                            format: request.wav_encoding.format(),
-                            dither: request.wav_encoding.dither(),
-                            max_artifact_bytes: DEFAULT_MAX_BUNDLE_BYTES as u64,
-                            profile: None,
-                        },
-                        &mix,
-                    )
-                    .map_err(|error| Failure::new("render", error.to_string()))?;
-                    let publication = provenance.publish_with_destination(
-                        Arc::clone(&fs),
-                        request
-                            .manifests
-                            .as_ref()
-                            .map(|paths| paths[index].as_path()),
-                        provenance::Artifact {
-                            destination,
-                            target: request.target,
-                            digest: report.digest,
-                            frames: range.clone(),
-                            segments: segments.clone(),
-                            keep_tail: selection.is_none(),
-                            sample_rate: rate,
-                            channels,
-                            sample_frames: report.sample_frames,
-                            wav_encoding: Some(request.wav_encoding),
-                            video: None,
-                        },
-                    )?;
-                    (
-                        report.bytes,
-                        report.digest.to_hex(),
-                        0,
-                        rate,
+        let (
+            artifact_bytes,
+            digest,
+            frames,
+            rate,
+            channels,
+            channel_mask,
+            samples,
+            video,
+            publication,
+        ) = match request.target {
+            Target::Wav => {
+                let pcm = wav_window(&mut soundtrack, fps, &range, selection.is_none())?;
+                let rate = pcm.sample_rate();
+                let channels = pcm.channels();
+                let channel_mask = pcm.channel_mask();
+                let samples = pcm.sample_frames();
+                let mix = MixReport {
+                    audio: WavAudio {
                         channels,
-                        samples,
-                        String::new(),
-                        publication,
-                    )
+                        channel_mask,
+                        sample_rate: rate,
+                        format: SampleFormat::F32,
+                        samples: pcm.into_samples(),
+                    },
+                    clipped_samples: 0,
+                    cues_mixed: 1,
+                    workers_used: 0,
+                    kernel: MixKernel::Scalar,
+                };
+                let report = publish_wav_new(
+                    fs.as_ref(),
+                    &WavPublicationConfig {
+                        destination: destination.clone(),
+                        format: request.wav_encoding.format(),
+                        dither: request.wav_encoding.dither(),
+                        max_artifact_bytes: DEFAULT_MAX_BUNDLE_BYTES as u64,
+                        profile: None,
+                    },
+                    &mix,
+                )
+                .map_err(|error| Failure::new("render", error.to_string()))?;
+                let publication = provenance.publish_with_destination(
+                    Arc::clone(&fs),
+                    request
+                        .manifests
+                        .as_ref()
+                        .map(|paths| paths[index].as_path()),
+                    provenance::Artifact {
+                        destination,
+                        target: request.target,
+                        digest: report.digest,
+                        frames: range.clone(),
+                        segments: segments.clone(),
+                        keep_tail: selection.is_none(),
+                        sample_rate: rate,
+                        channels,
+                        channel_mask,
+                        sample_frames: report.sample_frames,
+                        wav_encoding: Some(request.wav_encoding),
+                        video: None,
+                    },
+                )?;
+                (
+                    report.bytes,
+                    report.digest.to_hex(),
+                    0,
+                    rate,
+                    channels,
+                    channel_mask,
+                    samples,
+                    String::new(),
+                    publication,
+                )
+            }
+            Target::Video(format) => {
+                let pictures = shared.as_ref().ok_or_else(|| {
+                    Failure::new("internal", "missing prepared compiled pictures")
+                })?;
+                let mut options = RenderOptions::with_format(destination.clone(), format)
+                    .map_err(|error| Failure::new("config", error.to_string()))?;
+                options.config = request.config.clone();
+                options.typeset_cache = false;
+                options.max_frames = fmn_scene::DEFAULT_MAX_BUNDLE_EXPORT_FRAMES;
+                let (limits, input_bytes) = command.ffmpeg_limits.effective_limits()?;
+                options.ffmpeg_limits = limits;
+                options.max_output_bytes = input_bytes;
+                options.ffmpeg = ffmpeg.clone();
+                if needs_camera {
+                    options.camera = Some(options.camera_config()?);
                 }
-                Target::Video(format) => {
-                    let pictures = shared.as_ref().ok_or_else(|| {
-                        Failure::new("internal", "missing prepared compiled pictures")
-                    })?;
-                    let mut options = RenderOptions::with_format(destination.clone(), format)
-                        .map_err(|error| Failure::new("config", error.to_string()))?;
-                    options.config = request.config.clone();
-                    options.typeset_cache = false;
-                    options.max_frames = fmn_scene::DEFAULT_MAX_BUNDLE_EXPORT_FRAMES;
-                    let (limits, input_bytes) = command.ffmpeg_limits.effective_limits()?;
-                    options.ffmpeg_limits = limits;
-                    options.max_output_bytes = input_bytes;
-                    options.ffmpeg = ffmpeg.clone();
-                    if needs_camera {
-                        options.camera = Some(options.camera_config()?);
-                    }
-                    let report = options.render_shared_bundle_with_fs(
-                        pictures,
-                        soundtrack.as_ref(),
-                        selection.clone(),
-                        Arc::clone(&fs),
-                    )?;
-                    let sound = report.artifact.soundtrack.as_ref().ok_or_else(|| {
-                        Failure::new(
-                            "internal",
-                            format!(
-                                "video {} was published but omitted its soundtrack receipt",
-                                destination.display()
-                            ),
-                        )
-                    })?;
-                    let publication = provenance.publish_with_destination(
-                        Arc::clone(&fs),
-                        request
-                            .manifests
-                            .as_ref()
-                            .map(|paths| paths[index].as_path()),
-                        provenance::Artifact {
-                            destination,
-                            target: request.target,
-                            digest: report.artifact.digest,
-                            frames: range.clone(),
-                            segments: segments.clone(),
-                            keep_tail: selection.is_none(),
-                            sample_rate: sound.sample_rate,
-                            channels: sound.channels,
-                            sample_frames: sound.sample_frames,
-                            wav_encoding: None,
-                            video: Some(&report),
-                        },
-                    )?;
-                    (
-                        report.artifact.bytes,
-                        report.artifact.digest.to_hex(),
-                        report.artifact.frame_count,
-                        sound.sample_rate,
-                        sound.channels,
-                        sound.sample_frames,
-                        video_facts(&report),
-                        publication,
+                let report = options.render_shared_bundle_with_fs(
+                    pictures,
+                    soundtrack.as_ref(),
+                    selection.clone(),
+                    Arc::clone(&fs),
+                )?;
+                let sound = report.artifact.soundtrack.as_ref().ok_or_else(|| {
+                    Failure::new(
+                        "internal",
+                        format!(
+                            "video {} was published but omitted its soundtrack receipt",
+                            destination.display()
+                        ),
                     )
-                }
-            };
+                })?;
+                let publication = provenance.publish_with_destination(
+                    Arc::clone(&fs),
+                    request
+                        .manifests
+                        .as_ref()
+                        .map(|paths| paths[index].as_path()),
+                    provenance::Artifact {
+                        destination,
+                        target: request.target,
+                        digest: report.artifact.digest,
+                        frames: range.clone(),
+                        segments: segments.clone(),
+                        keep_tail: selection.is_none(),
+                        sample_rate: sound.sample_rate,
+                        channels: sound.channels,
+                        channel_mask: sound.channel_mask,
+                        sample_frames: sound.sample_frames,
+                        wav_encoding: None,
+                        video: Some(&report),
+                    },
+                )?;
+                (
+                    report.artifact.bytes,
+                    report.artifact.digest.to_hex(),
+                    report.artifact.frame_count,
+                    sound.sample_rate,
+                    sound.channels,
+                    sound.channel_mask,
+                    sound.sample_frames,
+                    video_facts(&report),
+                    publication,
+                )
+            }
+        };
         // Success requires both media and its complete manifest generation.
         // A later failure never rolls back or overwrites earlier outputs.
         if command.common.robot {
@@ -264,6 +278,8 @@ pub(super) fn execute_prepared(
             };
             let manifest = publication.json();
             let certified = publication.certified;
+            let layout =
+                channel_mask.map_or_else(String::new, |mask| format!(",\"channel_mask\":{mask}"));
             let encoding = if matches!(request.target, Target::Wav) {
                 format!(
                     ",\"wav_encoding\":{}",
@@ -274,7 +290,7 @@ pub(super) fn execute_prepared(
             };
             let _ = writeln!(
                 stdout,
-                "{{\"schema\":\"fmn.cli\",\"version\":{},\"kind\":\"bundle-audio-render\",\"source\":\"compiled\",\"source_artifact\":{},\"source_sha256\":{},\"scene\":{},\"artifact\":{},\"format\":{},\"bytes\":{artifact_bytes},\"sha256\":{},\"frames\":{frames},\"fps\":{fps},\"source_frames\":[{},{}],\"source_segments\":[{},{}],\"certified\":{certified},\"manifest\":{manifest},\"soundtrack\":{{\"sample_rate\":{rate},\"channels\":{channels},\"sample_frames\":{samples}}}{encoding}{subdivision}{video}}}",
+                "{{\"schema\":\"fmn.cli\",\"version\":{},\"kind\":\"bundle-audio-render\",\"source\":\"compiled\",\"source_artifact\":{},\"source_sha256\":{},\"scene\":{},\"artifact\":{},\"format\":{},\"bytes\":{artifact_bytes},\"sha256\":{},\"frames\":{frames},\"fps\":{fps},\"source_frames\":[{},{}],\"source_segments\":[{},{}],\"certified\":{certified},\"manifest\":{manifest},\"soundtrack\":{{\"sample_rate\":{rate},\"channels\":{channels}{layout},\"sample_frames\":{samples}}}{encoding}{subdivision}{video}}}",
                 fmn_cli::ROBOT_SCHEMA_VERSION,
                 quote(&source.to_string_lossy()),
                 quote(&source_digest.to_hex()),

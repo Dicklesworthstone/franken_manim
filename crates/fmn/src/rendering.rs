@@ -223,6 +223,9 @@ pub struct SoundtrackReport {
     pub sample_rate: u32,
     /// Output channels.
     pub channels: u16,
+    /// Explicit speaker positions in ascending WAV mask order. Conventional
+    /// mono/stereo may use their implicit layout.
+    pub channel_mask: Option<u32>,
     /// Samples that exceeded `[-1, 1]` before the defined clamp.
     pub clipped_samples: u64,
 }
@@ -1450,6 +1453,7 @@ impl RenderSink {
                         as u64,
                     sample_rate: mix.audio.sample_rate,
                     channels: mix.audio.channels,
+                    channel_mask: mix.audio.channel_mask,
                     clipped_samples: mix.clipped_samples,
                 });
                 soundtrack_result = video

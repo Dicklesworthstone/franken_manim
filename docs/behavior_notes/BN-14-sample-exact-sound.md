@@ -112,10 +112,27 @@ artifact. The default implicit mono/stereo output retains its 44-byte header
 and existing bytes. `SoundtrackRenderReport::channel_mask` records the actual
 published layout.
 
-The FMTL soundtrack envelope currently represents mono/stereo PCM without a
-speaker mask. Bundle export therefore refuses a surround output configuration
-before scene execution and names native WAV output as the alternative.
-Surround sources can still be downmixed into a portable mono/stereo recording.
+Portable FMTL recordings retain explicit surround output in a versioned
+minor-4 soundtrack envelope. Select the layout on
+`BundleSoundtrackOptions::mixer`; its speaker mask survives recording, sample
+windows, silence padding and native replay. Conventional mono/stereo output
+continues to use the original minor-2 bytes. Native CLI WAV extraction writes
+the original layout in an extensible header and binds that layout into its
+provenance. Back and side 5.1 remain distinct even with identical PCM values.
+
+The Python portal exposes the same policy through `audio_channel_mask` on
+bundle export/session options and `--bundle-audio-channel-mask` on its CLI.
+For example, `audio=True, audio_channels=6, audio_channel_mask=0x60f` selects
+side-speaker 5.1. Batch jobs and resumed checkpoints bind the normalized mask
+alongside the channel count. Unsupported masks fail native layout admission
+before authored scene construction; no Python copy of the layout table is used.
+
+Browser playback uses a clearly labeled stereo preview for surround tracks.
+The transport retains the original PCM and speaker mask; a shared preview
+policy applies the matrix above in fixed ascending speaker order, omits LFE,
+and clamps once after summation. It does not rely on the browser's implicit
+speaker interpretation. This listening conversion does not modify the FMTL
+recording or native surround output. Mono/stereo playback remains unchanged.
 
 
 ## What stayed familiar
@@ -175,7 +192,7 @@ metadata are immutable after construction. `wav_bytes()`, `sha256`, `channels`,
 the frozen asset. `channel_mask` is `None` for canonical mono/stereo and an
 integer for surround sources. Saved render and bundle receipts preserve
 file/memory source identities and the source channel count; their output
-channel count continues to describe the completed mono/stereo mix.
+channel count and optional speaker mask describe the completed mix.
 This extension leaves the Reference's `manimlib` wildcard namespace unchanged.
 
 The Python writer also accepts native sound: `SceneFileWriter.add_sound` accepts

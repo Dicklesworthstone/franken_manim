@@ -19,6 +19,10 @@ fn command(extra: &[&str]) -> RenderCommand {
 }
 
 fn recording() -> Vec<u8> {
+    recording_with_pcm(BundleSoundtrack::new(10, 2, [0.25, -0.5].repeat(14)).unwrap())
+}
+
+fn recording_with_pcm(pcm: BundleSoundtrack) -> Vec<u8> {
     let mut stage = fmn::mobject::Stage::new();
     let mut timeline = fmn::animation::Timeline::new(3).unwrap();
     timeline.wait(1.0 / 3.0).unwrap();
@@ -30,9 +34,104 @@ fn recording() -> Vec<u8> {
         &fmn_core::rng::RngRoot::from_seed(0),
     )
     .unwrap();
-    let pcm = BundleSoundtrack::new(10, 2, [0.25, -0.5].repeat(14)).unwrap();
     fmn_scene::timeline_bundle::attach_bundle_soundtrack(&pictures, &pcm, DEFAULT_MAX_BUNDLE_BYTES)
         .unwrap()
+}
+
+#[test]
+fn surround_wav_replay_preserves_speakers_ranges_tails_and_provenance() {
+    let mut layout_digests = Vec::new();
+    for (channels, mask) in [(6, 0x3f), (6, 0x60f), (8, 0x63f)] {
+        let samples: Vec<_> = (0..14)
+            .flat_map(|frame| {
+                (0..channels).map(move |channel| {
+                    if frame == channel {
+                        0.25
+                    } else if frame == 13 {
+                        f32::from(channel + 1) / 32.0
+                    } else {
+                        0.0
+                    }
+                })
+            })
+            .collect();
+        let bytes = recording_with_pcm(
+            BundleSoundtrack::new_with_layout(10, channels, Some(mask), samples.clone()).unwrap(),
+        );
+        for (selection, path, window) in [
+            (None, "/out/scene.wav", 0..14),
+            (Some("1,2"), "/out/scene_1_2.wav", 3..7),
+            (Some("0,3"), "/out/scene_0_3.wav", 0..10),
+        ] {
+            let expected =
+                &samples[window.start * usize::from(channels)..window.end * usize::from(channels)];
+            for format in ["s16", "f32"] {
+                let mut reference = None;
+                for threads in ["1", "4", "16"] {
+                    let mut args = vec!["--audio-sample-format", format, "--threads", threads];
+                    if let Some(selection) = selection {
+                        args.extend(["-n", selection]);
+                    }
+                    let fs = Arc::new(VirtualFs::new());
+                    let output = run(
+                        command(&args),
+                        &bytes,
+                        TimelineBundle::from_bytes(&bytes).unwrap(),
+                        fs.clone(),
+                        &|| panic!("surround WAV replay acquired ffmpeg"),
+                    );
+                    assert_eq!(output.code, 0, "{}", output.stdout);
+                    let wav = fs.read(Path::new(path)).unwrap();
+                    let decoded =
+                        fmn_codec::decode_wav(&wav, &fmn_codec::WavLimits::default()).unwrap();
+                    assert_eq!(decoded.channels, channels);
+                    assert_eq!(decoded.channel_mask, Some(mask));
+                    assert_eq!(decoded.sample_rate, 10);
+                    assert_eq!(decoded.samples, expected);
+                    assert_eq!(&wav[20..22], &0xfffe_u16.to_le_bytes());
+                    assert_eq!(&wav[40..44], &mask.to_le_bytes());
+                    assert_eq!(
+                        wav.len(),
+                        68 + expected.len() * if format == "s16" { 2 } else { 4 },
+                    );
+                    assert!(output.stdout.contains(&format!("\"channel_mask\":{mask}")));
+                    let manifest = manifest(&fs, path);
+                    let layout = manifest
+                        .items
+                        .iter()
+                        .find(|item| {
+                            item.item_id == 4
+                                && item.virtual_path.as_deref() == Some("compiled/speaker-layout")
+                        })
+                        .unwrap();
+                    if selection.is_none() && format == "f32" && threads == "1" {
+                        layout_digests.push(layout.digest);
+                    }
+                    let observed = (wav, manifest.closure_digest);
+                    if let Some(reference) = &reference {
+                        assert_eq!(&observed, reference);
+                    } else {
+                        reference = Some(observed);
+                    }
+                }
+            }
+        }
+        let fs = Arc::new(VirtualFs::new());
+        let session = provenance_session(&fs, &bytes);
+        let path = Path::new("/published.wav");
+        fs.insert(path, b"existing media".to_vec());
+        let mut output = full_artifact(path, fmn_hash::sha256(b"existing media"));
+        output.channels = channels;
+        output.channel_mask = Some(if mask == 0x3f { 0x60f } else { 0x3f });
+        assert_eq!(
+            session.publish(fs.clone(), output).err().unwrap().identity,
+            "internal"
+        );
+        assert!(!fs.exists(Path::new("/published.wav.manifest")));
+        assert_eq!(fs.read(path).unwrap(), b"existing media");
+    }
+    assert_ne!(layout_digests[0], layout_digests[1]);
+    assert_ne!(layout_digests[1], layout_digests[2]);
 }
 
 #[test]
@@ -682,6 +781,7 @@ fn full_artifact(path: &Path, digest: fmn_hash::Digest) -> provenance::Artifact<
         keep_tail: true,
         sample_rate: 10,
         channels: 2,
+        channel_mask: None,
         sample_frames: 14,
         wav_encoding: Some(WavEncoding::for_command(&command(&[])).unwrap()),
         video: None,
@@ -690,7 +790,7 @@ fn full_artifact(path: &Path, digest: fmn_hash::Digest) -> provenance::Artifact<
 
 #[test]
 fn incorrect_output_metadata_cannot_be_sealed_as_a_new_input_identity() {
-    for fault in 0..5 {
+    for fault in 0..6 {
         let fs = Arc::new(VirtualFs::new());
         let session = provenance_session(&fs, &recording());
         let path = Path::new("/published.wav");
@@ -701,7 +801,8 @@ fn incorrect_output_metadata_cannot_be_sealed_as_a_new_input_identity() {
             1 => output.channels = 1,
             2 => output.sample_frames = 13,
             3 => output.frames = 1..3,
-            _ => output.segments = 0..4,
+            4 => output.segments = 0..4,
+            _ => output.channel_mask = Some(3),
         }
         let failure = session.publish(fs.clone(), output).err().unwrap();
         assert_eq!(failure.identity, "internal");

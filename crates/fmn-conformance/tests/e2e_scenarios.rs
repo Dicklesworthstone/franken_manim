@@ -4312,22 +4312,28 @@ fn native_surround_soundtrack_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenar
     let checked = surround_audio::verify_wav().map_err(fail)?;
     let output = surround_audio::verify_output_wav().map_err(fail)?;
     let bundles = surround_audio::verify_bundle().map_err(fail)?;
+    let preserved = surround_audio::verify_preserved_bundle().map_err(fail)?;
     ctx.event(
         LogEvent::new("e2e.render_matrix.native_surround_soundtrack")
             .field("renders", checked.renders)
             .field("refusals", checked.refusals)
             .field("surround_outputs", output.renders)
             .field("surround_output_refusals", output.refusals)
-            .field("bundles", bundles),
+            .field("bundles", bundles)
+            .field("surround_bundles", preserved.exports)
+            .field("surround_bundle_refusals", preserved.refusals),
     );
     Ok(RunOutcome::ok()
         .with_artifact("surround-downmix.wav", checked.wav)
         .with_artifact("surround-preserved.wav", output.wav)
+        .with_artifact("surround-preserved.fmtl", preserved.bundle)
         .with_counter("surround_renders", checked.renders)
         .with_counter("surround_refusals", checked.refusals)
         .with_counter("surround_output_renders", output.renders)
         .with_counter("surround_output_refusals", output.refusals)
-        .with_counter("surround_bundles", bundles))
+        .with_counter("surround_bundles", bundles)
+        .with_counter("preserved_surround_bundles", preserved.exports)
+        .with_counter("surround_bundle_refusals", preserved.refusals))
 }
 
 /// Native scene cues reach canonical WAV bytes at every requested worker count.
@@ -21542,6 +21548,8 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             counter_eq("surround_output_renders", 18),
             counter_eq("surround_output_refusals", 3),
             counter_eq("surround_bundles", 4),
+            counter_eq("preserved_surround_bundles", 18),
+            counter_eq("surround_bundle_refusals", 3),
         ],
         vec![LogExpect::span_present(
             "e2e.render_matrix.native_surround_soundtrack",
@@ -21551,6 +21559,8 @@ pub fn catalog() -> Vec<ScenarioSpec> {
                 FieldPred::u64_eq("surround_outputs", 18),
                 FieldPred::u64_eq("surround_output_refusals", 3),
                 FieldPred::u64_eq("bundles", 4),
+                FieldPred::u64_eq("surround_bundles", 18),
+                FieldPred::u64_eq("surround_bundle_refusals", 3),
             ],
         )],
     ));

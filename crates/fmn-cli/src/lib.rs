@@ -3139,8 +3139,11 @@ fn audio_inputs_json(inputs: &[VideoAudioInput]) -> String {
 
 fn soundtrack_json(soundtrack: Option<&SoundtrackReport>) -> String {
     soundtrack.map_or_else(|| "null".to_owned(), |report| {
+            let layout = report.channel_mask.map_or_else(String::new, |mask| {
+                format!(",\"channel_mask\":{mask}")
+            });
             format!(
-                "{{\"cues_mixed\":{},\"sample_frames\":{},\"sample_rate\":{},\"channels\":{},\"clipped_samples\":{}}}",
+                "{{\"cues_mixed\":{},\"sample_frames\":{},\"sample_rate\":{},\"channels\":{}{layout},\"clipped_samples\":{}}}",
                 report.cues_mixed,
                 report.sample_frames,
                 report.sample_rate,
@@ -5284,6 +5287,7 @@ impl RenderSink {
                         as u64,
                     sample_rate: audio.mix.audio.sample_rate,
                     channels: audio.mix.audio.channels,
+                    channel_mask: audio.mix.audio.channel_mask,
                     clipped_samples: audio.mix.clipped_samples,
                 }),
                 audio.inputs,
@@ -6024,6 +6028,7 @@ fn publish_scene_soundtrack(
                 sample_frames: mix.audio.frames() as u64,
                 sample_rate: mix.audio.sample_rate,
                 channels: mix.audio.channels,
+                channel_mask: mix.audio.channel_mask,
                 clipped_samples: mix.clipped_samples,
             },
         }),

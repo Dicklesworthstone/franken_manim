@@ -61,6 +61,7 @@ pub(super) struct Session {
     segments: usize,
     sample_rate: u32,
     channels: u16,
+    channel_mask: Option<u32>,
     sample_frames: u64,
 }
 
@@ -73,6 +74,7 @@ pub(super) struct Artifact<'a> {
     pub keep_tail: bool,
     pub sample_rate: u32,
     pub channels: u16,
+    pub channel_mask: Option<u32>,
     pub sample_frames: u64,
     pub wav_encoding: Option<fmn_cli::WavEncoding>,
     pub video: Option<&'a RenderReport>,
@@ -208,6 +210,7 @@ impl Session {
             segments: bundle.segment_count(),
             sample_rate: pcm.sample_rate(),
             channels: pcm.channels(),
+            channel_mask: pcm.channel_mask(),
             sample_frames: pcm.sample_frames(),
         })
     }
@@ -242,6 +245,7 @@ impl Session {
     fn seal(&self, output: &Artifact<'_>) -> Result<ProvenanceManifest, Failure> {
         if output.sample_rate != self.sample_rate
             || output.channels != self.channels
+            || output.channel_mask != self.channel_mask
             || output.sample_frames != self.expected_audio_frames(output)?
         {
             return Err(Failure::new(
@@ -256,6 +260,17 @@ impl Session {
             ));
         }
         let mut items = self.items.clone();
+        if let Some(mask) = self.channel_mask {
+            items.push(ClosureItem::structural_at(
+                4,
+                "compiled/speaker-layout",
+                "interleaved PCM retains its ascending WAV speaker-mask order without remixing",
+                &[
+                    StructuralField::U64(u64::from(self.channels)),
+                    StructuralField::U64(u64::from(mask)),
+                ],
+            )?);
+        }
         let engine = match (output.target, output.video) {
             (Target::Wav, None) => {
                 let encoding = output.wav_encoding.ok_or_else(|| {
@@ -308,6 +323,7 @@ impl Session {
                 })?;
                 if sound.sample_rate != self.sample_rate
                     || sound.channels != self.channels
+                    || sound.channel_mask != self.channel_mask
                     || sound.sample_frames != output.sample_frames
                 {
                     return Err(Failure::new(

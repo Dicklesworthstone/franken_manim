@@ -60,14 +60,6 @@ impl BundleSoundtrackOptions {
         SoundMixer::new(self.mixer)
             .and_then(|mix| mix.mix(self.workers))
             .map_err(|e| sound(RenderError::Sound(e)))?;
-        // FMTL's current PCM envelope has no speaker-mask field. Refuse an
-        // unrepresentable layout before executing the scene, rather than
-        // losing its channel identities after mixing.
-        if self.mixer.channels > 2 {
-            return Err(BundleExportError::Capability(
-                "FMTL soundtrack supports mono or stereo; use native WAV output for surround layouts",
-            ));
-        }
         if self.preparation.max_cues == 0
             || self.preparation.max_source_bytes == 0
             || self.preparation.max_decoded_samples == 0
@@ -266,14 +258,20 @@ pub(super) fn finish_recording(
             sample_frames: mix.audio.samples.len() as u64 / u64::from(mix.audio.channels),
             sample_rate: mix.audio.sample_rate,
             channels: mix.audio.channels,
+            channel_mask: mix.audio.channel_mask.filter(|_| mix.audio.channels > 2),
             clipped_samples: mix.clipped_samples,
         },
         workers_used: mix.workers_used,
         inputs: prepared.inputs().to_vec(),
         audio_decodes: prepared.invocations(),
     };
-    let pcm = BundleSoundtrack::new(mix.audio.sample_rate, mix.audio.channels, mix.audio.samples)
-        .map_err(|e| sound(RenderError::Bundle(e)))?;
+    let pcm = BundleSoundtrack::new_with_layout(
+        mix.audio.sample_rate,
+        mix.audio.channels,
+        mix.audio.channel_mask,
+        mix.audio.samples,
+    )
+    .map_err(|e| sound(RenderError::Bundle(e)))?;
     let bundle = bundle
         .with_soundtrack(&pcm, options.max_output_bytes)
         .map_err(|e| sound(RenderError::Bundle(e)))?;

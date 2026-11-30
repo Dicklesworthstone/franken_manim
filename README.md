@@ -321,7 +321,20 @@ audio.mixer = audio.mixer.with_channel_layout(ChannelLayout::Surround5Point1Side
 # }
 ```
 
-The mixer retains matching speakers, including LFE, and writes the selected mask in a native extensible WAV header. The report exposes the actual `channel_mask`; exact artifact budgets include the larger header. Unlabelled multichannel audio and mismatched masks return typed layout errors. The exact matrix and LFE policy are documented in [BN-14](docs/behavior_notes/BN-14-sample-exact-sound.md). Portable FMTL recordings currently support mono/stereo output and refuse a surround output request before scene execution.
+The mixer retains matching speakers, including LFE, and writes the selected mask in a native extensible WAV header. The report exposes the actual `channel_mask`; exact artifact budgets include the larger header. Unlabelled multichannel audio and mismatched masks return typed layout errors. The exact matrix and LFE policy are documented in [BN-14](docs/behavior_notes/BN-14-sample-exact-sound.md).
+
+Portable FMTL recordings also preserve surround speakers. Set
+`BundleSoundtrackOptions::mixer` with `with_channel_layout` when exporting a
+scene. The versioned recording retains its mask through replay, excerpts,
+silence padding and native CLI WAV extraction. Existing mono/stereo recordings
+keep their encoding. Browser players display a stereo preview label for
+surround listening while retaining the original recording's speaker data.
+
+Python bundle export selects the same layout with `audio=True`,
+`audio_channels=6`, and `audio_channel_mask=0x60f` for side-speaker 5.1.
+The portal CLI accepts `--bundle-audio --bundle-audio-channels 6
+--bundle-audio-channel-mask 0x60f`; decimal masks are accepted too. Invalid or
+mismatched layouts fail before authored scene construction.
 
 ### Live complex numbers and formulas (Rust)
 

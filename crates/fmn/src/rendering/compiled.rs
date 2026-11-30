@@ -371,7 +371,7 @@ fn pcm_report(pcm: BundleSoundtrack) -> fmn_output::MixReport {
     fmn_output::MixReport {
         audio: fmn_codec::WavAudio {
             channels: pcm.channels(),
-            channel_mask: None,
+            channel_mask: pcm.channel_mask(),
             sample_rate: pcm.sample_rate(),
             format: fmn_codec::SampleFormat::F32,
             samples: pcm.into_samples(),
@@ -512,6 +512,44 @@ mod tests {
                     .collect::<Vec<_>>(),
                 original
             );
+        }
+    }
+
+    #[test]
+    fn surround_replay_preserves_speaker_positions_through_windows_and_padding() {
+        for (channels, mask) in [(3, 0xb), (6, 0x3f), (6, 0x60f), (8, 0x63f)] {
+            let samples: Vec<_> = (0..14)
+                .flat_map(|frame| {
+                    (0..channels).map(move |channel| if frame == channel { 0.25 } else { 0.0 })
+                })
+                .collect();
+            let source =
+                BundleSoundtrack::new_with_layout(10, channels, Some(mask), samples.clone())
+                    .unwrap();
+            for (range, full, start, frames) in [
+                (0..3, true, 0, 14),
+                (0..3, false, 0, 10),
+                (1..2, false, 3, 4),
+                (6..7, false, 20, 3),
+            ] {
+                let mut expected = vec![0.0; frames * usize::from(channels)];
+                for (offset, sample) in expected.iter_mut().enumerate() {
+                    *sample = samples
+                        .get(start * usize::from(channels) + offset)
+                        .copied()
+                        .unwrap_or(0.0);
+                }
+                for mixed in [
+                    borrowed_soundtrack(&source, 3, &range, full).unwrap(),
+                    compiled_soundtrack(source.clone(), 3, &range, full).unwrap(),
+                ] {
+                    assert_eq!(mixed.audio.channels, channels);
+                    assert_eq!(mixed.audio.channel_mask, Some(mask));
+                    assert_eq!(mixed.audio.sample_rate, 10);
+                    assert_eq!(mixed.audio.samples, expected);
+                }
+            }
+            assert_eq!(source.samples(), samples);
         }
     }
 }

@@ -13,7 +13,8 @@ this bundle is `FMTL`, format version 1.
 
 One `fmn_hash::serial` document. The original picture layout uses
 `Schema::new(*b"FMTL", 1, 0, 0)`; the explicit camera, soundtrack and compact
-extensions below use minors 1, 2 and 3. Field order is fixed and serialized in
+extensions below use minors 1, 2 and 3; explicit surround audio uses minor 4.
+Field order is fixed and serialized in
 order. Integers are the container's canonical
 little-endian; floats are IEEE-754 bits; strings are length-prefixed UTF-8;
 `bytes` fields are length-prefixed octets.
@@ -206,7 +207,7 @@ The envelope's canonical fields are:
 
 1. `engine_version: string`, checked before interpreting later fields.
 2. `pictures: bytes`, a complete minor-0, minor-1 or minor-3 FMTL document. Another
-   minor-2 envelope is refused before recursive decoding. Only this nested
+   minor-2 or minor-4 envelope is refused before recursive decoding. Only this nested
    document field admits up to the 256 MiB total limit; the nested reader
    retains its own original 64 MiB per-field/snapshot limit.
 3. `sample_rate: u32`, nonzero and representable as a native Float32 PCM byte rate.
@@ -244,6 +245,40 @@ therefore fail closed through the shared reader/replay contract.
 `BundleSoundtrack`. `fmn-scene/tests/soundtrack_bundle.rs` exercises exact PCM,
 legacy preservation, camera/geometry round trips, arbitrary frame order at
 1/4/16 workers, consumer refusals, nesting, corruption and output limits.
+
+## Explicit surround sound: FMTL/1 minor 4
+
+Schema `(FMTL, 1, 0, 4)` extends the sound-bearing envelope with a `u32`
+`channel_mask` immediately after `channels` and before `sample_frames`. All
+other fields, nested visual documents, sample rules and total-size limits are
+the same as minor 2. The extra four bytes count against the artifact budget.
+
+The mask must name one of `fmn_codec::ChannelLayout`'s supported surround
+layouts and match the channel count: 2.1, three-channel surround, quad,
+four-channel surround, 5.0 with back or side speakers, 5.1 with back or side
+speakers, 6.1, or 7.1. Interleaved samples follow ascending WAV speaker-bit
+order. The mask is part of the content-bound envelope, so back and side 5.1
+recordings remain distinct even when their sample numbers are identical.
+
+`BundleSoundtrack::new_with_layout(sample_rate, channels, channel_mask, samples)`
+admits the layout without remixing PCM; `channel_mask()` exposes it. Missing,
+zero, unsupported or mismatched surround masks are refused before any
+input-sized sample allocation. Conventional mono/stereo masks normalize to
+the existing minor-2 representation; the minor-4 reader refuses mono/stereo
+payloads as noncanonical. Existing mono/stereo bytes therefore remain intact,
+and older strict readers refuse surround rather than losing speaker identity.
+
+Native bundle export accepts `BundleSoundtrackOptions::mixer` with
+`MixerConfig::with_channel_layout`. Owned and borrowed replay, sample windows,
+padding and native WAV extraction retain the original mask and sample order.
+CLI WAV extraction writes an extensible WAV header and includes the mask in
+its soundtrack receipt and speaker-layout provenance. Taking the soundtrack
+still precedes every picture-only replay operation, for either audio minor.
+
+The browser transport retains the original channels and mask. Its listening
+preview is explicitly labeled stereo for surround recordings and follows the
+fixed matrix in [BN-14](behavior_notes/BN-14-sample-exact-sound.md). Preview
+downmixing does not alter the stored recording or native output.
 
 
 ## Lossless compact recordings: FMTL/1 minor 3

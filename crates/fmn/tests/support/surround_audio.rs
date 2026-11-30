@@ -5,7 +5,10 @@ use std::path::Path;
 use std::sync::Arc;
 
 use fmn::exporting::BundleExportOptions;
-use fmn::exporting::soundtrack::{BundleSoundtrackOptions, export_bundle_with_soundtrack_bytes};
+use fmn::exporting::soundtrack::{
+    BundleSoundtrackOptions, export_bundle_with_soundtrack_bytes,
+    export_bundle_with_soundtrack_with_fs,
+};
 use fmn::rendering::RenderError;
 use fmn::{SceneConstruct, SoundtrackRenderOptions, Stage, render_soundtrack_with_fs};
 use fmn_codec::{ChannelLayout, SampleFormat, WavLimits, decode_wav, encode_wav};
@@ -400,4 +403,132 @@ pub fn verify_bundle() -> Result<u64, String> {
         }
     }
     Ok(checked)
+}
+
+pub struct BundleVerification {
+    pub exports: u64,
+    pub refusals: u64,
+    pub bundle: Vec<u8>,
+}
+
+/// Speaker impulses must survive source admission, native mixing and durable
+/// replay with their original positions. Back and side 5.1 deliberately share
+/// a channel count, so counting channels alone cannot satisfy this contract.
+pub fn verify_preserved_bundle() -> Result<BundleVerification, String> {
+    let fs = Arc::new(VirtualFs::new());
+    let mut exports = 0;
+    let mut refusals = 0;
+    let mut artifact = None;
+    for layout in [
+        ChannelLayout::Surround5Point1,
+        ChannelLayout::Surround5Point1Side,
+        ChannelLayout::Surround7Point1,
+    ] {
+        let channels = layout.channels();
+        let mask = layout.mask();
+        let expected: Vec<_> = (0..8)
+            .flat_map(|frame| {
+                (0..channels).map(move |channel| if frame == channel { 0.25 } else { 0.0 })
+            })
+            .collect();
+        let mut reference: Option<Vec<u8>> = None;
+        for workers in [1, 4, 16] {
+            for in_memory in [false, true] {
+                let (source, source_bytes) = source(fs.as_ref(), channels, mask, in_memory)?;
+                let mut options = BundleExportOptions::new().map_err(|error| error.to_string())?;
+                options.config.camera.fps = 8;
+                options.config.camera.resolution = (16, 9);
+                options.config.determinism.mode = DeterminismMode::Certified;
+                if let Some(bytes) = &reference {
+                    options.max_output_bytes = bytes.len();
+                }
+                let audio = BundleSoundtrackOptions {
+                    mixer: MixerConfig {
+                        sample_rate: 32,
+                        max_output_frames: 8,
+                        ..MixerConfig::default().with_channel_layout(layout)
+                    },
+                    workers,
+                    ..BundleSoundtrackOptions::default()
+                };
+                let exported = export_bundle_with_soundtrack_bytes(
+                    &mut TwoCues(source),
+                    options,
+                    &audio,
+                    fs.as_ref(),
+                )
+                .map_err(|error| format!("preserved surround bundle export: {error}"))?;
+                let mut decoded = TimelineBundle::from_bytes(&exported.bundle.bytes)
+                    .map_err(|error| format!("preserved surround bundle decode: {error}"))?;
+                let track = decoded
+                    .take_soundtrack()
+                    .ok_or("preserved surround bundle omitted PCM")?;
+                let receipt = exported
+                    .soundtrack
+                    .ok_or("preserved surround bundle omitted its receipt")?;
+                if (track.sample_rate(), track.channels(), track.sample_frames())
+                    != (32, channels, 8)
+                    || track.channel_mask() != Some(mask)
+                    || track.samples() != expected
+                    || receipt.mix.channel_mask != Some(mask)
+                    || receipt.mix.channels != channels
+                    || receipt.inputs.len() != 2
+                    || receipt.inputs[0].report.source_digest != sha256(&source_bytes)
+                    || !Arc::ptr_eq(&receipt.inputs[0].bytes, &receipt.inputs[1].bytes)
+                    || !receipt.audio_decodes.is_empty()
+                {
+                    return Err("surround bundle lost speaker PCM or source identity".into());
+                }
+                // Taking audio must leave the original pictures usable.
+                decoded
+                    .stage_at(0)
+                    .map_err(|error| format!("surround bundle picture replay: {error}"))?;
+                if let Some(bytes) = &reference {
+                    if bytes != &exported.bundle.bytes {
+                        return Err(
+                            "surround bundle changed with source form or worker count".into()
+                        );
+                    }
+                } else {
+                    reference = Some(exported.bundle.bytes);
+                }
+                exports += 1;
+            }
+        }
+        let bytes = reference.ok_or("no surround bundle was exported")?;
+        let (source, _) = source(fs.as_ref(), channels, mask, false)?;
+        let mut options = BundleExportOptions::new().map_err(|error| error.to_string())?;
+        options.config.camera.fps = 8;
+        options.config.camera.resolution = (16, 9);
+        options.config.determinism.mode = DeterminismMode::Certified;
+        options.max_output_bytes = bytes.len() - 1;
+        let audio = BundleSoundtrackOptions {
+            mixer: MixerConfig {
+                sample_rate: 32,
+                max_output_frames: 8,
+                ..MixerConfig::default().with_channel_layout(layout)
+            },
+            ..BundleSoundtrackOptions::default()
+        };
+        let path = format!("/surround-budget-{mask:x}.fmtl");
+        if export_bundle_with_soundtrack_with_fs(
+            &mut TwoCues(source),
+            &path,
+            options,
+            &audio,
+            fs.clone(),
+        )
+        .is_ok()
+            || fs.exists(Path::new(&path))
+        {
+            return Err("surround bundle exceeded its exact envelope budget".into());
+        }
+        refusals += 1;
+        artifact = Some(bytes);
+    }
+    Ok(BundleVerification {
+        exports,
+        refusals,
+        bundle: artifact.ok_or("no surround bundle artifact")?,
+    })
 }

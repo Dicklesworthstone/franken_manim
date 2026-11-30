@@ -94,6 +94,15 @@ impl Explanation {
 fn surround_file_and_memory_sources_export_identical_portable_stereo_pcm() {
     assert_eq!(surround_audio::verify_bundle().unwrap(), 4);
 }
+
+#[test]
+fn surround_recordings_preserve_speakers_sources_workers_and_exact_budgets() {
+    let checked = surround_audio::verify_preserved_bundle().unwrap();
+    assert_eq!(checked.exports, 18);
+    assert_eq!(checked.refusals, 3);
+    assert!(!checked.bundle.is_empty());
+}
+
 impl SceneConstruct for Explanation {
     fn construct(&mut self, stage: &mut Stage<'_>) -> fmn::Result<()> {
         self.calls.set(self.calls.get() + 1);
@@ -269,9 +278,11 @@ fn no_cues_preserve_legacy_bytes_and_bad_configuration_precedes_scene_execution(
             ..audio(1, 8)
         },
         BundleSoundtrackOptions {
-            mixer: audio(1, 8)
-                .mixer
-                .with_channel_layout(fmn_codec::ChannelLayout::Surround5Point1),
+            mixer: MixerConfig {
+                channels: 6,
+                channel_mask: Some(0x63f),
+                ..audio(1, 8).mixer
+            },
             ..audio(1, 8)
         },
     ] {
