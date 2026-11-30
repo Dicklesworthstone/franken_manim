@@ -532,7 +532,7 @@ pub struct SoundtrackRenderOptions {
     /// Existing scene clock, seed and native typesetting configuration.
     /// Camera resolution, raster quality and render engine are not used.
     pub config: Config,
-    /// Output sample rate, mono/stereo layout and per-cue/timeline frame bound.
+    /// Output sample rate, speaker layout and per-cue/timeline frame bound.
     /// The output-byte ceiling below can impose a smaller sample-frame bound.
     pub mixer: MixerConfig,
     /// Explicit PCM reduction policy. TPDF is keyed by the interleaved output
@@ -552,7 +552,8 @@ pub struct SoundtrackRenderOptions {
     /// Maximum absolute scene time in frame-clock ticks, and maximum number
     /// of capture requests. Skipped time also counts against the clock limit.
     pub max_scene_frames: u64,
-    /// Complete WAV artifact ceiling, including its 44-byte RIFF header.
+    /// Complete WAV artifact ceiling, including its 44-byte legacy or
+    /// 68-byte extensible RIFF header.
     /// Mixer allocation is bounded to the representable S16 payload first.
     /// Source decoding retains its existing 64 MiB per-file input bound.
     pub max_output_bytes: u64,
@@ -620,15 +621,20 @@ impl SoundtrackRenderOptions {
                 "soundtrack sample rate exceeds WAV byte-rate representation",
             ));
         }
-        let payload = self
-            .max_output_bytes
-            .checked_sub(44)
-            .ok_or(RenderError::InvalidOptions(
-                "soundtrack byte budget is smaller than a WAV header",
-            ))?;
-        // Native WAV uses RIFF's 32-bit size. Its data length plus the other
-        // 36 bytes must fit that representation even on a 64-bit host.
-        let payload = payload.min(u64::from(u32::MAX) - 36);
+        let header_bytes = if self.mixer.channel_mask.is_some() {
+            68
+        } else {
+            44
+        };
+        let payload =
+            self.max_output_bytes
+                .checked_sub(header_bytes)
+                .ok_or(RenderError::InvalidOptions(
+                    "soundtrack byte budget is smaller than a WAV header",
+                ))?;
+        // RIFF's 32-bit size excludes its first eight bytes. Explicit speaker
+        // layouts need the larger extensible header, even for mono/stereo.
+        let payload = payload.min(u64::from(u32::MAX) - (header_bytes - 8));
         let frames = payload / (u64::from(self.mixer.channels) * 2);
         if frames == 0 {
             return Err(RenderError::InvalidOptions(
@@ -663,8 +669,10 @@ pub struct SoundtrackRenderReport {
     pub artifact: WavPublicationReport,
     /// Native output sample rate.
     pub sample_rate: u32,
-    /// Native output channels (one or two).
+    /// Native output channel count.
     pub channels: u16,
+    /// Explicit WAVE_FORMAT_EXTENSIBLE speaker positions, when selected.
+    pub channel_mask: Option<u32>,
     /// PCM reduction policy actually applied to the published artifact.
     pub dither: DitherPolicy,
     /// Actual native mixer workers, zero for an empty mix.
@@ -796,6 +804,7 @@ pub fn render_soundtrack_with_fs<P: SceneConstruct + ?Sized>(
         artifact,
         sample_rate: mix.audio.sample_rate,
         channels: mix.audio.channels,
+        channel_mask: mix.audio.channel_mask,
         dither: options.dither,
         workers_used: mix.workers_used,
         inputs: prepared.inputs().to_vec(),
@@ -939,6 +948,7 @@ mod tests {
         MixerConfig {
             sample_rate: 8,
             channels: 1,
+            channel_mask: None,
             max_output_frames: 1_000,
         }
     }

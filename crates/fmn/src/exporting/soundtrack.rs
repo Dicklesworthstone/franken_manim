@@ -60,6 +60,14 @@ impl BundleSoundtrackOptions {
         SoundMixer::new(self.mixer)
             .and_then(|mix| mix.mix(self.workers))
             .map_err(|e| sound(RenderError::Sound(e)))?;
+        // FMTL's current PCM envelope has no speaker-mask field. Refuse an
+        // unrepresentable layout before executing the scene, rather than
+        // losing its channel identities after mixing.
+        if self.mixer.channels > 2 {
+            return Err(BundleExportError::Capability(
+                "FMTL soundtrack supports mono or stereo; use native WAV output for surround layouts",
+            ));
+        }
         if self.preparation.max_cues == 0
             || self.preparation.max_source_bytes == 0
             || self.preparation.max_decoded_samples == 0

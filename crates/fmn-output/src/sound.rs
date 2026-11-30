@@ -2,10 +2,20 @@
 //!
 //! The mixer consumes [`WavAudio`] buffers in the native decoder's normalized
 //! representation. Mono is duplicated to stereo; stereo is averaged to mono.
-//! Explicit supported surround layouts are downmixed in speaker-mask order:
+//! Explicit supported surround layouts are downmixed to stereo in speaker-mask order:
 //! front left/right are unity, center and the corresponding back/side speakers
 //! contribute 1/sqrt(2), back center contributes 0.5 to each side, and LFE is
-//! omitted. Mono averages that stereo result. No layout is guessed, and no
+//! omitted. Mono averages that stereo result. Surround output preserves matching
+//! speakers, including LFE, at unity. Mono goes to front center when available,
+//! otherwise to both front speakers; stereo stays at the front. A missing center
+//! folds to the fronts at 1/sqrt(2). Missing back speakers fold to back center at
+//! 1/sqrt(2), or substitute their same-side side speaker at unity; missing side
+//! speakers substitute the corresponding back speaker at unity, or fold to back
+//! center at 1/sqrt(2). With neither destination, they fold to the same-side front
+//! at 1/sqrt(2). A missing back center splits across the back pair, or the side
+//! pair, at 1/sqrt(2), otherwise across the fronts at 0.5. LFE is omitted only
+//! when the target has no LFE; no bass is synthesized. Unfed speakers are silent.
+//! No layout is guessed, and no
 //! intermediate normalization, clipping, or quantization changes gain.
 //! Sample-rate conversion uses
 //! [`RESAMPLER_NAME`]: a 64-tap Blackman-windowed sinc evaluated from an exact
@@ -69,7 +79,7 @@
 
 use std::fmt;
 
-use fmn_codec::{SampleFormat, WavAudio, encode_wav};
+use fmn_codec::{ChannelLayout, SampleFormat, WavAudio, WavError, encode_wav_with_layout};
 use fmn_platform::topology::SimdTier;
 
 // A standalone fmn-output build must reject the same improvised x86 feature
@@ -118,6 +128,29 @@ const DEFAULT_SAMPLE_RATE: u32 = 48_000;
 const DEFAULT_CHANNELS: u16 = 2;
 const DEFAULT_MAX_OUTPUT_FRAMES: u64 = 48_000_u64 * 60 * 60;
 const MAX_MIX_THREADS: usize = 1_024;
+const MAX_CHANNELS: usize = 8;
+const FRONT_LEFT: u32 = 0x0001;
+const FRONT_RIGHT: u32 = 0x0002;
+const FRONT_CENTER: u32 = 0x0004;
+const LFE: u32 = 0x0008;
+const BACK_LEFT: u32 = 0x0010;
+const BACK_RIGHT: u32 = 0x0020;
+const BACK_CENTER: u32 = 0x0100;
+const SIDE_LEFT: u32 = 0x0200;
+const SIDE_RIGHT: u32 = 0x0400;
+// WAVE_FORMAT_EXTENSIBLE interleaves in ascending set-bit order. There are
+// nine recognized positions, but at most eight are active in a supported layout.
+const SPEAKERS: [u32; 9] = [
+    FRONT_LEFT,
+    FRONT_RIGHT,
+    FRONT_CENTER,
+    LFE,
+    BACK_LEFT,
+    BACK_RIGHT,
+    BACK_CENTER,
+    SIDE_LEFT,
+    SIDE_RIGHT,
+];
 const DB_DIVISOR: f64 = 20.0;
 const S16_STEP: f64 = 1.0 / 32_768.0;
 // The portable benchmark crosses over between two and eight interleaved
@@ -199,14 +232,14 @@ impl MixKernel {
 pub enum SoundError {
     /// A mixer or cue parameter is structurally invalid.
     InvalidConfig(&'static str),
-    /// Mixer output must be mono or stereo.
+    /// Multichannel output needs a supported explicit speaker mask.
     UnsupportedChannels {
         /// Refused channel count.
         channels: u16,
     },
-    /// Input speaker positions are ambiguous or unsupported.
+    /// Input or output speaker positions are ambiguous or unsupported.
     UnsupportedChannelLayout {
-        /// Refused source channel count.
+        /// Refused channel count.
         channels: u16,
         /// Explicit speaker mask, or unspecified positions.
         channel_mask: Option<u32>,
@@ -262,6 +295,8 @@ pub enum SoundError {
     },
     /// Dither only has meaning when reducing to integer PCM.
     DitherOnFloatOutput,
+    /// The mixed artifact cannot be represented by the native WAV container.
+    Wav(WavError),
 }
 
 impl fmt::Display for SoundError {
@@ -271,7 +306,7 @@ impl fmt::Display for SoundError {
             Self::UnsupportedChannels { channels } => {
                 write!(
                     f,
-                    "unsupported {channels}-channel output; only mono/stereo are defined"
+                    "unsupported {channels}-channel output without an explicit supported speaker mask"
                 )
             }
             Self::UnsupportedChannelLayout {
@@ -279,7 +314,7 @@ impl fmt::Display for SoundError {
                 channel_mask,
             } => write!(
                 f,
-                "unsupported source speaker layout: {channels} channels, mask {channel_mask:?}; multichannel input requires a supported explicit speaker mask"
+                "unsupported speaker layout: {channels} channels, mask {channel_mask:?}; multichannel audio requires a supported explicit speaker mask"
             ),
             Self::MisalignedSamples { channels, samples } => write!(
                 f,
@@ -317,19 +352,32 @@ impl fmt::Display for SoundError {
                 write!(f, "sound WAV output does not support {format:?}")
             }
             Self::DitherOnFloatOutput => f.write_str("dither is only valid for integer PCM output"),
+            Self::Wav(error) => write!(f, "sound WAV output: {error}"),
         }
     }
 }
 
-impl std::error::Error for SoundError {}
+impl std::error::Error for SoundError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Wav(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 /// Output matrix and resource budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MixerConfig {
     /// Output sample rate.
     pub sample_rate: u32,
-    /// Output channel count (one or two).
+    /// Output channel count. Three or more channels require an explicit mask.
     pub channels: u16,
+    /// WAVE_FORMAT_EXTENSIBLE output speaker mask, in ascending speaker-bit order.
+    ///
+    /// `None` retains the legacy mono/stereo WAV header and byte representation.
+    /// Use [`Self::with_channel_layout`] to select a supported explicit layout.
+    pub channel_mask: Option<u32>,
     /// Maximum frames in any prepared cue and in the positive output timeline.
     pub max_output_frames: u64,
 }
@@ -339,21 +387,46 @@ impl Default for MixerConfig {
         Self {
             sample_rate: DEFAULT_SAMPLE_RATE,
             channels: DEFAULT_CHANNELS,
+            channel_mask: None,
             max_output_frames: DEFAULT_MAX_OUTPUT_FRAMES,
         }
     }
 }
 
 impl MixerConfig {
+    /// Select the output speakers and record their explicit WAV channel mask.
+    #[must_use]
+    pub const fn with_channel_layout(mut self, layout: ChannelLayout) -> Self {
+        self.channels = layout.channels();
+        self.channel_mask = Some(layout.mask());
+        self
+    }
+
+    /// Resolve the output speakers without guessing a multichannel layout.
+    ///
+    /// # Errors
+    /// Refuses unsupported channel counts, missing surround masks, and masks
+    /// that do not agree with the channel count.
+    pub fn channel_layout(self) -> Result<ChannelLayout, SoundError> {
+        ChannelLayout::from_mask(self.channels, self.channel_mask).map_err(|_| {
+            if self.channel_mask.is_none() && !matches!(self.channels, 1 | 2) {
+                SoundError::UnsupportedChannels {
+                    channels: self.channels,
+                }
+            } else {
+                SoundError::UnsupportedChannelLayout {
+                    channels: self.channels,
+                    channel_mask: self.channel_mask,
+                }
+            }
+        })
+    }
+
     fn validate(self) -> Result<Self, SoundError> {
         if self.sample_rate == 0 {
             return Err(SoundError::InvalidConfig("sample_rate must be nonzero"));
         }
-        if !matches!(self.channels, 1 | 2) {
-            return Err(SoundError::UnsupportedChannels {
-                channels: self.channels,
-            });
-        }
+        self.channel_layout()?;
         if self.max_output_frames == 0 {
             return Err(SoundError::InvalidConfig(
                 "max_output_frames must be nonzero",
@@ -449,46 +522,28 @@ impl MixReport {
     ///
     /// # Errors
     /// [`SoundError::UnsupportedOutputFormat`] for formats other than s16/f32,
-    /// or [`SoundError::DitherOnFloatOutput`] when dither is requested for f32.
+    /// [`SoundError::DitherOnFloatOutput`] when dither is requested for f32,
+    /// or [`SoundError::Wav`] when the artifact exceeds native WAV limits.
     pub fn wav_bytes(
         &self,
         format: SampleFormat,
         dither: DitherPolicy,
     ) -> Result<Vec<u8>, SoundError> {
         validate_audio(&self.audio)?;
-        if !matches!(self.audio.channels, 1 | 2) {
-            return Err(SoundError::UnsupportedChannels {
-                channels: self.audio.channels,
-            });
-        }
         match (format, dither) {
-            (SampleFormat::F32, DitherPolicy::None) => Ok(encode_wav(
-                self.audio.channels,
-                self.audio.sample_rate,
-                format,
-                &self.audio.samples,
-            )),
+            (SampleFormat::F32 | SampleFormat::S16, DitherPolicy::None) => {
+                encode_wav_with_layout(&self.audio, format).map_err(SoundError::Wav)
+            }
             (SampleFormat::F32, DitherPolicy::Tpdf { .. }) => Err(SoundError::DitherOnFloatOutput),
-            (SampleFormat::S16, DitherPolicy::None) => Ok(encode_wav(
-                self.audio.channels,
-                self.audio.sample_rate,
-                format,
-                &self.audio.samples,
-            )),
             (SampleFormat::S16, DitherPolicy::Tpdf { seed }) => {
-                let mut reduced = self.audio.samples.clone();
-                for (index, sample) in reduced.iter_mut().enumerate() {
+                let mut reduced = self.audio.clone();
+                for (index, sample) in reduced.samples.iter_mut().enumerate() {
                     let counter =
                         u64::try_from(index).map_err(|_| SoundError::SampleCountOverflow)?;
                     let noise = tpdf(seed, counter) * S16_STEP;
                     *sample = (f64::from(*sample) + noise).clamp(-1.0, 1.0) as f32;
                 }
-                Ok(encode_wav(
-                    self.audio.channels,
-                    self.audio.sample_rate,
-                    format,
-                    &reduced,
-                ))
+                encode_wav_with_layout(&reduced, format).map_err(SoundError::Wav)
             }
             (format, _) => Err(SoundError::UnsupportedOutputFormat { format }),
         }
@@ -605,7 +660,7 @@ impl SoundMixer {
             cue.fps,
             cue.time_offset,
         )?;
-        let mapped = map_channels(&cue.audio, self.config.channels)?;
+        let mapped = map_channels(&cue.audio, self.config.channel_layout()?)?;
         let samples = if cue.audio.sample_rate == self.config.sample_rate {
             mapped
         } else {
@@ -780,7 +835,7 @@ impl SoundMixer {
         Ok(MixReport {
             audio: WavAudio {
                 channels: self.config.channels,
-                channel_mask: None,
+                channel_mask: self.config.channel_mask,
                 sample_rate: self.config.sample_rate,
                 format: SampleFormat::F32,
                 samples,
@@ -877,7 +932,7 @@ fn db_amplitude_optional(
     Ok(Some(amplitude))
 }
 
-fn map_channels(audio: &WavAudio, output_channels: u16) -> Result<Vec<f64>, SoundError> {
+fn map_channels(audio: &WavAudio, output_layout: ChannelLayout) -> Result<Vec<f64>, SoundError> {
     let layout = audio
         .channel_layout()
         .map_err(|_| SoundError::UnsupportedChannelLayout {
@@ -885,16 +940,17 @@ fn map_channels(audio: &WavAudio, output_channels: u16) -> Result<Vec<f64>, Soun
             channel_mask: audio.channel_mask,
         })?;
     let input_channels = usize::from(audio.channels);
-    let output_channels = usize::from(output_channels);
+    let output_channels = usize::from(output_layout.channels());
     let frames = audio.samples.len() / input_channels;
     let capacity = frames
         .checked_mul(output_channels)
         .ok_or(SoundError::SampleCountOverflow)?;
     let mut mapped = Vec::with_capacity(capacity);
+    if layout == output_layout {
+        mapped.extend(audio.samples.iter().map(|&sample| f64::from(sample)));
+        return Ok(mapped);
+    }
     match (input_channels, output_channels) {
-        (1, 1) | (2, 2) => {
-            mapped.extend(audio.samples.iter().map(|&sample| f64::from(sample)));
-        }
         (1, 2) => {
             for &sample in &audio.samples {
                 let sample = f64::from(sample);
@@ -942,13 +998,95 @@ fn map_channels(audio: &WavAudio, output_channels: u16) -> Result<Vec<f64>, Soun
             }
         }
         _ => {
-            return Err(SoundError::UnsupportedChannels {
-                channels: u16::try_from(output_channels)
-                    .map_err(|_| SoundError::SampleCountOverflow)?,
-            });
+            let target_mask = output_layout.mask();
+            let targets: Vec<_> = SPEAKERS
+                .into_iter()
+                .filter(|speaker| target_mask & speaker != 0)
+                .collect();
+            let mut weights = [[0.0_f64; MAX_CHANNELS]; MAX_CHANNELS];
+            for (source_index, source_speaker) in SPEAKERS
+                .into_iter()
+                .filter(|speaker| layout.mask() & speaker != 0)
+                .enumerate()
+            {
+                let routes = if layout == ChannelLayout::Mono && target_mask & FRONT_CENTER == 0 {
+                    [(FRONT_LEFT, 1.0), (FRONT_RIGHT, 1.0)]
+                } else {
+                    surround_routes(source_speaker, target_mask)
+                };
+                for (target_index, &target_speaker) in targets.iter().enumerate() {
+                    for (speaker, weight) in routes {
+                        if speaker == target_speaker {
+                            weights[source_index][target_index] = weight;
+                        }
+                    }
+                }
+            }
+            // Source-speaker order fixes each reduction before resampling.
+            // Neither channel routing nor a narrower target normalizes gain.
+            for frame in audio.samples.chunks_exact(input_channels) {
+                let mut output = [0.0_f64; MAX_CHANNELS];
+                for (source_index, &sample) in frame.iter().enumerate() {
+                    for (target_index, mixed) in output[..output_channels].iter_mut().enumerate() {
+                        *mixed += f64::from(sample) * weights[source_index][target_index];
+                    }
+                }
+                mapped.extend_from_slice(&output[..output_channels]);
+            }
         }
     }
     Ok(mapped)
+}
+
+fn surround_routes(source: u32, target_mask: u32) -> [(u32, f64); 2] {
+    let single = |speaker, weight| [(speaker, weight), (0, 0.0)];
+    if target_mask & source != 0 {
+        return single(source, 1.0);
+    }
+    let k = std::f64::consts::FRAC_1_SQRT_2;
+    match source {
+        FRONT_CENTER => [(FRONT_LEFT, k), (FRONT_RIGHT, k)],
+        BACK_LEFT | BACK_RIGHT => {
+            let (side, front) = if source == BACK_LEFT {
+                (SIDE_LEFT, FRONT_LEFT)
+            } else {
+                (SIDE_RIGHT, FRONT_RIGHT)
+            };
+            if target_mask & BACK_CENTER != 0 {
+                single(BACK_CENTER, k)
+            } else if target_mask & side != 0 {
+                single(side, 1.0)
+            } else {
+                single(front, k)
+            }
+        }
+        SIDE_LEFT | SIDE_RIGHT => {
+            let (back, front) = if source == SIDE_LEFT {
+                (BACK_LEFT, FRONT_LEFT)
+            } else {
+                (BACK_RIGHT, FRONT_RIGHT)
+            };
+            if target_mask & back != 0 {
+                single(back, 1.0)
+            } else if target_mask & BACK_CENTER != 0 {
+                single(BACK_CENTER, k)
+            } else {
+                single(front, k)
+            }
+        }
+        BACK_CENTER => {
+            if target_mask & BACK_LEFT != 0 {
+                [(BACK_LEFT, k), (BACK_RIGHT, k)]
+            } else if target_mask & SIDE_LEFT != 0 {
+                [(SIDE_LEFT, k), (SIDE_RIGHT, k)]
+            } else {
+                [(FRONT_LEFT, 0.5), (FRONT_RIGHT, 0.5)]
+            }
+        }
+        // Supported targets always have both fronts. An absent LFE stays
+        // absent rather than injecting unfiltered bass into another speaker.
+        _ => single(0, 0.0),
+    }
 }
 
 fn resample(
@@ -980,7 +1118,7 @@ fn resample(
         let weights = phases
             .as_ref()
             .map(|phases| &phases[output_frame % phases.len()]);
-        let mut sums = [0.0_f64; 2];
+        let mut sums = [0.0_f64; MAX_CHANNELS];
         let mut weight_sum = 0.0_f64;
         for (tap, delta) in ((-RESAMPLER_RADIUS + 1)..=RESAMPLER_RADIUS).enumerate() {
             let source_frame = base + delta;
@@ -1434,7 +1572,15 @@ mod tests {
         MixerConfig {
             sample_rate,
             channels,
+            channel_mask: None,
             max_output_frames: 100_000,
+        }
+    }
+
+    fn layout_audio(sample_rate: u32, layout: ChannelLayout, samples: &[f32]) -> WavAudio {
+        WavAudio {
+            channel_mask: Some(layout.mask()),
+            ..audio(sample_rate, layout.channels(), SampleFormat::F32, samples)
         }
     }
 
@@ -1449,6 +1595,300 @@ mod tests {
         assert_eq!(MixKernel::Scalar.lanes(), 1);
         assert_eq!(MixKernel::Compiled.name(), COMPILED_MIX_TIER.name());
         assert_eq!(MixKernel::Compiled.lanes(), COMPILED_MIX_LANES);
+    }
+
+    #[test]
+    fn every_explicit_layout_keeps_labeled_speakers_through_native_wav_output() {
+        for layout in [
+            ChannelLayout::Mono,
+            ChannelLayout::Stereo,
+            ChannelLayout::StereoWithLfe,
+            ChannelLayout::Surround3,
+            ChannelLayout::Quad,
+            ChannelLayout::Surround4,
+            ChannelLayout::Surround5,
+            ChannelLayout::Surround5Side,
+            ChannelLayout::Surround5Point1,
+            ChannelLayout::Surround5Point1Side,
+            ChannelLayout::Surround6Point1,
+            ChannelLayout::Surround7Point1,
+        ] {
+            let channels = usize::from(layout.channels());
+            // One distinct, exactly s16-representable impulse per speaker.
+            let mut samples = vec![0.0; channels * channels];
+            for speaker in 0..channels {
+                samples[speaker * channels + speaker] = 0.25 + speaker as f32 / 32.0;
+            }
+            let selected = config(48_000, 2).with_channel_layout(layout);
+            assert_eq!(selected.channel_layout().unwrap(), layout);
+            let mut mixer = SoundMixer::new(selected).unwrap();
+            mixer
+                .add(SoundCue::new(layout_audio(48_000, layout, &samples), 0, 30))
+                .unwrap();
+            let report = mixer.mix(4).unwrap();
+            assert_eq!(report.audio.samples, samples, "{layout:?}");
+            assert_eq!(report.audio.channel_mask, Some(layout.mask()));
+            assert_eq!(report.clipped_samples, 0);
+            for format in [SampleFormat::S16, SampleFormat::F32] {
+                let wav = report.wav_bytes(format, DitherPolicy::None).unwrap();
+                assert_eq!(&wav[20..22], &0xfffe_u16.to_le_bytes());
+                let decoded =
+                    fmn_codec::decode_wav(&wav, &fmn_codec::WavLimits::default()).unwrap();
+                assert_eq!(decoded.channel_mask, Some(layout.mask()));
+                assert_eq!(decoded.channel_layout().unwrap(), layout);
+                assert_eq!(decoded.samples, samples, "{layout:?}, {format:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_outputs_keep_their_original_wav_headers_and_samples() {
+        for channels in [1, 2] {
+            let mut mixer = SoundMixer::new(config(48_000, channels)).unwrap();
+            mixer
+                .add(SoundCue::new(
+                    audio(48_000, 2, SampleFormat::F32, &[0.25, -0.5, 0.75, 0.125]),
+                    0,
+                    30,
+                ))
+                .unwrap();
+            let report = mixer.mix(1).unwrap();
+            assert_eq!(report.audio.channel_mask, None);
+            for format in [SampleFormat::S16, SampleFormat::F32] {
+                assert_eq!(
+                    report.wav_bytes(format, DitherPolicy::None).unwrap(),
+                    fmn_codec::encode_wav(channels, 48_000, format, &report.audio.samples)
+                );
+            }
+        }
+        for (channels, mask) in [(2, 0x003f), (6, 0), (6, 0x0003), (8, 0x8000_003f)] {
+            assert!(matches!(
+                SoundMixer::new(MixerConfig {
+                    channel_mask: Some(mask),
+                    ..config(48_000, channels)
+                }),
+                Err(SoundError::UnsupportedChannelLayout { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn unspecified_mono_stereo_masks_and_wav_rate_overflow_follow_codec_policy() {
+        for channels in [1, 2] {
+            let mixer = SoundMixer::new(MixerConfig {
+                channel_mask: Some(0),
+                ..config(48_000, channels)
+            })
+            .unwrap();
+            // An empty mix still retains the requested extensible envelope.
+            // WAVE's zero mask means unspecified speakers and decodes as None.
+            let report = mixer.mix(1).unwrap();
+            assert_eq!(report.audio.channel_mask, Some(0));
+            let wav = report
+                .wav_bytes(SampleFormat::S16, DitherPolicy::None)
+                .unwrap();
+            assert_eq!(wav.len(), 68);
+            let decoded = fmn_codec::decode_wav(&wav, &fmn_codec::WavLimits::default()).unwrap();
+            assert_eq!(decoded.channels, channels);
+            assert_eq!(decoded.channel_mask, None);
+        }
+        for selected in [
+            config(u32::MAX, 2),
+            config(u32::MAX, 2).with_channel_layout(ChannelLayout::Surround7Point1),
+        ] {
+            let report = SoundMixer::new(selected).unwrap().mix(1).unwrap();
+            for (format, dither) in [
+                (SampleFormat::F32, DitherPolicy::None),
+                (SampleFormat::S16, DitherPolicy::Tpdf { seed: 17 }),
+            ] {
+                assert_eq!(
+                    report.wav_bytes(format, dither),
+                    Err(SoundError::Wav(WavError::BadFmt("byte rate overflow")))
+                );
+            }
+        }
+    }
+
+    fn assert_speaker_routes(source: ChannelLayout, target: ChannelLayout, expected: &[&[f64]]) {
+        let channels = usize::from(source.channels());
+        let mut impulses = vec![0.0; channels * channels];
+        for speaker in 0..channels {
+            impulses[speaker * channels + speaker] = 1.0;
+        }
+        let actual = map_channels(&layout_audio(48_000, source, &impulses), target).unwrap();
+        let expected: Vec<_> = expected
+            .iter()
+            .flat_map(|row| row.iter().copied())
+            .collect();
+        assert_eq!(actual, expected, "{source:?} -> {target:?}");
+    }
+
+    #[test]
+    fn surround_remapping_preserves_lfe_and_distinguishes_back_from_side() {
+        use ChannelLayout::{
+            Surround5Point1, Surround5Point1Side, Surround6Point1, Surround7Point1,
+        };
+        let k = std::f64::consts::FRAC_1_SQRT_2;
+        assert_speaker_routes(
+            Surround7Point1,
+            Surround6Point1,
+            &[
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], // FL -> FL
+                &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], // FR -> FR
+                &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0], // FC -> FC
+                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0], // LFE -> LFE
+                &[0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0],   // BL -> BC
+                &[0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0],   // BR -> BC
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0], // SL -> SL
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0], // SR -> SR
+            ],
+        );
+        assert_speaker_routes(
+            Surround6Point1,
+            Surround7Point1,
+            &[
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, k, k, 0.0, 0.0], // BC -> BL/BR
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+        for (source, target) in [
+            (Surround5Point1, Surround5Point1Side),
+            (Surround5Point1Side, Surround5Point1),
+        ] {
+            // The back/side substitution preserves each corresponding channel,
+            // including the LFE at index three, without extra attenuation.
+            let samples = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75];
+            assert_eq!(
+                map_channels(&layout_audio(48_000, source, &samples), target).unwrap(),
+                samples.map(f64::from)
+            );
+        }
+        assert_speaker_routes(
+            Surround7Point1,
+            Surround5Point1Side,
+            &[
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 1.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+                &[0.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                &[0.0, 0.0, 0.0, 0.0, 0.0, 1.0],
+            ],
+        );
+    }
+
+    #[test]
+    fn mono_stereo_and_missing_speakers_have_explicit_surround_routes() {
+        let k = std::f64::consts::FRAC_1_SQRT_2;
+        assert_speaker_routes(
+            ChannelLayout::Mono,
+            ChannelLayout::Surround5Point1,
+            &[&[0.0, 0.0, 1.0, 0.0, 0.0, 0.0]],
+        );
+        assert_speaker_routes(
+            ChannelLayout::Mono,
+            ChannelLayout::Quad,
+            &[&[1.0, 1.0, 0.0, 0.0]],
+        );
+        assert_speaker_routes(
+            ChannelLayout::Stereo,
+            ChannelLayout::Surround5Point1,
+            &[
+                &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+            ],
+        );
+        assert_speaker_routes(
+            ChannelLayout::Surround7Point1,
+            ChannelLayout::Surround3,
+            &[
+                &[1.0, 0.0, 0.0],
+                &[0.0, 1.0, 0.0],
+                &[0.0, 0.0, 1.0],
+                &[0.0, 0.0, 0.0], // target has no LFE
+                &[k, 0.0, 0.0],
+                &[0.0, k, 0.0],
+                &[k, 0.0, 0.0],
+                &[0.0, k, 0.0],
+            ],
+        );
+        assert_speaker_routes(
+            ChannelLayout::Surround4,
+            ChannelLayout::StereoWithLfe,
+            &[
+                &[1.0, 0.0, 0.0],
+                &[0.0, 1.0, 0.0],
+                &[k, k, 0.0],
+                &[0.5, 0.5, 0.0], // back center; no synthesized LFE
+            ],
+        );
+        assert_speaker_routes(
+            ChannelLayout::Surround4,
+            ChannelLayout::Surround5Side,
+            &[
+                &[1.0, 0.0, 0.0, 0.0, 0.0],
+                &[0.0, 1.0, 0.0, 0.0, 0.0],
+                &[0.0, 0.0, 1.0, 0.0, 0.0],
+                &[0.0, 0.0, 0.0, k, k],
+            ],
+        );
+    }
+
+    #[test]
+    fn surround_resampling_matches_independent_mono_oracles_without_crosstalk() {
+        for (input_rate, output_rate) in [(44_100, 48_000), (48_000, 16_000)] {
+            let input: Vec<f64> = (0..521 * 8)
+                .map(|index| ((index * 73 % 257) as f64 - 128.0) / 512.0)
+                .collect();
+            let actual = resample(&input, 8, input_rate, output_rate).unwrap();
+            for channel in 0..8 {
+                let mono: Vec<_> = input.chunks_exact(8).map(|frame| frame[channel]).collect();
+                let expected = resample_direct_oracle(&mono, 1, input_rate, output_rate);
+                assert_eq!(actual.len(), expected.len() * 8);
+                for (frame, &sample) in expected.iter().enumerate() {
+                    assert_eq!(actual[frame * 8 + channel].to_bits(), sample.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn surround_wav_dither_and_overlaps_are_identical_across_kernels_and_threads() {
+        let layout = ChannelLayout::Surround7Point1;
+        let samples: Vec<_> = (0..521 * 8)
+            .map(|index| ((index * 73 % 257) as f32 - 128.0) / 512.0)
+            .collect();
+        let mut mixer = SoundMixer::new(config(48_000, 2).with_channel_layout(layout)).unwrap();
+        for index in -1..=2 {
+            let mut cue = SoundCue::new(layout_audio(44_100, layout, &samples), index, 480);
+            cue.gain = Some(3.0);
+            cue.gain_to_background = Some(-1.5);
+            mixer.add(cue).unwrap();
+        }
+        let reference = mixer.mix_with_kernel(1, MixKernel::Scalar).unwrap();
+        for &kernel in MixKernel::ALL {
+            for threads in [1, 4, 16] {
+                let actual = mixer.mix_with_kernel(threads, kernel).unwrap();
+                assert_eq!(actual.audio, reference.audio);
+                assert_eq!(actual.clipped_samples, reference.clipped_samples);
+                for (format, dither) in [
+                    (SampleFormat::F32, DitherPolicy::None),
+                    (SampleFormat::S16, DitherPolicy::Tpdf { seed: 17 }),
+                ] {
+                    assert_eq!(
+                        actual.wav_bytes(format, dither).unwrap(),
+                        reference.wav_bytes(format, dither).unwrap()
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -1804,7 +2244,11 @@ mod tests {
                 .map(|index| ((index * 73 % 257) as f32 - 128.0) / 512.0)
                 .collect();
             let audio = audio(24_000, input_channels, SampleFormat::F32, &source);
-            let mapped = map_channels(&audio, output_channels).expect("map channels");
+            let mapped = map_channels(
+                &audio,
+                ChannelLayout::from_mask(output_channels, None).expect("mono/stereo"),
+            )
+            .expect("map channels");
             let expected = resample_direct_oracle(&mapped, output_channels, 24_000, 48_000);
             let mut reference = SoundMixer::new(config(48_000, output_channels))
                 .expect("reference")
@@ -2037,6 +2481,7 @@ mod tests {
         let mut mixer = SoundMixer::new(MixerConfig {
             sample_rate: 8,
             channels: 1,
+            channel_mask: None,
             max_output_frames: 4,
         })
         .expect("mixer");
@@ -2060,6 +2505,7 @@ mod tests {
         let mut empty = SoundMixer::new(MixerConfig {
             sample_rate: 8,
             channels: 1,
+            channel_mask: None,
             max_output_frames: 4,
         })
         .expect("mixer");
@@ -2071,6 +2517,7 @@ mod tests {
         let mut bounded = SoundMixer::new(MixerConfig {
             sample_rate: u32::MAX,
             channels: 1,
+            channel_mask: None,
             max_output_frames: 4,
         })
         .expect("mixer");

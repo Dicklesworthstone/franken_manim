@@ -610,6 +610,7 @@ fn layout_audio(layout: ChannelLayout, samples: Vec<f32>) -> WavAudio {
 fn layout_mixer(channels: u16) -> SoundMixer {
     SoundMixer::new(MixerConfig {
         channels,
+        channel_mask: None,
         sample_rate: 8_000,
         max_output_frames: 128,
     })

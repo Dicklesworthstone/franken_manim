@@ -5943,6 +5943,7 @@ fn publish_scene_soundtrack(
     let config = fmn_output::MixerConfig {
         sample_rate: SOUNDTRACK_SAMPLE_RATE,
         channels: SOUNDTRACK_CHANNELS,
+        channel_mask: None,
         // Bound mixed storage using the actual representation and the RIFF
         // envelope, before source preparation or timeline allocation.
         max_output_frames: output_frames.max(1),

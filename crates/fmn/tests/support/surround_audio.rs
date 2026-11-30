@@ -8,7 +8,7 @@ use fmn::exporting::BundleExportOptions;
 use fmn::exporting::soundtrack::{BundleSoundtrackOptions, export_bundle_with_soundtrack_bytes};
 use fmn::rendering::RenderError;
 use fmn::{SceneConstruct, SoundtrackRenderOptions, Stage, render_soundtrack_with_fs};
-use fmn_codec::{SampleFormat, WavLimits, decode_wav, encode_wav};
+use fmn_codec::{ChannelLayout, SampleFormat, WavLimits, decode_wav, encode_wav};
 use fmn_config::config::DeterminismMode;
 use fmn_hash::sha256;
 use fmn_output::MixerConfig;
@@ -127,6 +127,7 @@ fn options(path: &str, channels: u16, workers: usize) -> Result<SoundtrackRender
     options.mixer = MixerConfig {
         sample_rate: 32,
         channels,
+        channel_mask: None,
         max_output_frames: 8,
     };
     options.threads = NonZeroUsize::new(workers).ok_or("zero workers")?;
@@ -260,6 +261,90 @@ pub fn verify_wav() -> Result<WavVerification, String> {
     })
 }
 
+/// Surround output preserves each named speaker, including LFE, through the
+/// public scene path. The expected WAV is built independently of the mixer and
+/// native encoder: two coincident 1/8-scale impulses become 1/4-scale impulses.
+pub fn verify_output_wav() -> Result<WavVerification, String> {
+    let fs = Arc::new(VirtualFs::new());
+    let mut renders = 0;
+    let mut refusals = 0;
+    let mut artifact = None;
+    for layout in [
+        ChannelLayout::Surround5Point1,
+        ChannelLayout::Surround5Point1Side,
+        ChannelLayout::Surround7Point1,
+    ] {
+        let channels = layout.channels();
+        let mask = layout.mask();
+        let mut expected = fixture(channels, Some(mask));
+        for sample in expected[68..].chunks_exact_mut(2) {
+            let value = i16::from_le_bytes([sample[0], sample[1]]) * 2;
+            sample.copy_from_slice(&value.to_le_bytes());
+        }
+        for in_memory in [false, true] {
+            let (source, source_bytes) = source(fs.as_ref(), channels, mask, in_memory)?;
+            for workers in [1, 4, 16] {
+                let path = format!("/surround-output-{mask:x}-{in_memory}-{workers}.wav");
+                let mut request = options(&path, channels, workers)?;
+                request.mixer = request.mixer.with_channel_layout(layout);
+                request.max_output_bytes = expected.len() as u64;
+                request.preparation.max_cues = 2;
+                request.preparation.max_source_bytes = source_bytes.len();
+                request.preparation.max_decoded_samples = 8 * usize::from(channels);
+                request.preparation.max_prepared_samples = 16 * usize::from(channels);
+                let report =
+                    render_soundtrack_with_fs(&mut TwoCues(source.clone()), request, fs.clone())
+                        .map_err(|error| format!("surround output {path}: {error}"))?;
+                let wav = fs
+                    .read(Path::new(&path))
+                    .map_err(|error| error.to_string())?;
+                if wav != expected
+                    || report.artifact.digest != sha256(&expected)
+                    || report.artifact.sample_frames != 8
+                    || report.artifact.cues_mixed != 2
+                    || report.artifact.clipped_samples != 0
+                    || report.sample_rate != 32
+                    || report.channels != channels
+                    || report.channel_mask != Some(mask)
+                    || report.scene.time.frames() != 2
+                    || report.inputs.len() != 2
+                    || report.inputs[0].report.source_digest != sha256(&source_bytes)
+                    || !report.audio_decodes.is_empty()
+                {
+                    return Err(format!(
+                        "surround output lost speaker PCM or receipt: {path}"
+                    ));
+                }
+                renders += 1;
+                artifact = Some(wav);
+            }
+        }
+        // The extensible header consumes 24 more bytes than a conventional
+        // WAV. A one-byte-short limit must fail without publishing anything.
+        let (source, _) = source(fs.as_ref(), channels, mask, false)?;
+        let path = format!("/surround-budget-{mask:x}.wav");
+        let mut request = options(&path, channels, 4)?;
+        request.mixer = request.mixer.with_channel_layout(layout);
+        request.max_output_bytes = expected.len() as u64 - 1;
+        let result = render_soundtrack_with_fs(&mut TwoCues(source), request, fs.clone());
+        if !matches!(
+            result,
+            Err(RenderError::Sound(
+                fmn_output::SoundError::OutputTooLong { .. }
+            ))
+        ) || fs.exists(Path::new(&path))
+        {
+            return Err("surround output exceeded its exact WAV artifact budget".into());
+        }
+        refusals += 1;
+    }
+    Ok(WavVerification {
+        renders,
+        refusals,
+        wav: artifact.ok_or("no surround output was rendered")?,
+    })
+}
+
 /// Portable recordings must carry the resulting stereo PCM, so they remain
 /// audible without reopening the original multichannel source.
 pub fn verify_bundle() -> Result<u64, String> {
@@ -276,6 +361,7 @@ pub fn verify_bundle() -> Result<u64, String> {
                 mixer: MixerConfig {
                     sample_rate: 32,
                     channels: 2,
+                    channel_mask: None,
                     max_output_frames: 8,
                 },
                 workers: 4,

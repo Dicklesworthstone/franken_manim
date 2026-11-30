@@ -77,7 +77,46 @@ channel_mask=0x3f)` admits interleaved front-left, front-right, front-center,
 LFE, back-left, and back-right samples. The mask is an integer speaker-bit
 mask, not a channel count. Omit it for conventional mono/stereo; multichannel
 samples without a supported mask are refused before the sample sequence is
-read. Output remains mono/stereo.
+read. Default output remains stereo; native callers can select explicit output
+speakers as described below.
+
+## Explicit surround output
+
+`MixerConfig::with_channel_layout` selects both the output channel count and
+its explicit speaker mask. `SoundtrackRenderOptions::mixer` exposes the same
+configuration through the public native WAV render path. All layouts listed
+above are supported; a multichannel count alone is not a layout.
+
+Matching speakers retain unity gain, including LFE. Mono input goes to front
+center when the output has one, otherwise equally to both front speakers at
+unity. Stereo input stays on front left/right, and additional speakers begin
+silent. For a source speaker absent from the target, routing is:
+
+| Missing source speaker | Destination, in priority order |
+| --- | --- |
+| Front center | Both fronts at `1 / sqrt(2)` |
+| Back left/right | Back center at `1 / sqrt(2)`; otherwise the same-side side speaker at unity; otherwise the same-side front at `1 / sqrt(2)` |
+| Side left/right | The same-side back speaker at unity; otherwise back center at `1 / sqrt(2)`; otherwise the same-side front at `1 / sqrt(2)` |
+| Back center | Both back speakers at `1 / sqrt(2)`; otherwise both side speakers at `1 / sqrt(2)`; otherwise both fronts at 0.5 |
+| LFE | Omitted when the output has no LFE; never folded into other speakers |
+
+This preserves the existing mono/stereo downmix arithmetic above. It does not
+synthesize bass, apply crossover filtering, normalize intermediate gain, or
+change final clipping. Input-speaker order fixes every sum before resampling,
+and the resampler processes each output speaker independently.
+
+Explicit output masks survive empty mixes, soundtrack windows, integer or
+floating-point WAV encoding, and seeded TPDF reduction. Native publication
+accounts for the 68-byte extensible header before allocating or encoding the
+artifact. The default implicit mono/stereo output retains its 44-byte header
+and existing bytes. `SoundtrackRenderReport::channel_mask` records the actual
+published layout.
+
+The FMTL soundtrack envelope currently represents mono/stereo PCM without a
+speaker mask. Bundle export therefore refuses a surround output configuration
+before scene execution and names native WAV output as the alternative.
+Surround sources can still be downmixed into a portable mono/stereo recording.
+
 
 ## What stayed familiar
 

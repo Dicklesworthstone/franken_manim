@@ -792,6 +792,7 @@ impl BundleAudioCapture {
         let config = MixerConfig {
             sample_rate: options.sample_rate,
             channels: options.channels,
+            channel_mask: None,
             max_output_frames: (remaining_bytes.min(options.max_bytes)
                 / 4
                 / usize::from(options.channels)) as u64,

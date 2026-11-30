@@ -2013,6 +2013,7 @@ impl FfmpegSink {
                 SampleFormat::S16,
                 DitherPolicy::None,
                 mix.audio.samples.len(),
+                mix.audio.channel_mask.is_some(),
                 self.config.job_limits.max_artifact_bytes,
             )?;
             let wav = mix
@@ -2165,6 +2166,7 @@ fn publish_wav_with_policy(
         config.format,
         config.dither,
         mix.audio.samples.len(),
+        mix.audio.channel_mask.is_some(),
         config.max_artifact_bytes,
     )?;
     let _span = config
@@ -2565,6 +2567,7 @@ fn preflight_wav_artifact(
     format: SampleFormat,
     dither: DitherPolicy,
     sample_count: usize,
+    explicit_layout: bool,
     max_artifact_bytes: u64,
 ) -> Result<(), SinkAdapterError> {
     let bytes_per_sample = match (format, dither) {
@@ -2582,16 +2585,21 @@ fn preflight_wav_artifact(
             codec: "WAV",
             detail: "encoded sample data exceeds the RIFF size domain".to_string(),
         })?;
-    if data_bytes > u64::from(u32::MAX) - 36 {
+    // Explicit speaker layouts use WAVE_FORMAT_EXTENSIBLE. Account for its
+    // extra 24 bytes before encoding, including at the RIFF size boundary.
+    let header_bytes = if explicit_layout { 68 } else { 44 };
+    if data_bytes > u64::from(u32::MAX) - (header_bytes - 8) {
         return Err(SinkAdapterError::Codec {
             codec: "WAV",
             detail: "encoded sample data exceeds the RIFF size domain".to_string(),
         });
     }
-    let artifact_bytes = data_bytes.checked_add(44).ok_or(SinkAdapterError::Codec {
-        codec: "WAV",
-        detail: "encoded artifact size overflowed".to_string(),
-    })?;
+    let artifact_bytes = data_bytes
+        .checked_add(header_bytes)
+        .ok_or(SinkAdapterError::Codec {
+            codec: "WAV",
+            detail: "encoded artifact size overflowed".to_string(),
+        })?;
     enforce_artifact_limit(artifact_bytes, max_artifact_bytes)
 }
 

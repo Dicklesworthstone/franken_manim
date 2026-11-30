@@ -1419,6 +1419,44 @@ fn wav_publication_is_native_atomic_and_preflight_bounded() {
     ));
     assert_eq!(fs.read(&destination).expect("old WAV"), b"old-wav");
 }
+
+#[test]
+fn wav_publication_accounts_for_explicit_speaker_layouts_before_encoding() {
+    for (channels, mask) in [(2, 0x3), (6, 0x3f), (8, 0x63f)] {
+        for format in [SampleFormat::S16, SampleFormat::F32] {
+            let fs = VirtualFs::new();
+            let destination = PathBuf::from("/surround.wav");
+            let mut mix = mix_report();
+            mix.audio.channels = channels;
+            mix.audio.channel_mask = Some(mask);
+            mix.audio.samples = vec![0.25; usize::from(channels) * 2];
+            let sample_bytes = if format == SampleFormat::S16 { 2 } else { 4 };
+            let size = 68 + u64::from(channels) * 2 * sample_bytes;
+            let mut config = WavPublicationConfig {
+                destination: destination.clone(),
+                format,
+                dither: DitherPolicy::None,
+                max_artifact_bytes: size - 1,
+                profile: None,
+            };
+            fs.insert(&destination, b"previous".to_vec());
+            assert!(matches!(
+                publish_wav(&fs, &config, &mix),
+                Err(SinkAdapterError::ArtifactBytesExceeded { attempted, max })
+                    if attempted == size && max == size - 1
+            ));
+            assert_eq!(fs.read(&destination).unwrap(), b"previous");
+            config.max_artifact_bytes = size;
+            let report = publish_wav(&fs, &config, &mix).unwrap();
+            assert_eq!(report.bytes, size);
+            let decoded =
+                decode_wav(&fs.read(&destination).unwrap(), &WavLimits::default()).unwrap();
+            assert_eq!(decoded.channels, channels);
+            assert_eq!(decoded.channel_mask, Some(mask));
+            assert_eq!(decoded.samples, mix.audio.samples);
+        }
+    }
+}
 #[test]
 fn svg_publication_is_native_atomic_and_preflight_bounded() {
     let fs = VirtualFs::new();

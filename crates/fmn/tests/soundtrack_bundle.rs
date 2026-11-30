@@ -70,6 +70,7 @@ fn audio(workers: usize, rate: u32) -> BundleSoundtrackOptions {
         mixer: MixerConfig {
             sample_rate: rate,
             channels: 2,
+            channel_mask: None,
             max_output_frames: 100_000,
         },
         workers,
@@ -265,6 +266,12 @@ fn no_cues_preserve_legacy_bytes_and_bad_configuration_precedes_scene_execution(
                 max_cues: 0,
                 ..Default::default()
             },
+            ..audio(1, 8)
+        },
+        BundleSoundtrackOptions {
+            mixer: audio(1, 8)
+                .mixer
+                .with_channel_layout(fmn_codec::ChannelLayout::Surround5Point1),
             ..audio(1, 8)
         },
     ] {

@@ -310,7 +310,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-Native WAV sources may also carry an explicit speaker layout: use `channel_mask: Some(ChannelLayout::Surround5Point1.mask())` for interleaved 5.1 PCM, or preserve the mask by admitting WAV bytes through `SoundData::from_wav_bytes`. The native mixer accepts the documented 2.1 through 7.1 layouts and deterministically downmixes them to mono or stereo; unlabelled multichannel sources return a typed layout error. The exact matrix and LFE policy are documented in [BN-14](docs/behavior_notes/BN-14-sample-exact-sound.md).
+Native WAV sources may also carry an explicit speaker layout: use `channel_mask: Some(ChannelLayout::Surround5Point1.mask())` for interleaved 5.1 PCM, or preserve the mask by admitting WAV bytes through `SoundData::from_wav_bytes`. The native mixer accepts the documented 2.1 through 7.1 layouts. Its default stereo output uses a deterministic downmix; select an explicit native output layout to retain surround speakers:
+
+```rust,no_run
+# use fmn::prelude::*;
+# fn main() -> Result<(), Box<dyn std::error::Error>> {
+let mut audio = SoundtrackRenderOptions::new("media/surround.wav")?;
+audio.mixer = audio.mixer.with_channel_layout(ChannelLayout::Surround5Point1Side);
+# Ok(())
+# }
+```
+
+The mixer retains matching speakers, including LFE, and writes the selected mask in a native extensible WAV header. The report exposes the actual `channel_mask`; exact artifact budgets include the larger header. Unlabelled multichannel audio and mismatched masks return typed layout errors. The exact matrix and LFE policy are documented in [BN-14](docs/behavior_notes/BN-14-sample-exact-sound.md). Portable FMTL recordings currently support mono/stereo output and refuse a surround output request before scene execution.
 
 ### Live complex numbers and formulas (Rust)
 

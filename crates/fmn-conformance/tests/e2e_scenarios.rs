@@ -4310,17 +4310,23 @@ fn native_dotcloud_svg_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError
 /// audio export path, and the portable recording path against independent PCM.
 fn native_surround_soundtrack_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
     let checked = surround_audio::verify_wav().map_err(fail)?;
+    let output = surround_audio::verify_output_wav().map_err(fail)?;
     let bundles = surround_audio::verify_bundle().map_err(fail)?;
     ctx.event(
         LogEvent::new("e2e.render_matrix.native_surround_soundtrack")
             .field("renders", checked.renders)
             .field("refusals", checked.refusals)
+            .field("surround_outputs", output.renders)
+            .field("surround_output_refusals", output.refusals)
             .field("bundles", bundles),
     );
     Ok(RunOutcome::ok()
         .with_artifact("surround-downmix.wav", checked.wav)
+        .with_artifact("surround-preserved.wav", output.wav)
         .with_counter("surround_renders", checked.renders)
         .with_counter("surround_refusals", checked.refusals)
+        .with_counter("surround_output_renders", output.renders)
+        .with_counter("surround_output_refusals", output.refusals)
         .with_counter("surround_bundles", bundles))
 }
 
@@ -8878,6 +8884,7 @@ fn bundle_soundtrack_capabilities_run(ctx: &mut RunCtx) -> Result<RunOutcome, Sc
         mixer: MixerConfig {
             sample_rate: 8,
             channels: 2,
+            channel_mask: None,
             max_output_frames: 32,
         },
         ..BundleSoundtrackOptions::default()
@@ -21532,6 +21539,8 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             Assertion::ExitCode(0),
             counter_eq("surround_renders", 24),
             counter_eq("surround_refusals", 3),
+            counter_eq("surround_output_renders", 18),
+            counter_eq("surround_output_refusals", 3),
             counter_eq("surround_bundles", 4),
         ],
         vec![LogExpect::span_present(
@@ -21539,6 +21548,8 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             vec![
                 FieldPred::u64_eq("renders", 24),
                 FieldPred::u64_eq("refusals", 3),
+                FieldPred::u64_eq("surround_outputs", 18),
+                FieldPred::u64_eq("surround_output_refusals", 3),
                 FieldPred::u64_eq("bundles", 4),
             ],
         )],

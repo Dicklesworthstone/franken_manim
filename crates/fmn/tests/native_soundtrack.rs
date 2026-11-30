@@ -716,3 +716,11 @@ fn surround_sources_reach_the_public_wav_path_with_explicit_layouts() {
     assert_eq!(checked.refusals, 3);
     assert!(!checked.wav.is_empty());
 }
+
+#[test]
+fn surround_output_preserves_speaker_impulses_masks_and_exact_budgets() {
+    let checked = surround_audio::verify_output_wav().unwrap();
+    assert_eq!(checked.renders, 18);
+    assert_eq!(checked.refusals, 3);
+    assert!(!checked.wav.is_empty());
+}

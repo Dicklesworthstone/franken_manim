@@ -20,6 +20,7 @@ fn cue(channels: u16, rate: u32, frame: i64, samples: &[f32]) -> SoundCue {
 fn mixer(channels: u16, rate: u32) -> SoundMixer {
     SoundMixer::new(MixerConfig {
         channels,
+        channel_mask: None,
         sample_rate: rate,
         max_output_frames: 64,
     })

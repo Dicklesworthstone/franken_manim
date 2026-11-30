@@ -53,6 +53,7 @@ fn frame_time_becomes_sample_exact_and_certified_wav_is_thread_invariant() {
     let mut mixer = SoundMixer::new(MixerConfig {
         sample_rate: 48_000,
         channels: 1,
+        channel_mask: None,
         max_output_frames: 48_017,
     })
     .expect("mixer");

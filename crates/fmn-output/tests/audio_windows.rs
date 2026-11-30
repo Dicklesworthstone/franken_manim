@@ -170,6 +170,7 @@ fn unrepresentable_finite_offsets_cannot_wrap_into_the_audible_timeline() {
         };
         let mut mixer = SoundMixer::new(MixerConfig {
             channels: 1,
+            channel_mask: None,
             sample_rate,
             max_output_frames: 16,
         })
@@ -206,6 +207,7 @@ fn signed_sample_boundary_offsets_remain_exact_without_large_allocations() {
     for (frame, offset) in [(-frame, below), (frame, -below)] {
         let mut mixer = SoundMixer::new(MixerConfig {
             channels: 1,
+            channel_mask: None,
             sample_rate: 1,
             max_output_frames: 16,
         })
@@ -217,6 +219,7 @@ fn signed_sample_boundary_offsets_remain_exact_without_large_allocations() {
     }
     let mut mixer = SoundMixer::new(MixerConfig {
         channels: 1,
+        channel_mask: None,
         sample_rate: 1,
         max_output_frames: 16,
     })
@@ -252,6 +255,7 @@ fn representable_offset_rounding_keeps_half_sample_and_subnormal_behavior() {
     ] {
         let mut mixer = SoundMixer::new(MixerConfig {
             channels: 1,
+            channel_mask: None,
             sample_rate: 1,
             max_output_frames: 16,
         })
