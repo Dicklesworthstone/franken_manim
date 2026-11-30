@@ -100,3 +100,36 @@ fn bounds_refuse_before_allocation_and_include_existing_samples() {
     assert!(source.sample_window(2, 1, 7).is_err());
     assert!(source.sample_window(0, 0, 0).is_ok());
 }
+
+#[test]
+fn surround_windows_and_padding_preserve_speakers_bits_and_channel_budgets() {
+    let channels = 6;
+    let samples: Vec<_> = (0..18).map(|i| (i as f32 - 9.0) / 16.0).collect();
+    for mask in [0x003f, 0x060f] {
+        let source =
+            BundleSoundtrack::new_with_layout(11, channels, Some(mask), samples.clone()).unwrap();
+        let window = source.sample_window(1, 4, 4 * 6 * 4).unwrap();
+        assert_eq!(window.channel_mask(), Some(mask));
+        assert_eq!(
+            (
+                window.sample_rate(),
+                window.channels(),
+                window.sample_frames()
+            ),
+            (11, 6, 4)
+        );
+        assert_eq!(&window.samples()[..12], &samples[6..]);
+        assert_eq!(&window.samples()[12..], &[0.0; 12]);
+        assert!(source.sample_window(1, 4, 4 * 6 * 4 - 1).is_err());
+        let retained_ptr = source.samples().as_ptr();
+        let same = source.pad_to(1, samples.len() * 4).unwrap();
+        assert_eq!(same.samples().as_ptr(), retained_ptr);
+        assert_eq!(same.channel_mask(), Some(mask));
+        assert!(same.clone().pad_to(5, 5 * 6 * 4 - 1).is_err());
+        let padded = same.pad_to(5, 5 * 6 * 4).unwrap();
+        assert_eq!(padded.channel_mask(), Some(mask));
+        assert_eq!(padded.sample_frames(), 5);
+        assert_eq!(&padded.samples()[..samples.len()], samples);
+        assert_eq!(&padded.samples()[samples.len()..], &[0.0; 12]);
+    }
+}

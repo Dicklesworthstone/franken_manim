@@ -1,33 +1,43 @@
-//! FMTL/1 minor 2: immutable pictures plus an already mixed native PCM track.
+//! FMTL/1 minors 2 and 4: immutable pictures plus an already mixed native PCM track.
 //!
 //! The nested picture document is verbatim minor 0, 1 or 3, not another audio
 //! envelope. Its existing clock, camera codec and reconstruction law stay intact.
+//! Minor 2 retains the original mono/stereo bytes; minor 4 records explicit
+//! surround speaker identities in WAVE_FORMAT_EXTENSIBLE mask order.
+use fmn_codec::ChannelLayout;
 use fmn_hash::serial::{Limits, Reader, Schema, UnknownPolicy, Writer};
 
-use super::{
-    BundleReadError, COMPACT_TIMELINE_BUNDLE_SCHEMA, DEFAULT_MAX_BUNDLE_BYTES, TimelineBundle,
-    bundle_engine_version,
-};
+use super::{BundleReadError, DEFAULT_MAX_BUNDLE_BYTES, TimelineBundle, bundle_engine_version};
 
-/// One sound-bearing FMTL document, containing one ordinary visual document.
+/// A mono/stereo sound-bearing FMTL document, containing one visual document.
 pub const SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA: Schema = Schema::new(*b"FMTL", 1, 0, 2);
 
-/// A final, normalized mono/stereo Float32 soundtrack beginning at movie time zero.
+/// A sound-bearing FMTL document with explicit surround speaker identities.
+/// The visual document and normalized PCM are unchanged; a speaker mask follows
+/// the channel count. Implicit mono/stereo continues to use minor 2.
+pub const SURROUND_TIMELINE_BUNDLE_SCHEMA: Schema = Schema::new(*b"FMTL", 1, 0, 4);
+
+/// A final, normalized Float32 soundtrack beginning at movie time zero.
 ///
 /// No paths, codecs, source callbacks, gain commands or resampling instructions
 /// survive export. The sample rate is independent of the picture FPS. Samples
-/// are interleaved; a short track ends in silence and a long track retains its
-/// tail. Consumers decide presentation duration explicitly, never by resampling
-/// picture frames. All floats are finite in [-1, 1], and zero is canonical.
+/// are interleaved in increasing speaker-bit order; implicit mono/stereo retain
+/// their conventional center/left-right order. A short track ends in silence
+/// and a long track retains its tail. Consumers decide presentation duration
+/// explicitly, never by resampling picture frames. All floats are finite in
+/// [-1, 1], and zero is canonical.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BundleSoundtrack {
     sample_rate: u32,
     channels: u16,
+    channel_mask: Option<u32>,
     samples: Vec<f32>,
 }
 
 impl BundleSoundtrack {
-    /// Adopt normalized PCM without copying it. No external asset is accessed.
+    /// Adopt normalized mono/stereo PCM without copying it.
+    /// No external asset is accessed. Use [`Self::new_with_layout`] for surround:
+    /// a channel count alone cannot identify its speakers.
     ///
     /// # Errors
     /// Refuses invalid channel/rate/packing, non-finite or unclamped samples,
@@ -35,9 +45,28 @@ impl BundleSoundtrack {
     pub fn new(
         sample_rate: u32,
         channels: u16,
+        samples: Vec<f32>,
+    ) -> Result<Self, BundleReadError> {
+        Self::new_with_layout(sample_rate, channels, None, samples)
+    }
+
+    /// Adopt normalized PCM with the codec's explicitly supported speaker layout.
+    ///
+    /// Conventional mono/stereo masks (including zero) normalize to `None`,
+    /// preserving their legacy envelope bytes. Surround requires a supported
+    /// nonzero mask matching the channel count; samples stay in increasing
+    /// speaker-bit order without remapping or mixing.
+    ///
+    /// # Errors
+    /// Refuses unknown/mismatched speaker masks and the same sample, rate,
+    /// packing and storage failures as [`Self::new`].
+    pub fn new_with_layout(
+        sample_rate: u32,
+        channels: u16,
+        channel_mask: Option<u32>,
         mut samples: Vec<f32>,
     ) -> Result<Self, BundleReadError> {
-        validate_layout(sample_rate, channels)?;
+        let channel_mask = validate_layout(sample_rate, channels, channel_mask)?;
         if !samples.len().is_multiple_of(usize::from(channels)) {
             return Err(invalid("interleaved PCM must contain whole channel frames"));
         }
@@ -57,6 +86,7 @@ impl BundleSoundtrack {
         Ok(Self {
             sample_rate,
             channels,
+            channel_mask,
             samples,
         })
     }
@@ -66,10 +96,16 @@ impl BundleSoundtrack {
     pub const fn sample_rate(&self) -> u32 {
         self.sample_rate
     }
-    /// One for mono or two for stereo, in interleaved left/right order.
+    /// Number of interleaved speaker channels (one through eight).
     #[must_use]
     pub const fn channels(&self) -> u16 {
         self.channels
+    }
+    /// Explicit surround speaker mask, or `None` for conventional mono/stereo.
+    /// Interleaved channel indices follow increasing speaker-bit order.
+    #[must_use]
+    pub const fn channel_mask(&self) -> Option<u32> {
+        self.channel_mask
     }
     /// Count of complete sample frames, not interleaved channel samples.
     #[must_use]
@@ -122,6 +158,7 @@ impl BundleSoundtrack {
         Ok(Self {
             sample_rate: self.sample_rate,
             channels: self.channels,
+            channel_mask: self.channel_mask,
             samples,
         })
     }
@@ -185,16 +222,20 @@ fn invalid(reason: &'static str) -> BundleReadError {
     BundleReadError::Soundtrack(reason)
 }
 
-fn validate_layout(sample_rate: u32, channels: u16) -> Result<(), BundleReadError> {
-    if !matches!(channels, 1 | 2) {
-        return Err(invalid("only mono and stereo PCM layouts are supported"));
-    }
+fn validate_layout(
+    sample_rate: u32,
+    channels: u16,
+    channel_mask: Option<u32>,
+) -> Result<Option<u32>, BundleReadError> {
+    let layout = ChannelLayout::from_mask(channels, channel_mask).map_err(|_| {
+        invalid("PCM channel count and speaker mask must name a supported channel layout")
+    })?;
     if sample_rate == 0 || sample_rate.checked_mul(u32::from(channels) * 4).is_none() {
         return Err(invalid(
             "sample rate must be nonzero and fit a native Float32 PCM byte rate",
         ));
     }
-    Ok(())
+    Ok((channels > 2).then_some(layout.mask()))
 }
 
 fn envelope_limits(max_bytes: usize) -> Limits {
@@ -207,12 +248,12 @@ fn envelope_limits(max_bytes: usize) -> Limits {
 fn validate_picture_container(pictures: &[u8]) -> Result<(), BundleReadError> {
     let reader = Reader::open(
         pictures,
-        COMPACT_TIMELINE_BUNDLE_SCHEMA,
+        SURROUND_TIMELINE_BUNDLE_SCHEMA,
         Limits::DEFAULT,
         UnknownPolicy::Strict,
     )
     .map_err(BundleReadError::Malformed)?;
-    if reader.version().1 == 2 {
+    if matches!(reader.version().1, 2 | 4) {
         return Err(invalid("nested soundtrack envelopes are unsupported"));
     }
     Ok(())
@@ -227,7 +268,8 @@ fn validate_picture_container(pictures: &[u8]) -> Result<(), BundleReadError> {
 ///
 /// # Errors
 /// Refuses invalid picture input, nesting, allocation or the explicit output cap.
-/// An old strict reader rejects minor 2 rather than silently omitting sound.
+/// Old strict readers reject an unknown audio minor rather than silently
+/// omitting sound or interpreting surround samples as conventional stereo.
 pub fn attach_bundle_soundtrack(
     pictures: &[u8],
     soundtrack: &BundleSoundtrack,
@@ -236,13 +278,21 @@ pub fn attach_bundle_soundtrack(
     // Refuse recursive audio envelopes before entering the shared visual reader.
     validate_picture_container(pictures)?;
     let identity = bundle_engine_version();
-    let mut header = Writer::new(SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA);
+    let schema = if soundtrack.channel_mask.is_some() {
+        SURROUND_TIMELINE_BUNDLE_SCHEMA
+    } else {
+        SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA
+    };
+    let mut header = Writer::new(schema);
     header
         .put_str(&identity)
         .put_bytes(&[])
         .put_u32(soundtrack.sample_rate)
-        .put_u16(soundtrack.channels)
-        .put_u64(soundtrack.sample_frames());
+        .put_u16(soundtrack.channels);
+    if let Some(mask) = soundtrack.channel_mask {
+        header.put_u32(mask);
+    }
+    header.put_u64(soundtrack.sample_frames());
     let overhead = header.finish().map_err(BundleReadError::Malformed)?.len();
     let needed = soundtrack
         .samples
@@ -258,14 +308,14 @@ pub fn attach_bundle_soundtrack(
         ));
     }
     TimelineBundle::from_bytes(pictures)?;
-    let mut writer = Writer::with_limits(
-        SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA,
-        envelope_limits(max_bytes),
-    );
+    let mut writer = Writer::with_limits(schema, envelope_limits(max_bytes));
     writer.put_str(&bundle_engine_version());
     writer.put_bytes(pictures);
     writer.put_u32(soundtrack.sample_rate);
     writer.put_u16(soundtrack.channels);
+    if let Some(mask) = soundtrack.channel_mask {
+        writer.put_u32(mask);
+    }
     writer.put_u64(soundtrack.sample_frames());
     for &sample in &soundtrack.samples {
         writer.put_finite_f32(sample);
@@ -274,11 +324,11 @@ pub fn attach_bundle_soundtrack(
 }
 
 pub(super) fn read_envelope(bytes: &[u8]) -> Result<TimelineBundle, BundleReadError> {
-    // The caller already identified minor 2 with the ordinary strict reader.
+    // The caller already identified minor 2 or 4 with the strict reader.
     // Reopen with the document-sized field allowance only for this envelope.
     let mut reader = Reader::open(
         bytes,
-        SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA,
+        SURROUND_TIMELINE_BUNDLE_SCHEMA,
         envelope_limits(DEFAULT_MAX_BUNDLE_BYTES),
         UnknownPolicy::Strict,
     )
@@ -295,7 +345,17 @@ pub(super) fn read_envelope(bytes: &[u8]) -> Result<TimelineBundle, BundleReadEr
     validate_picture_container(pictures)?;
     let sample_rate = reader.get_u32().map_err(BundleReadError::Malformed)?;
     let channels = reader.get_u16().map_err(BundleReadError::Malformed)?;
-    validate_layout(sample_rate, channels)?;
+    let channel_mask = if reader.version().1 == 4 {
+        Some(reader.get_u32().map_err(BundleReadError::Malformed)?)
+    } else {
+        None
+    };
+    let channel_mask = validate_layout(sample_rate, channels, channel_mask)?;
+    if reader.version().1 == 4 && channel_mask.is_none() {
+        return Err(invalid(
+            "mono/stereo PCM must use the canonical minor-2 envelope",
+        ));
+    }
     let frames = reader.get_u64().map_err(BundleReadError::Malformed)?;
     let samples = frames
         .checked_mul(u64::from(channels))
@@ -325,6 +385,7 @@ pub(super) fn read_envelope(bytes: &[u8]) -> Result<TimelineBundle, BundleReadEr
     bundle.soundtrack = Some(BundleSoundtrack {
         sample_rate,
         channels,
+        channel_mask,
         samples: pcm,
     });
     Ok(bundle)

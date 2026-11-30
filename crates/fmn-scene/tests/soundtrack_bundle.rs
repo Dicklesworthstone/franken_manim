@@ -1,5 +1,6 @@
 //! Portable PCM is content-bound to observed pictures, never silently dropped.
 use fmn_anim::FramePacket;
+use fmn_codec::ChannelLayout;
 use fmn_hash::{
     serial::{Limits, Reader, UnknownPolicy, Writer},
     sha256,
@@ -10,8 +11,9 @@ use fmn_render::{Camera, CameraConfig};
 use fmn_scene::recording::SceneBundleRecorder;
 use fmn_scene::timeline_bundle::{
     BundleReadError, BundleSoundtrack, CAMERA_TIMELINE_BUNDLE_SCHEMA,
-    SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA, TimelineBundle, TimelineFrameCache,
-    attach_bundle_soundtrack, bundle_engine_version,
+    COMPACT_TIMELINE_BUNDLE_SCHEMA, SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA,
+    SURROUND_TIMELINE_BUNDLE_SCHEMA, TimelineBundle, TimelineFrameCache, attach_bundle_soundtrack,
+    bundle_engine_version,
 };
 use fmn_scene::{
     BundleExportLimits, CaptureReason, IntegrationError, LifecycleEvent, RuntimeConfig, Scene,
@@ -106,6 +108,42 @@ fn envelope(pictures: &[u8], rate: u32, channels: u16, frames: u64, samples: &[u
     }
     w.finish().unwrap()
 }
+
+fn surround_envelope(
+    pictures: &[u8],
+    rate: u32,
+    channels: u16,
+    mask: u32,
+    frames: u64,
+    samples: &[u32],
+) -> Vec<u8> {
+    let mut w = Writer::new(SURROUND_TIMELINE_BUNDLE_SCHEMA);
+    w.put_str(&bundle_engine_version())
+        .put_bytes(pictures)
+        .put_u32(rate)
+        .put_u16(channels)
+        .put_u32(mask)
+        .put_u64(frames);
+    for &bits in samples {
+        w.put_u32(bits);
+    }
+    w.finish().unwrap()
+}
+
+const LAYOUTS: [ChannelLayout; 12] = [
+    ChannelLayout::Mono,
+    ChannelLayout::Stereo,
+    ChannelLayout::StereoWithLfe,
+    ChannelLayout::Surround3,
+    ChannelLayout::Quad,
+    ChannelLayout::Surround4,
+    ChannelLayout::Surround5,
+    ChannelLayout::Surround5Side,
+    ChannelLayout::Surround5Point1,
+    ChannelLayout::Surround5Point1Side,
+    ChannelLayout::Surround6Point1,
+    ChannelLayout::Surround7Point1,
+];
 
 #[test]
 fn pcm_construction_has_explicit_packing_and_canonical_normalized_bits() {
@@ -295,4 +333,244 @@ fn exact_complete_output_budget_and_audio_mutations_are_observable() {
         TimelineBundle::from_bytes(&changed).unwrap().soundtrack(),
         Some(&track())
     );
+}
+
+#[test]
+fn every_supported_speaker_layout_round_trips_without_reordering_samples() {
+    let visual = pictures(true);
+    let expected = TimelineBundle::from_bytes(&visual)
+        .unwrap()
+        .stage_at_with_camera(2, (64, 36))
+        .unwrap();
+    for layout in LAYOUTS {
+        let channels = layout.channels();
+        // A distinct impulse on each speaker in sequence makes either dropping
+        // a channel or permuting equal-count layouts observable.
+        let mut samples = vec![0.0; usize::from(channels).pow(2)];
+        for channel in 0..usize::from(channels) {
+            samples[channel * usize::from(channels) + channel] = (channel + 1) as f32 / 8.0;
+        }
+        let pcm = BundleSoundtrack::new_with_layout(
+            48_000,
+            channels,
+            Some(layout.mask()),
+            samples.clone(),
+        )
+        .unwrap();
+        let expected_mask = (channels > 2).then_some(layout.mask());
+        assert_eq!(pcm.channel_mask(), expected_mask, "{layout:?}");
+        let bytes = attach_bundle_soundtrack(&visual, &pcm, usize::MAX).unwrap();
+        let reader = Reader::open(
+            &bytes,
+            SURROUND_TIMELINE_BUNDLE_SCHEMA,
+            Limits::DEFAULT,
+            UnknownPolicy::Strict,
+        )
+        .unwrap();
+        assert_eq!(reader.version(), (0, if channels > 2 { 4 } else { 2 }));
+        let bits: Vec<_> = samples.iter().map(|sample| sample.to_bits()).collect();
+        let expected_bytes = if channels > 2 {
+            surround_envelope(
+                &visual,
+                48_000,
+                channels,
+                layout.mask(),
+                u64::from(channels),
+                &bits,
+            )
+        } else {
+            envelope(&visual, 48_000, channels, u64::from(channels), &bits)
+        };
+        assert_eq!(bytes, expected_bytes, "{layout:?}");
+        let mut bundle = TimelineBundle::from_bytes(&bytes).unwrap();
+        assert_eq!(bundle.soundtrack(), Some(&pcm), "{layout:?}");
+        assert!(matches!(
+            bundle.stage_at_with_camera(2, (64, 36)),
+            Err(BundleReadError::SoundtrackRequired)
+        ));
+        let decoded = bundle.take_soundtrack().unwrap();
+        assert_eq!(decoded.channel_mask(), expected_mask);
+        assert_eq!(decoded.samples(), samples, "{layout:?}");
+        let actual = bundle.stage_at_with_camera(2, (64, 36)).unwrap();
+        assert_eq!(
+            actual.0.snapshot().to_render_bytes().unwrap(),
+            expected.0.snapshot().to_render_bytes().unwrap()
+        );
+        assert_eq!(
+            actual
+                .1
+                .map(|camera| CameraSample::capture(&camera).unwrap()),
+            expected
+                .1
+                .as_ref()
+                .map(|camera| CameraSample::capture(camera).unwrap())
+        );
+    }
+}
+
+#[test]
+fn mono_stereo_layout_aliases_keep_the_original_minor_two_bytes() {
+    let visual = pictures(false);
+    for layout in [ChannelLayout::Mono, ChannelLayout::Stereo] {
+        let channels = layout.channels();
+        let samples = vec![0.125; usize::from(channels) * 2];
+        let legacy = BundleSoundtrack::new(11, channels, samples.clone()).unwrap();
+        let expected = envelope(
+            &visual,
+            11,
+            channels,
+            2,
+            &vec![0.125_f32.to_bits(); samples.len()],
+        );
+        assert_eq!(
+            attach_bundle_soundtrack(&visual, &legacy, usize::MAX).unwrap(),
+            expected
+        );
+        for mask in [None, Some(0), Some(layout.mask())] {
+            let pcm =
+                BundleSoundtrack::new_with_layout(11, channels, mask, samples.clone()).unwrap();
+            assert_eq!(pcm, legacy);
+            assert_eq!(pcm.channel_mask(), None);
+            assert_eq!(
+                attach_bundle_soundtrack(&visual, &pcm, usize::MAX).unwrap(),
+                expected
+            );
+        }
+    }
+}
+
+#[test]
+fn equal_channel_counts_do_not_erase_speaker_identity() {
+    let visual = pictures(false);
+    for (left, right) in [
+        (ChannelLayout::StereoWithLfe, ChannelLayout::Surround3),
+        (ChannelLayout::Quad, ChannelLayout::Surround4),
+        (ChannelLayout::Surround5, ChannelLayout::Surround5Side),
+        (
+            ChannelLayout::Surround5Point1,
+            ChannelLayout::Surround5Point1Side,
+        ),
+    ] {
+        assert_eq!(left.channels(), right.channels());
+        let encode = |layout: ChannelLayout| {
+            let pcm = BundleSoundtrack::new_with_layout(
+                48_000,
+                layout.channels(),
+                Some(layout.mask()),
+                vec![0.25; usize::from(layout.channels())],
+            )
+            .unwrap();
+            attach_bundle_soundtrack(&visual, &pcm, usize::MAX).unwrap()
+        };
+        let a = encode(left);
+        let b = encode(right);
+        assert_ne!(sha256(&a), sha256(&b));
+        for (bytes, mask) in [(&a, left.mask()), (&b, right.mask())] {
+            assert_eq!(
+                TimelineBundle::from_bytes(bytes)
+                    .unwrap()
+                    .soundtrack()
+                    .unwrap()
+                    .channel_mask(),
+                Some(mask)
+            );
+        }
+    }
+}
+
+#[test]
+fn surround_masks_and_wire_counts_refuse_before_input_sized_allocation() {
+    let visual = pictures(false);
+    for (channels, mask) in [
+        (0, None),
+        (3, None),
+        (3, Some(0)),
+        (2, Some(0x0004)),
+        (6, Some(0x0033)),
+        (6, Some(0x803f)),
+        (8, Some(0xffff_ffff)),
+        (9, Some(0x063f)),
+    ] {
+        assert!(matches!(
+            BundleSoundtrack::new_with_layout(48_000, channels, mask, vec![]),
+            Err(BundleReadError::Soundtrack(_))
+        ));
+    }
+    for (rate, channels, mask, frames, bits) in [
+        (0, 6, 0x003f, 0, vec![]),
+        (u32::MAX, 6, 0x003f, 0, vec![]),
+        (48_000, 6, 0, u64::MAX, vec![]),
+        (48_000, 6, 0x0033, u64::MAX, vec![]),
+        (48_000, 6, 0x803f, u64::MAX, vec![]),
+        (48_000, 9, 0x063f, u64::MAX, vec![]),
+        (48_000, 6, 0x003f, u64::MAX, vec![]),
+        (48_000, 6, 0x003f, 1, vec![0; 5]),
+        (48_000, 6, 0x003f, 0, vec![0]),
+        (48_000, 6, 0x003f, 1, vec![(-0.0_f32).to_bits(); 6]),
+        (48_000, 6, 0x003f, 1, vec![f32::NAN.to_bits(); 6]),
+        (48_000, 6, 0x003f, 1, vec![f32::INFINITY.to_bits(); 6]),
+        (48_000, 6, 0x003f, 1, vec![1.01_f32.to_bits(); 6]),
+        // Conventional layouts have one canonical encoding: legacy minor 2.
+        (48_000, 1, 0x0004, 1, vec![0]),
+        (48_000, 2, 0x0003, 1, vec![0; 2]),
+    ] {
+        assert!(
+            TimelineBundle::from_bytes(&surround_envelope(
+                &visual, rate, channels, mask, frames, &bits,
+            ))
+            .is_err(),
+            "accepted {rate} Hz/{channels} channels/mask {mask:#x}/{frames} frames"
+        );
+    }
+}
+
+#[test]
+fn surround_envelopes_enforce_exact_budgets_and_refuse_all_audio_nesting() {
+    let visual = pictures(false);
+    let pcm = BundleSoundtrack::new_with_layout(48_000, 8, Some(0x063f), vec![0.25; 16]).unwrap();
+    let surround = attach_bundle_soundtrack(&visual, &pcm, usize::MAX).unwrap();
+    assert_eq!(
+        attach_bundle_soundtrack(&visual, &pcm, surround.len()).unwrap(),
+        surround
+    );
+    for limit in [0, surround.len() - 1] {
+        assert!(matches!(
+            attach_bundle_soundtrack(&visual, &pcm, limit),
+            Err(BundleReadError::Malformed(fmn_hash::SerialError::SizeLimit {
+                needed,
+                limit: found,
+            })) if needed == surround.len() && found == limit
+        ));
+    }
+    let legacy = attach_bundle_soundtrack(&visual, &track(), usize::MAX).unwrap();
+    for nested in [&legacy, &surround] {
+        for outer in [&track(), &pcm] {
+            assert!(matches!(
+                attach_bundle_soundtrack(nested, outer, usize::MAX),
+                Err(BundleReadError::Soundtrack(_))
+            ));
+        }
+        assert!(matches!(
+            TimelineBundle::from_bytes(&envelope(nested, 8, 1, 1, &[0])),
+            Err(BundleReadError::Soundtrack(_))
+        ));
+        assert!(matches!(
+            TimelineBundle::from_bytes(&surround_envelope(nested, 8, 8, 0x063f, 1, &[0; 8])),
+            Err(BundleReadError::Soundtrack(_))
+        ));
+    }
+    for old_schema in [
+        CAMERA_TIMELINE_BUNDLE_SCHEMA,
+        COMPACT_TIMELINE_BUNDLE_SCHEMA,
+    ] {
+        assert!(
+            Reader::open(
+                &surround,
+                old_schema,
+                Limits::DEFAULT,
+                UnknownPolicy::Strict
+            )
+            .is_err()
+        );
+    }
 }

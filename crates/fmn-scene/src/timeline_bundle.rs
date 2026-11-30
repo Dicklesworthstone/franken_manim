@@ -57,7 +57,10 @@ use fmn_mobject::{Snapshot, Stage};
 use fmn_render::engine::EngineIdentity;
 
 mod audio;
-pub use audio::{BundleSoundtrack, SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA, attach_bundle_soundtrack};
+pub use audio::{
+    BundleSoundtrack, SOUNDTRACK_TIMELINE_BUNDLE_SCHEMA, SURROUND_TIMELINE_BUNDLE_SCHEMA,
+    attach_bundle_soundtrack,
+};
 
 mod camera;
 pub use camera::CAMERA_TIMELINE_BUNDLE_SCHEMA;
@@ -313,12 +316,12 @@ impl TimelineBundle {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, BundleReadError> {
         let mut reader = Reader::open(
             bytes,
-            COMPACT_TIMELINE_BUNDLE_SCHEMA,
+            SURROUND_TIMELINE_BUNDLE_SCHEMA,
             Limits::DEFAULT,
             UnknownPolicy::Strict,
         )
         .map_err(BundleReadError::Malformed)?;
-        if reader.version().1 == 2 {
+        if matches!(reader.version().1, 2 | 4) {
             return audio::read_envelope(bytes);
         }
         let wanted = reader
