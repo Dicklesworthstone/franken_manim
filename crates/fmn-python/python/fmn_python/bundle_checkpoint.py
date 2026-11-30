@@ -7,7 +7,8 @@ independently rehashes those files before trusting a completed publication.
 import copy
 from pathlib import Path
 
-from .bundle_export import BundleExportResult, BundleSoundtrackInfo, _CAP
+from .bundle_export import (BundleExportResult, BundleSoundtrackInfo, _CAP,
+                            _validated_audio_channel_mask)
 
 _REQUIRED = frozenset({"schema", "version", "format", "destination", "frame_count",
                        "segment_count", "bytes", "sha256", "fps", "replay_resolution",
@@ -124,15 +125,19 @@ def _restore_audio_provenance(data, options):
 
 
 def _restore_soundtrack(data, artifact_bytes):
-    if not isinstance(data, dict) or set(data) != {"sample_rate", "channels", "sample_frames"}:
+    fields = {"sample_rate", "channels", "sample_frames"}
+    if not isinstance(data, dict) or set(data) not in (fields, fields | {"channel_mask"}):
         raise ValueError("invalid checkpoint bundle soundtrack fields")
-    for field, minimum, maximum in (("sample_rate", 1, 384_000), ("channels", 1, 2),
+    for field, minimum, maximum in (("sample_rate", 1, 384_000), ("channels", 1, 8),
                                      ("sample_frames", 0, _CAP // 4)):
         if type(data[field]) is not int or not minimum <= data[field] <= maximum:
             raise ValueError("invalid checkpoint bundle soundtrack field: " + field)
     if data["sample_frames"] * data["channels"] * 4 > artifact_bytes:
         raise ValueError("checkpoint soundtrack PCM exceeds the bundle artifact")
-    return BundleSoundtrackInfo(data["sample_rate"], data["channels"], data["sample_frames"])
+    if ("channel_mask" in data) != (data["channels"] > 2):
+        raise ValueError("checkpoint surround soundtrack requires explicit speaker identities")
+    mask = _validated_audio_channel_mask(data["channels"], data.get("channel_mask"))
+    return BundleSoundtrackInfo(data["sample_rate"], data["channels"], data["sample_frames"], mask)
 
 
 def restore_bundle_receipt(data, *, destination=None, options=None):
@@ -171,8 +176,8 @@ def restore_bundle_receipt(data, *, destination=None, options=None):
     if camera and data["camera_track"] is not True:
         raise ValueError("invalid checkpoint bundle camera metadata")
     if camera or audio or compact:
-        minor = 2 if audio else 3 if compact else 1
-        if type(data["fmtl_minor"]) is not int or data["fmtl_minor"] != minor:
+        admitted = (2, 4) if audio else (3,) if compact else (1,)
+        if type(data["fmtl_minor"]) is not int or data["fmtl_minor"] not in admitted:
             raise ValueError("invalid checkpoint bundle camera/audio/storage version")
     if compact and audio:
         if type(data["picture_fmtl_minor"]) is not int or data["picture_fmtl_minor"] != 3:
@@ -198,6 +203,8 @@ def restore_bundle_receipt(data, *, destination=None, options=None):
             or any(char not in "0123456789abcdef" for char in digest)):
         raise ValueError("invalid checkpoint bundle digest")
     soundtrack = _restore_soundtrack(data["soundtrack"], data["bytes"]) if audio else None
+    if audio and data["fmtl_minor"] != (4 if soundtrack.channel_mask is not None else 2):
+        raise ValueError("checkpoint soundtrack speaker layout differs from its format version")
     if options is not None:
         permitted = options.get("bundle_audio_options", {}).get("audio_ffmpeg", False)
         if provenance and permitted is not True:
@@ -217,7 +224,8 @@ def restore_bundle_receipt(data, *, destination=None, options=None):
                 raise ValueError("checkpoint soundtrack requires an audio-enabled scene plan")
             audio_options = options["bundle_audio_options"]
             if (soundtrack.sample_rate != audio_options["audio_sample_rate"]
-                    or soundtrack.channels != audio_options["audio_channels"]):
+                    or soundtrack.channels != audio_options["audio_channels"]
+                    or soundtrack.channel_mask != audio_options.get("audio_channel_mask")):
                 raise ValueError("checkpoint soundtrack layout differs from the scene plan")
             if soundtrack.sample_frames * soundtrack.channels * 4 > audio_options["max_audio_bytes"]:
                 raise ValueError("checkpoint soundtrack exceeds the admitted audio budget")

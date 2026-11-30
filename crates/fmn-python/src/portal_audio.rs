@@ -682,6 +682,7 @@ fn read_source<'a>(
 pub(crate) struct BundleAudioOptions {
     pub(crate) sample_rate: u32,
     pub(crate) channels: u16,
+    pub(crate) channel_mask: Option<u32>,
     pub(crate) workers: usize,
     pub(crate) max_bytes: usize,
     pub(crate) allow_ffmpeg: bool,
@@ -702,24 +703,26 @@ pub(crate) struct BundleAudioMix {
 }
 
 impl BundleAudioOptions {
-    pub(crate) fn validate(self) -> PyResult<Self> {
+    pub(crate) fn validate(mut self) -> PyResult<Self> {
+        let layout = fmn_codec::ChannelLayout::from_mask(self.channels, self.channel_mask)
+            .map_err(native_error)?;
         if !(1..=384_000).contains(&self.sample_rate)
-            || !matches!(self.channels, 1 | 2)
             || !(1..=64).contains(&self.workers)
             || !(8..=fmn_hash::serial::Limits::DEFAULT.max_total).contains(&self.max_bytes)
         {
             return Err(PyValueError::new_err(
-                "bundle audio requires rate 1..384000, channels 1 or 2, workers 1..64 and 8..256 MiB bytes",
+                "bundle audio requires rate 1..384000, a supported speaker layout, workers 1..64 and 8..256 MiB bytes",
             ));
         }
+        self.channel_mask = (self.channels > 2).then_some(layout.mask());
         Ok(self)
     }
 
     /// Snapshot authored writer settings before acquiring the scene generation.
     /// The existing lazy decoder captures PATH/current directory/temp root;
     /// no executable discovery or process runs until a compressed cue needs it.
-    pub(crate) fn capture(self, scene: &Bound<'_, PyScene>) -> PyResult<BundleAudioCapture> {
-        self.validate()?;
+    pub(crate) fn capture(mut self, scene: &Bound<'_, PyScene>) -> PyResult<BundleAudioCapture> {
+        self = self.validate()?;
         let mut limits = AudioDecodeLimits {
             max_input_bytes: self.max_bytes.min(64 * 1024 * 1024) as u64,
             max_samples: (self.max_bytes / 4) as u64,
@@ -792,7 +795,7 @@ impl BundleAudioCapture {
         let config = MixerConfig {
             sample_rate: options.sample_rate,
             channels: options.channels,
-            channel_mask: None,
+            channel_mask: options.channel_mask,
             max_output_frames: (remaining_bytes.min(options.max_bytes)
                 / 4
                 / usize::from(options.channels)) as u64,
@@ -905,9 +908,10 @@ impl BundleAudioCapture {
                 .map_err(native_error)?;
         }
         let mixed = mixer.mix(options.workers).map_err(native_error)?;
-        let soundtrack = fmn_scene::timeline_bundle::BundleSoundtrack::new(
+        let soundtrack = fmn_scene::timeline_bundle::BundleSoundtrack::new_with_layout(
             mixed.audio.sample_rate,
             mixed.audio.channels,
+            mixed.audio.channel_mask,
             mixed.audio.samples,
         )
         .map_err(native_error)?;
@@ -918,6 +922,27 @@ impl BundleAudioCapture {
             ffmpeg_limits: self.ffmpeg_limits,
         }))
     }
+}
+
+/// Validate public bundle layout options before any authored Scene construction.
+/// The codec remains the sole authority for supported speaker combinations.
+pub(crate) fn bundle_channel_mask(
+    channels: u16,
+    channel_mask: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<u32>> {
+    let channel_mask = channel_mask
+        .map(|value| {
+            if value.is_instance_of::<PyBool>() || !value.is_instance_of::<PyInt>() {
+                return Err(PyTypeError::new_err(
+                    "audio_channel_mask must be a Python integer or None, not bool",
+                ));
+            }
+            value.extract::<u32>()
+        })
+        .transpose()?;
+    let layout =
+        fmn_codec::ChannelLayout::from_mask(channels, channel_mask).map_err(native_error)?;
+    Ok((channels > 2).then_some(layout.mask()))
 }
 
 /// Verify report sharing after a real repeated-source bundle export.

@@ -33,10 +33,14 @@ class BundleSoundtrackInfo:
     sample_rate: int
     channels: int
     sample_frames: int
+    channel_mask: int | None = None
 
     def as_dict(self):
-        return {"sample_rate": self.sample_rate, "channels": self.channels,
-                "sample_frames": self.sample_frames}
+        result = {"sample_rate": self.sample_rate, "channels": self.channels,
+                  "sample_frames": self.sample_frames}
+        if self.channel_mask is not None:
+            result["channel_mask"] = self.channel_mask
+        return result
 
 
 @dataclass(frozen=True)
@@ -66,7 +70,8 @@ class BundleExportResult:
         if self.storage == "compact":
             result.update(storage="compact", fmtl_minor=3)
         if self.soundtrack is not None:
-            result.update(soundtrack=self.soundtrack.as_dict(), fmtl_minor=2)
+            result.update(soundtrack=self.soundtrack.as_dict(),
+                          fmtl_minor=4 if self.soundtrack.channel_mask is not None else 2)
             if self.storage == "compact":
                 result["picture_fmtl_minor"] = 3
         if self.ffmpeg_limits is not None:
@@ -143,9 +148,26 @@ def _validated_batch_storage(*, storage="recorded", compact_limits=None, limits=
     return capture, {"bundle_storage": "compact", "bundle_compact_limits": compact}
 
 
+def _validated_audio_channel_mask(channels, mask, *, _native=None):
+    if mask is None:
+        if channels <= 2:
+            return None
+        raise ValueError("surround audio_channels require an explicit audio_channel_mask")
+    if type(mask) is not int:
+        raise TypeError("audio_channel_mask must be an integer or None, not bool")
+    if not 0 <= mask <= (1 << 32) - 1:
+        raise ValueError("audio_channel_mask must fit an unsigned 32-bit speaker mask")
+    native = importlib.import_module("manimlib") if _native is None else _native
+    validate = getattr(native, "_portal_validate_bundle_audio_layout", None)
+    if not callable(validate):
+        error = getattr(native, "_CapabilityError", RuntimeError)
+        raise error("FMTL speaker layouts require a matching native wheel with surround support")
+    return validate(channels, mask)
+
+
 def _validated_audio_options(*, audio=False, audio_sample_rate=48_000, audio_channels=2,
                              audio_threads=1, max_audio_bytes=64 * 1024 * 1024,
-                             audio_ffmpeg=False):
+                             audio_ffmpeg=False, audio_channel_mask=None, _native=None):
     if type(audio) is not bool:
         raise TypeError("audio must be a bool")
     if type(audio_ffmpeg) is not bool:
@@ -153,14 +175,16 @@ def _validated_audio_options(*, audio=False, audio_sample_rate=48_000, audio_cha
     if audio_ffmpeg and not audio:
         raise ValueError("audio_ffmpeg requires audio=True")
     rate = _positive_integer(audio_sample_rate, "audio_sample_rate", 384_000)
-    channels = _positive_integer(audio_channels, "audio_channels", 2)
+    channels = _positive_integer(audio_channels, "audio_channels", 8)
     threads = _positive_integer(audio_threads, "audio_threads", 64)
     budget = _positive_integer(max_audio_bytes, "max_audio_bytes", _CAP)
     if budget < 8:
         raise ValueError("max_audio_bytes must be at least 8")
-    if not audio and (rate, channels, threads, budget) != (48_000, 2, 1, 64 * 1024 * 1024):
+    if not audio and (audio_channel_mask is not None or
+                      (rate, channels, threads, budget) != (48_000, 2, 1, 64 * 1024 * 1024)):
         raise ValueError("audio settings require audio=True")
-    return rate, channels, threads, budget, audio_ffmpeg
+    mask = _validated_audio_channel_mask(channels, audio_channel_mask, _native=_native)
+    return rate, channels, threads, budget, audio_ffmpeg, mask
 
 
 def _validated_bundle_output_options(options=None, *, audio=False, audio_ffmpeg=False):
@@ -210,8 +234,10 @@ class BundleExportSession:
     record each frame's view, lighting and background alongside 3D/raster/vector
     geometry for the native player. Replay needs no Python or scene code.
     Resolution controls capture aspect; native replay may change pixel size.
-    With audio=True, native WAV cues are mixed into a self-contained minor-2
-    soundtrack. audio_ffmpeg=True also admits recognized compressed cues
+    With audio=True, native WAV cues are mixed into a self-contained soundtrack.
+    Mono/stereo retains minor 2. Surround requires an explicit audio_channel_mask
+    and records the supported speaker identities in minor 4.
+    audio_ffmpeg=True also admits recognized compressed cues
     through the existing governed decoder and frozen SceneFileWriter policy.
     Native WAV and no-cue exports never discover or run a decoder process.
     Arbitrary Python source effects and compressed decoding are not certified
@@ -224,7 +250,7 @@ class BundleExportSession:
                  max_frames=1_000_000, max_capture_bytes=_CAP, max_output_bytes=_CAP,
                  audio=False, audio_sample_rate=48_000, audio_channels=2,
                  audio_threads=1, max_audio_bytes=64 * 1024 * 1024,
-                 audio_ffmpeg=False,
+                 audio_ffmpeg=False, audio_channel_mask=None,
                  storage="recorded", compact_limits=None, _output_options=None, _native=None):
         native = importlib.import_module("manimlib") if _native is None else _native
         self._compact_limits = _validated_storage(storage, compact_limits)
@@ -233,10 +259,11 @@ class BundleExportSession:
         require_bundle_capability(native, camera=camera, audio=audio,
                                   audio_ffmpeg=audio_ffmpeg, storage=storage)
         self.storage = storage
-        self._audio_options = _validated_audio_options(
+        audio_options = _validated_audio_options(
             audio=audio, audio_sample_rate=audio_sample_rate, audio_channels=audio_channels,
             audio_threads=audio_threads, max_audio_bytes=max_audio_bytes,
-            audio_ffmpeg=audio_ffmpeg)
+            audio_ffmpeg=audio_ffmpeg, audio_channel_mask=audio_channel_mask, _native=native)
+        self._audio_options, self._audio_channel_mask = audio_options[:5], audio_options[5]
         self._audio = audio
         self._audio_ffmpeg = audio_ffmpeg
         self._output_options = _validated_bundle_output_options(
@@ -292,6 +319,8 @@ class BundleExportSession:
         arguments = (self.scene, str(self.destination), *self.resolution, self.fps,
                      self._configuration.seed, self.max_frames, self.max_capture_bytes,
                      self.max_output_bytes)
+        layout = ({} if self._audio_channel_mask is None else
+                  {"channel_mask": self._audio_channel_mask})
         if self.storage == "compact":
             self._native._portal_begin_compact_bundle(
                 self.scene, str(self.destination), *self.resolution, self.fps,
@@ -299,10 +328,11 @@ class BundleExportSession:
                 self._camera_track, self._audio,
                 *(self._compact_limits[key] for key in _COMPACT_DEFAULTS),
                 *self._audio_options,
+                **layout,
             )
         elif self._audio:
             self._native._portal_begin_soundtrack_bundle(
-                *arguments, self._camera_track, *self._audio_options)
+                *arguments, self._camera_track, *self._audio_options, **layout)
         else:
             begin = (self._native._portal_begin_camera_bundle if self._camera_track
                      else self._native._portal_begin_bundle)
@@ -427,9 +457,9 @@ def export_bundle(scene, destination, *, scene_kwargs=None, **options):
                               audio=options.get("audio", False),
                               audio_ffmpeg=options.get("audio_ffmpeg", False),
                               storage=options.get("storage", "recorded"))
-    _validated_audio_options(**{key: options[key] for key in (
+    _validated_audio_options(_native=native, **{key: options[key] for key in (
         "audio", "audio_sample_rate", "audio_channels", "audio_threads", "max_audio_bytes",
-        "audio_ffmpeg") if key in options})
+        "audio_ffmpeg", "audio_channel_mask") if key in options})
     if "_output_options" in options:
         options["_output_options"] = _validated_bundle_output_options(
             options["_output_options"], audio=options.get("audio", False),

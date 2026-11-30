@@ -34,11 +34,12 @@ def prepare_bundle_options(native, *, camera, audio, limits, audio_options,
         storage=storage, compact_limits=compact_limits, limits=limits)
     result = {"bundle_camera": camera, "bundle_limits": capture, **storage_options}
     if audio:
-        rate, channels, workers, budget, decoder = _validated_audio_options(
-            audio=True, **({} if audio_options is None else dict(audio_options)))
+        rate, channels, workers, budget, decoder, mask = _validated_audio_options(
+            audio=True, _native=native, **({} if audio_options is None else dict(audio_options)))
         result.update(bundle_audio=True, bundle_audio_options={
             "audio_sample_rate": rate, "audio_channels": channels,
             "audio_threads": workers, "max_audio_bytes": budget,
+            **({"audio_channel_mask": mask} if mask is not None else {}),
             **({"audio_ffmpeg": True} if decoder else {}),
         })
     decoder = result.get("bundle_audio_options", {}).get("audio_ffmpeg", False)

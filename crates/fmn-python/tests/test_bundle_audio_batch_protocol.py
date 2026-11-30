@@ -104,7 +104,8 @@ class AudioBatchProtocol(unittest.TestCase):
             stream.write(data)
         soundtrack = None
         if options.get("audio") and not self.silent:
-            soundtrack = BundleSoundtrackInfo(options["audio_sample_rate"], options["audio_channels"], 8)
+            soundtrack = BundleSoundtrackInfo(options["audio_sample_rate"], options["audio_channels"],
+                                             8, options.get("audio_channel_mask"))
         return BundleExportResult(path, 12, 2, len(data), hashlib.sha256(data).hexdigest(),
                                   options.get("fps") or 24, options.get("resolution") or (64, 36),
                                   options.get("camera", False), soundtrack,
@@ -131,6 +132,32 @@ class AudioBatchProtocol(unittest.TestCase):
                              {"sample_rate": 32_000, "channels": 1, "sample_frames": 8})
             self.assertEqual(row["result"]["fmtl_minor"], 2)
             self.assertIs(row["result"]["certified_source"], False)
+
+    def test_surround_mask_survives_serial_batch_checkpoint_and_rejects_changed_speakers(self):
+        def validate(channels, mask):
+            if channels == 6 and mask in (0x003f, 0x060f):
+                return mask
+            raise ValueError("unsupported native speaker layout")
+        self.native._portal_validate_bundle_audio_layout = validate
+        settings = {"audio_channels": 6, "audio_channel_mask": 0x003f}
+        self.mutate = lambda: settings.update(audio_channel_mask=0x060f)
+        result = self.render(bundle_audio=True, bundle_audio_options=settings,
+                             checkpoint=self.checkpoint, resume_key="surround-scene")
+        self.assertTrue(result.ok)
+        self.assertEqual([options["audio_channel_mask"] for _, options in self.calls],
+                         [0x003f, 0x003f])
+        self.assertTrue(all(row.result.soundtrack.channel_mask == 0x003f for row in result.outcomes))
+        self.calls.clear()
+        self.mutate = None
+        resumed = self.render(bundle_audio=True, bundle_audio_options={
+            "audio_channels": 6, "audio_channel_mask": 0x003f},
+            checkpoint=self.checkpoint, resume_key="surround-scene", resume=True)
+        self.assertTrue(resumed.ok)
+        self.assertEqual(self.calls, [])
+        self.assertTrue(all(row.result.soundtrack.channel_mask == 0x003f for row in resumed.outcomes))
+        with self.assertRaises(ValueError):
+            self.render(bundle_audio=True, bundle_audio_options=settings,
+                        checkpoint=self.checkpoint, resume_key="surround-scene", resume=True)
 
     def test_decoder_optin_and_explicit_override_are_frozen_for_each_scene(self):
         settings = {"audio_ffmpeg": True, "max_audio_bytes": 8192}

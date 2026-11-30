@@ -55,7 +55,7 @@ planar vectors/text at the default camera/light/background for native/WASM repla
 --bundle-camera records each captured view, lighting and background together with
 3D/raster/vector geometry in a minor-1 bundle for the native fmn player. The
 camera-less WASM player refuses this mode. Replay never executes scene code.
---bundle-audio mixes native WAV cues into a self-contained minor-2 soundtrack,
+--bundle-audio mixes native WAV cues into a self-contained soundtrack,
 including in camera bundles. Audio-aware replay needs neither source WAVs nor
 scene code; picture-only consumers refuse rather than silently discarding sound.
 --bundle-audio-ffmpeg explicitly permits compressed cues through the governed
@@ -63,14 +63,16 @@ decoder. It requires --bundle-audio; --ffmpeg_bin PATH selects its executable.
 The decoder and its resource limits are frozen before each scene runs. No-cue
 and native WAV scenes never locate or launch it. Decoded PCM travels inside the
 bundle, with source and decoder details retained in its publication receipt.
-Audio settings (require --bundle-audio; all values are unsigned decimal):
+Audio settings (require --bundle-audio; values are unsigned decimal unless noted):
   --bundle-audio-sample-rate RATE  1..384000 Hz; default 48000.
-  --bundle-audio-channels COUNT    1 (mono) or 2 (stereo); default 2.
+  --bundle-audio-channels COUNT    1..8; default 2. Surround requires a speaker mask.
+  --bundle-audio-channel-mask MASK  Supported WAV speaker mask, decimal or 0x hex.
   --bundle-audio-threads COUNT     1..64 native mixer workers; default 1.
   --bundle-audio-max-bytes BYTES   8..268435456; default 67108864 (64 MiB).
 The audio budget bounds per-scene audio work/storage; the complete bundle keeps
 its separate 256 MiB limit. Compressed cues require --bundle-audio-ffmpeg;
 partial playback and source certification remain explicit refusals.
+Mono/stereo retains minor 2. Surround uses minor 4 and preserves speaker order.
 Audio settings are bound into batch checkpoint identity. No-cue scenes retain
 ordinary picture-only bundles, even when --bundle-audio is selected.
 --bundle-storage compact stores the same observed frames in lossless minor-3
@@ -99,6 +101,7 @@ _ALLOWED_SWITCHES = frozenset({"-l", "--low_quality", "-m", "--medium_quality", 
 _AUDIO_VALUE_FLAGS = {
     "--bundle-audio-sample-rate": "audio_sample_rate",
     "--bundle-audio-channels": "audio_channels",
+    "--bundle-audio-channel-mask": "audio_channel_mask",
     "--bundle-audio-threads": "audio_threads",
     "--bundle-audio-max-bytes": "max_audio_bytes",
 }
@@ -162,7 +165,7 @@ def _storage_configuration(values):
     return mode, _validated_storage(mode, limits if limits else None)
 
 
-def _audio_configuration(switches, values, transcoding=()):
+def _audio_configuration(switches, values, transcoding=(), *, native=None):
     if len(switches) > 1:
         raise ValueError("--bundle-audio must not be repeated")
     if any(value is not None for value in switches):
@@ -178,16 +181,22 @@ def _audio_configuration(switches, values, transcoding=()):
         key = _AUDIO_VALUE_FLAGS[flag]
         if key in options:
             raise ValueError(f"{flag} must not be repeated")
-        if (value is None or not value.isascii() or not value.isdecimal()
-                or len(value) > 10):
-            raise ValueError(f"{flag} requires an unsigned decimal integer")
-        options[key] = int(value)
+        hexadecimal = (key == "audio_channel_mask" and value is not None
+                       and value.startswith(("0x", "0X")))
+        digits = value[2:] if hexadecimal else value
+        if (not digits or not digits.isascii() or len(digits) > (8 if hexadecimal else 10)
+                or (any(char not in "0123456789abcdefABCDEF" for char in digits)
+                    if hexadecimal else not digits.isdecimal())):
+            suffix = " or 0x speaker mask" if key == "audio_channel_mask" else ""
+            raise ValueError(f"{flag} requires an unsigned decimal integer{suffix}")
+        options[key] = int(digits, 16 if hexadecimal else 10)
     if not switches:
         return {}
-    rate, channels, workers, budget, decoder = _validated_audio_options(
-        audio=True, audio_ffmpeg=bool(transcoding), **options)
+    rate, channels, workers, budget, decoder, mask = _validated_audio_options(
+        audio=True, audio_ffmpeg=bool(transcoding), _native=native, **options)
     return {"audio_sample_rate": rate, "audio_channels": channels,
             "audio_threads": workers, "max_audio_bytes": budget,
+            **({"audio_channel_mask": mask} if mask is not None else {}),
             **({"audio_ffmpeg": True} if decoder else {})}
 
 
@@ -255,7 +264,7 @@ def try_bundle_cli(native, arguments):
             raise ValueError("bundle export requires exactly one --format fmtl")
         if switches.count("--robot") > 1 or switches.count("--bundle-camera") > 1:
             raise ValueError("--robot and --bundle-camera must not be repeated")
-        audio_options = _audio_configuration(audio_switches, audio_values, transcoding)
+        audio_options = _audio_configuration(audio_switches, audio_values, transcoding, native=native)
         storage, compact_limits = _storage_configuration(storage_values)
         write_all = switches.count("--write_all") + switches.count("-a")
         keep_going = switches.count("--keep-going")

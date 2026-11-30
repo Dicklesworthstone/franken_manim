@@ -299,7 +299,7 @@ def render_scenes(
 
     bundle_audio=True includes native WAV cues through the existing bounded
     soundtrack exporter. bundle_audio_options may set audio_sample_rate,
-    audio_channels, audio_threads and max_audio_bytes per scene. audio_ffmpeg=True
+    audio_channels, audio_channel_mask, audio_threads and max_audio_bytes per scene. audio_ffmpeg=True
     explicitly admits compressed sources through the scene's governed decoder
     configuration; decoder work remains lazy and the bundle embeds mixed PCM.
     Those settings
@@ -332,10 +332,11 @@ def render_scenes(
         raise ValueError("bundle_audio_options require bundle_audio=True")
     audio_options = {}
     if bundle_audio:
-        rate, channels, audio_threads, budget, decoder = _validated_audio_options(
+        rate, channels, audio_threads, budget, decoder, mask = _validated_audio_options(
             audio=True, **({} if bundle_audio_options is None else dict(bundle_audio_options)))
         audio_options = {"audio_sample_rate": rate, "audio_channels": channels,
                          "audio_threads": audio_threads, "max_audio_bytes": budget,
+                         **({"audio_channel_mask": mask} if mask is not None else {}),
                          **({"audio_ffmpeg": True} if decoder else {})}
     if not isinstance(save_last_frame, bool):
         raise TypeError("save_last_frame must be bool")

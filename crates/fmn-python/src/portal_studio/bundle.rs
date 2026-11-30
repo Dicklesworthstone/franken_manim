@@ -16,6 +16,10 @@ pub(crate) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     // API admission marker, not executable discovery. Native WAV and silent
     // exports remain usable without an installed optional media decoder.
     module.setattr("_PORTAL_BUNDLE_AUDIO_FFMPEG", true)?;
+    module.add_function(wrap_pyfunction!(
+        _portal_validate_bundle_audio_layout,
+        module
+    )?)?;
     module.add_function(wrap_pyfunction!(_portal_validate_bundle_owner, module)?)?;
     module.setattr(
         "_portal_begin_bundle",
@@ -53,6 +57,15 @@ pub(crate) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
 fn _portal_validate_bundle_owner(scene: &Bound<'_, PyScene>) -> PyResult<()> {
     portal_recording::check_available(scene)?;
     portal_video::check_scene_ownership(scene)
+}
+
+#[pyfunction]
+#[pyo3(signature = (channels, channel_mask=None))]
+fn _portal_validate_bundle_audio_layout(
+    channels: u16,
+    channel_mask: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<u32>> {
+    crate::portal_audio::bundle_channel_mask(channels, channel_mask)
 }
 
 pub(super) struct BundleCapture {
@@ -209,6 +222,7 @@ fn _portal_begin_camera_bundle(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (scene, destination, width, height, fps, seed, max_frames, max_capture_bytes, max_output_bytes, camera_track, sample_rate, channels, workers, max_audio_bytes, audio_ffmpeg, *, channel_mask=None))]
 fn _portal_begin_soundtrack_bundle(
     scene: &Bound<'_, PyScene>,
     destination: String,
@@ -225,10 +239,12 @@ fn _portal_begin_soundtrack_bundle(
     workers: usize,
     max_audio_bytes: usize,
     audio_ffmpeg: bool,
+    channel_mask: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let audio = BundleAudioOptions {
         sample_rate,
         channels,
+        channel_mask: crate::portal_audio::bundle_channel_mask(channels, channel_mask)?,
         workers,
         max_bytes: max_audio_bytes,
         allow_ffmpeg: audio_ffmpeg,
@@ -252,6 +268,7 @@ fn _portal_begin_soundtrack_bundle(
 
 #[pyfunction]
 #[allow(clippy::too_many_arguments)]
+#[pyo3(signature = (scene, destination, width, height, fps, seed, max_frames, max_output_bytes, camera_track, audio, max_retained_bytes, max_snapshot_bytes, max_snapshot_work_bytes, sample_rate, channels, workers, max_audio_bytes, audio_ffmpeg, *, channel_mask=None))]
 fn _portal_begin_compact_bundle(
     scene: &Bound<'_, PyScene>,
     destination: String,
@@ -271,12 +288,14 @@ fn _portal_begin_compact_bundle(
     workers: usize,
     max_audio_bytes: usize,
     audio_ffmpeg: bool,
+    channel_mask: Option<&Bound<'_, PyAny>>,
 ) -> PyResult<()> {
     let audio_options = if audio {
         Some(
             BundleAudioOptions {
                 sample_rate,
                 channels,
+                channel_mask: crate::portal_audio::bundle_channel_mask(channels, channel_mask)?,
                 workers,
                 max_bytes: max_audio_bytes,
                 allow_ffmpeg: audio_ffmpeg,
@@ -285,6 +304,7 @@ fn _portal_begin_compact_bundle(
         )
     } else {
         if audio_ffmpeg
+            || channel_mask.is_some()
             || (sample_rate, channels, workers, max_audio_bytes) != (48_000, 2, 1, 64 * 1024 * 1024)
         {
             return Err(PyValueError::new_err("audio settings require audio=True"));
@@ -491,7 +511,7 @@ fn _portal_bundle_segment(scene: &Bound<'_, PyScene>, kind: &str, begin: bool) -
 }
 
 type BundleReceipt = (String, u32, usize, usize, String);
-type AudioFacts = (u32, u16, u64);
+type AudioFacts = (u32, u16, u64, Option<u32>);
 
 #[pyfunction]
 fn _portal_finish_bundle(scene: &Bound<'_, PyScene>) -> PyResult<BundleReceipt> {
@@ -603,7 +623,12 @@ fn finish_bundle(
     drop(live);
     let audio_facts = soundtrack.as_ref().map(|mixed| {
         let pcm = &mixed.soundtrack;
-        (pcm.sample_rate(), pcm.channels(), pcm.sample_frames())
+        (
+            pcm.sample_rate(),
+            pcm.channels(),
+            pcm.sample_frames(),
+            pcm.channel_mask(),
+        )
     });
     let artifact = match &soundtrack {
         Some(mixed) => artifact
@@ -949,6 +974,15 @@ mod tests {
             .map(|s| (s.sample_rate(), s.channels(), s.into_samples())))
     }
 
+    #[cfg(test)]
+    #[pyfunction]
+    fn _test_bundle_channel_mask(bytes: Vec<u8>) -> PyResult<Option<u32>> {
+        let bundle = fmn_scene::TimelineBundle::from_bytes(&bytes).map_err(native_error)?;
+        Ok(bundle
+            .soundtrack()
+            .and_then(|soundtrack| soundtrack.channel_mask()))
+    }
+
     #[pyfunction]
     fn _test_wav_pcm(path: &str) -> PyResult<Vec<f32>> {
         let bytes = std::fs::read(path).map_err(native_error)?;
@@ -1015,6 +1049,29 @@ mod tests {
     fn soundtrack_python_scene_bundle_export() {
         let counts = run_portal_gauntlet_bundle_audio().unwrap();
         assert!(matches!(counts, (5, 0) | (39, 34)));
+    }
+
+    #[test]
+    fn surround_python_scene_bundle_export() {
+        crate::with_python_test_module("Python surround bundle export", |py, module, globals| {
+            globals
+                .set_item(
+                    "_test_bundle_pcm",
+                    wrap_pyfunction!(_test_bundle_pcm, module).unwrap(),
+                )
+                .unwrap();
+            globals
+                .set_item(
+                    "_test_bundle_channel_mask",
+                    wrap_pyfunction!(_test_bundle_channel_mask, module).unwrap(),
+                )
+                .unwrap();
+            let source =
+                CString::new(include_str!("../../tests/surround_bundle_export.py")).unwrap();
+            py.run(source.as_c_str(), Some(globals), Some(globals))
+                .inspect_err(|error| error.print(py))
+                .expect("native surround mixing, speaker-preserving envelopes and canonical legacy bytes");
+        });
     }
 
     #[test]

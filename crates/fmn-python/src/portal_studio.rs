@@ -367,6 +367,7 @@ pub(super) fn begin(
     let audio_options = portal_audio::BundleAudioOptions {
         sample_rate: 48_000,
         channels: 2,
+        channel_mask: None,
         workers: threads.min(64),
         max_bytes: max_audio_bytes,
         allow_ffmpeg: audio_ffmpeg,
