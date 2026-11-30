@@ -114,21 +114,52 @@ fn freeze_rate(rate: &RateFunc) -> Option<RateFunc> {
     })
 }
 
-// A frozen exact table can still fail at an omitted intermediate sample.
-// Catch-up must not hide that error by evaluating only a later valid sample.
-// The ordinary frame-program route remains available for those tables.
-fn rate_allows_owner_advance(rate: &RateFunc) -> bool {
-    match rate {
-        RateFunc::Catalog(_) => true,
-        RateFunc::Base(_) | RateFunc::Preparing(_) | RateFunc::Exact(_) => false,
-        RateFunc::Sampled(samples) => samples.iter().all(|sample| sample.is_finite()),
+// Bound each rate expression's output for normalized input. Finite authored
+// parameters can still overflow at an intermediate sample or nested scale;
+// a later zero scale must not conceal the earlier infinity (0 * inf is NaN).
+// These are conservative arithmetic bounds, not new evaluation semantics.
+fn owner_advance_rate_bound(rate: &RateFunc) -> Option<f64> {
+    let bound = match rate {
+        RateFunc::Catalog(rate) => match rate {
+            CatalogRate::Linear | CatalogRate::SlowInto | CatalogRate::Lingering => 1.0,
+            // smooth's nonnegative terms are bounded by 10 + 5 + 1 on [0, 1].
+            CatalogRate::Smooth | CatalogRate::ThereAndBack => 16.0,
+            CatalogRate::RushInto | CatalogRate::RushFrom => 32.0,
+            CatalogRate::DoubleSmooth => 8.5,
+        },
+        RateFunc::Base(_) | RateFunc::Preparing(_) | RateFunc::Exact(_) => return None,
+        RateFunc::Sampled(samples) => match samples.as_ref() {
+            [] => 1.0,
+            [sample] => sample.abs(),
+            _ => samples.windows(2).try_fold(0.0_f64, |bound, pair| {
+                // The evaluator uses two products and a sum. Bounding that
+                // sum also leaves room for round-off near the finite limit.
+                let pair_bound = pair[0].abs() + pair[1].abs();
+                pair_bound.is_finite().then_some(bound.max(pair_bound))
+            })?,
+        },
         RateFunc::Squish { inner, a, b } => {
-            a.is_finite() && b.is_finite() && rate_allows_owner_advance(inner)
+            if !a.is_finite() || !b.is_finite() {
+                return None;
+            }
+            let inner_bound = owner_advance_rate_bound(inner)?;
+            if a == b { a.abs() } else { inner_bound }
         }
         RateFunc::Scaled { inner, proportion } => {
-            proportion.is_finite() && rate_allows_owner_advance(inner)
+            if !proportion.is_finite() {
+                return None;
+            }
+            owner_advance_rate_bound(inner)? * proportion.abs()
         }
-    }
+    };
+    bound.is_finite().then_some(bound)
+}
+
+// Exact tables may omit an intermediate sample; finite-parameter rate graphs
+// may overflow there. Neither permits catch-up to hide an ordinary playback
+// failure by evaluating only a later valid endpoint. Worker jobs remain valid.
+fn rate_allows_owner_advance(rate: &RateFunc) -> bool {
+    owner_advance_rate_bound(rate).is_some()
 }
 
 impl FrozenAnimation {
@@ -279,6 +310,21 @@ impl FrozenAnimation {
                 }
                 _ => true,
             }
+    }
+
+    fn allows_owner_advance_at_time(&self, time: RationalTime) -> bool {
+        // Rate bounds require normalized input. A shorter top-level carrier
+        // can receive raw alpha above one while another animation keeps the
+        // play running. Follow the owner's exact/float timing path here;
+        // positive durations make every earlier skipped alpha no larger.
+        let state = self.state();
+        let alpha = if state.frame_units().is_none() {
+            Ok(state.frame_alpha(time.frames() as f64, time.fps()))
+        } else {
+            state.frame_alpha_at_position(&FramePosition::from_frame(time.frames()), time.fps())
+        };
+        alpha.is_ok_and(|alpha| alpha.is_finite() && (0.0..=1.0).contains(&alpha))
+            && self.allows_owner_advance()
     }
 
     fn interpolate(&self, stage: &mut Stage, time: RationalTime) -> Result<(), AnimError> {
@@ -877,7 +923,10 @@ impl PureSegment {
         let Ok(frozen) = freeze_animations(stage, animations) else {
             return Ok(None);
         };
-        if !frozen.iter().all(FrozenAnimation::allows_owner_advance) {
+        if !frozen
+            .iter()
+            .all(|animation| animation.allows_owner_advance_at_time(sample.time))
+        {
             return Ok(None);
         }
         for animation in animations.iter_mut() {
@@ -1040,9 +1089,9 @@ impl PureSegment {
     ///
     /// Call once, even after sink failure (ordinary play likewise completes
     /// its front end after a capture failure). No per-frame observer may run
-    /// on this route. Ordinary pure carriers apply the last nominal sample;
-    /// a prepared native succession retains every nominal owner sample and
-    /// its just-in-time lifecycles. Both then run the ordinary
+    /// on this route. Carriers with a whole-interval advance proof apply the
+    /// last nominal sample; other carriers retain every nominal owner sample
+    /// and any just-in-time lifecycles. Both then run the ordinary
     /// finish/remover/resume/zero-dt epilogue; final_alpha_value is not a frame.
     ///
     /// # Errors
@@ -1070,7 +1119,15 @@ impl PureSegment {
                 "pure play no longer at its begin boundary",
             ));
         }
-        if self.data.succession.is_some() {
+        let last = self.data.grid.end_time();
+        if self.data.succession.is_some()
+            || !crate::classify_play(stage, animations).is_pure()
+            || !freeze_animations(stage, animations).is_ok_and(|frozen| {
+                frozen
+                    .iter()
+                    .all(|animation| animation.allows_owner_advance_at_time(last))
+            })
+        {
             // Private preparation never replaces owner registrations or
             // lifecycle state. Preserve every real begin/finish, intermediate
             // refusal and final_alpha by running the ordinary owner driver,
@@ -1093,7 +1150,6 @@ impl PureSegment {
                 open,
             );
         }
-        let last = self.data.grid.end_time();
         let final_progression = if self.frame_count() == 0 {
             0
         } else {

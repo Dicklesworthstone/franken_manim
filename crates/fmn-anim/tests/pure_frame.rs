@@ -140,6 +140,248 @@ fn owner_rate_collectors_demote_and_incomplete_exact_tables_fail_before_renderin
 }
 
 #[test]
+fn owner_advance_cannot_skip_finite_rate_parameters_that_overflow_between_endpoints() {
+    let sampled = RateFunc::Sampled(Arc::from([0.0, 0.5, f64::MAX, 0.5, 1.0])).not_quite_there(2.0);
+    let catalog = RateFunc::Catalog(CatalogRate::ThereAndBack)
+        .not_quite_there(f64::MAX)
+        .not_quite_there(2.0);
+    for rate in [sampled.clone(), catalog, sampled.not_quite_there(0.0)] {
+        let mut stage = Stage::new();
+        let group = stage.add(Mobject::new());
+        for x in [0.0, 1.0] {
+            let child = stage.add(Mobject::from_points(&[[x, 0.0, 0.0]]));
+            stage.attach(group, child).unwrap();
+        }
+        stage.add_to_scene(group).unwrap();
+        let reveal = fmn_anim::show_increasing_subsets(&stage, group)
+            .unwrap()
+            .with_config(AnimConfig {
+                run_time_frames: Some(8),
+                rate_func: rate,
+                ..AnimConfig::default()
+            });
+        let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(reveal)];
+        let mut clock = RationalFrameClock::new(8).unwrap();
+        let rng = RngRoot::from_seed(23);
+        let mut open = open_play(&mut stage, &clock, &mut animations).unwrap();
+        let program = PureSegment::freeze(&stage, &clock, &rng, &animations, &open).unwrap();
+        assert!(program.job(1).unwrap().try_materialize().is_ok());
+        assert!(matches!(
+            program.job(4).unwrap().try_materialize(),
+            Err(fmn_anim::AnimError::InvalidPath(
+                "subset reveal rate must be finite"
+            ))
+        ));
+        assert!(program.job(8).unwrap().try_materialize().is_ok());
+        let before = stage.snapshot().to_bytes().unwrap();
+        assert!(
+            program
+                .try_advance_on_owner(&mut stage, &mut clock, &rng, &mut animations, &mut open, 8)
+                .unwrap()
+                .is_none(),
+            "valid endpoints cannot authorize skipping an overflowing intermediate rate"
+        );
+        assert_eq!(stage.snapshot().to_bytes().unwrap(), before);
+        assert_eq!((clock.now().frames(), open.stepped()), (0, 0));
+        assert!(matches!(
+            advance_play(
+                &mut stage,
+                &mut clock,
+                &rng,
+                &mut animations,
+                &mut open,
+                4,
+                &mut |_| {}
+            ),
+            Err(fmn_anim::AnimError::InvalidPath(
+                "subset reveal rate must be finite"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn owner_advance_checks_raw_rate_domain_for_shorter_top_level_animations() {
+    let mut stage = Stage::new();
+    let group = stage.add(Mobject::new());
+    let child = stage.add(Mobject::from_points(&[[0.0; 3]]));
+    stage.attach(group, child).unwrap();
+    stage.add_to_scene(group).unwrap();
+    let source = square(&mut stage, 2.0);
+    let target = stage.copy_family(source).unwrap();
+    stage.shift(target, [1.0, 0.0, 0.0]);
+    let short = fmn_anim::show_increasing_subsets(&stage, group)
+        .unwrap()
+        .with_config(AnimConfig {
+            run_time: 4.0 / f64::MAX,
+            rate_func: RateFunc::linear().squish(-f64::MAX, f64::MAX / 4.0),
+            ..AnimConfig::default()
+        });
+    let long = Transform::new(source, target).with_config(AnimConfig {
+        run_time: 2.0,
+        rate_func: RateFunc::linear(),
+        ..AnimConfig::default()
+    });
+    let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(short), Box::new(long)];
+    let mut clock = RationalFrameClock::new(8).unwrap();
+    let rng = RngRoot::from_seed(23);
+    let mut open = open_play(&mut stage, &clock, &mut animations).unwrap();
+    let program = PureSegment::freeze(&stage, &clock, &rng, &animations, &open).unwrap();
+    assert!(matches!(
+        program.job(1).unwrap().try_materialize(),
+        Err(fmn_anim::AnimError::InvalidPath(
+            "subset reveal rate must be finite"
+        ))
+    ));
+    assert!(program.job(16).unwrap().try_materialize().is_ok());
+    let before = stage.snapshot().to_bytes().unwrap();
+    assert!(
+        program
+            .try_advance_on_owner(&mut stage, &mut clock, &rng, &mut animations, &mut open, 16)
+            .unwrap()
+            .is_none(),
+        "a shorter animation's raw alpha is outside the normalized rate bound"
+    );
+    assert_eq!(stage.snapshot().to_bytes().unwrap(), before);
+    assert_eq!((clock.now().frames(), open.stepped()), (0, 0));
+    assert!(matches!(
+        advance_play(
+            &mut stage,
+            &mut clock,
+            &rng,
+            &mut animations,
+            &mut open,
+            1,
+            &mut |_| {}
+        ),
+        Err(fmn_anim::AnimError::InvalidPath(
+            "subset reveal rate must be finite"
+        ))
+    ));
+}
+
+#[test]
+fn owner_completion_preserves_intermediate_rate_failures_and_cleanup() {
+    fn fixture(raw_domain: bool) -> (Stage, Vec<Box<dyn Animation>>, Vec<Mob>) {
+        let mut stage = Stage::new();
+        let group = stage.add(Mobject::new());
+        let child = stage.add(Mobject::from_points(&[[0.0; 3]]));
+        stage.attach(group, child).unwrap();
+        stage.add_to_scene(group).unwrap();
+        let config = AnimConfig {
+            run_time: if raw_domain { 4.0 / f64::MAX } else { 1.0 },
+            rate_func: if raw_domain {
+                RateFunc::linear().squish(-f64::MAX, f64::MAX / 4.0)
+            } else {
+                RateFunc::Sampled(Arc::from([0.0, 0.5, f64::MAX, 0.5, 1.0])).not_quite_there(2.0)
+            },
+            suspend_mobject_updating: true,
+            ..AnimConfig::default()
+        };
+        let reveal = fmn_anim::show_increasing_subsets(&stage, group)
+            .unwrap()
+            .with_config(config);
+        let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(reveal)];
+        let mut watched = vec![group, child];
+        if raw_domain {
+            let source = square(&mut stage, 2.0);
+            let target = stage.copy_family(source).unwrap();
+            stage.shift(target, [1.0, 0.0, 0.0]);
+            animations.push(Box::new(Transform::new(source, target).with_config(
+                AnimConfig {
+                    run_time: 2.0,
+                    rate_func: RateFunc::linear(),
+                    suspend_mobject_updating: true,
+                    ..AnimConfig::default()
+                },
+            )));
+            watched.push(source);
+        }
+        (stage, animations, watched)
+    }
+
+    for raw_domain in [false, true] {
+        let mut outcomes = Vec::new();
+        for completion in [false, true] {
+            let (mut stage, mut animations, watched) = fixture(raw_domain);
+            let mut clock = RationalFrameClock::new(8).unwrap();
+            let rng = RngRoot::from_seed(23);
+            let result = if completion {
+                let open = open_play(&mut stage, &clock, &mut animations).unwrap();
+                let program =
+                    PureSegment::freeze(&stage, &clock, &rng, &animations, &open).unwrap();
+                assert!(
+                    program
+                        .job(program.frame_count())
+                        .unwrap()
+                        .try_materialize()
+                        .is_ok()
+                );
+                program.finish_on_owner(&mut stage, &mut clock, &mut animations, open)
+            } else {
+                fmn_anim::play_segment(
+                    &mut stage,
+                    &mut clock,
+                    &rng,
+                    &mut animations,
+                    false,
+                    &mut |_| {},
+                )
+            };
+            assert!(
+                matches!(
+                    result,
+                    Err(fmn_anim::AnimError::InvalidPath(
+                        "subset reveal rate must be finite"
+                    ))
+                ),
+                "owner completion must report the same intermediate failure as serial playback"
+            );
+            for mob in watched {
+                assert!(!stage.is_animating(mob));
+                assert!(!stage.is_updating_suspended(mob));
+            }
+            outcomes.push((clock.now(), stage.snapshot().to_bytes().unwrap()));
+        }
+        assert_eq!(outcomes[0], outcomes[1], "raw_domain={raw_domain}");
+    }
+}
+
+#[test]
+fn owner_advance_retains_finite_scaled_and_squished_rate_shortcuts() {
+    for rate in [
+        RateFunc::Sampled(Arc::from([0.0, 0.75, 1.0]))
+            .not_quite_there(0.5)
+            .squish(0.125, 0.875),
+        RateFunc::linear().squish(0.25, 0.25).not_quite_there(2.0),
+        RateFunc::Sampled(Arc::from([f64::MAX / 2.0])).not_quite_there(2.0),
+    ] {
+        let mut stage = Stage::new();
+        let group = stage.add(Mobject::new());
+        stage.add_to_scene(group).unwrap();
+        let reveal = fmn_anim::show_increasing_subsets(&stage, group)
+            .unwrap()
+            .with_config(AnimConfig {
+                run_time_frames: Some(8),
+                rate_func: rate,
+                ..AnimConfig::default()
+            });
+        let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(reveal)];
+        let mut clock = RationalFrameClock::new(8).unwrap();
+        let rng = RngRoot::from_seed(23);
+        let mut open = open_play(&mut stage, &clock, &mut animations).unwrap();
+        let program = PureSegment::freeze(&stage, &clock, &rng, &animations, &open).unwrap();
+        assert!(
+            program
+                .try_advance_on_owner(&mut stage, &mut clock, &rng, &mut animations, &mut open, 8)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!((clock.now().frames(), open.stepped()), (8, 8));
+    }
+}
+
+#[test]
 fn partial_owner_advances_keep_native_mechanisms_serial_bits_and_late_cleanup() {
     for kind in 0..12 {
         let mut initial = Stage::new();
