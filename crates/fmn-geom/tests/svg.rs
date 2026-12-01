@@ -1228,3 +1228,81 @@ fn nested_viewports_resolve_percentage_geometry_and_inherited_strokes_in_user_un
     assert_eq!(inner.style.stroke_dasharray, [10.0, 20.0]);
     assert_eq!(inner.style.stroke_dashoffset, -10.0);
 }
+
+#[test]
+fn symbol_viewports_size_and_position_only_the_requested_instances() {
+    let doc = SvgDocument::parse(
+        br##"
+        <svg width="200" height="100">
+          <symbol id="badge" viewBox="0 0 10 10" width="20" height="10">
+            <line x2="100%" y2="100%" stroke="currentColor"/>
+            <symbol id="unused"><circle r="1"/></symbol>
+          </symbol>
+          <use href="#badge" x="10" y="5" width="40" height="20" color="red"/>
+          <use href="#badge" x="100" width="auto" color="blue"/>
+          <use href="#badge" width="0"/>
+        </svg>"##,
+    )
+    .unwrap();
+    assert_eq!(doc.shapes.len(), 2);
+    let wide = &doc.shapes[0];
+    assert_eq!(wide.path.points().first(), Some(&[20.0, 5.0, 0.0]));
+    assert_eq!(wide.path.points().last(), Some(&[40.0, 25.0, 0.0]));
+    assert_eq!(fmt_paint(&wide.style.stroke), "#ff0000");
+    let default_size = &doc.shapes[1];
+    assert_eq!(default_size.path.points().first(), Some(&[105.0, 0.0, 0.0]));
+    assert_eq!(default_size.path.points().last(), Some(&[115.0, 10.0, 0.0]));
+    assert_eq!(fmt_paint(&default_size.style.stroke), "#0000ff");
+}
+
+#[test]
+fn use_dimensions_override_svg_roots_but_leave_group_geometry_alone() {
+    let doc = SvgDocument::parse(
+        br##"
+        <svg width="400" height="200" viewBox="0 0 200 100">
+          <defs>
+            <svg id="panel" x="2" y="3" width="5" height="10"
+                 viewBox="0 0 10 10" preserveAspectRatio="none">
+              <line x2="100%" y2="100%"/>
+            </svg>
+            <g id="mark"><line x2="10" y2="20"/></g>
+          </defs>
+          <use href="#panel" x="25%" width="25%" height="50%"/>
+          <use href="#mark" x="10" width="0" height="0"/>
+        </svg>"##,
+    )
+    .unwrap();
+    assert_eq!(doc.shapes.len(), 2);
+    let panel = &doc.shapes[0].path;
+    assert_eq!(panel.points().first(), Some(&[104.0, 6.0, 0.0]));
+    assert_eq!(panel.points().last(), Some(&[204.0, 106.0, 0.0]));
+    let mark = &doc.shapes[1].path;
+    assert_eq!(mark.points().first(), Some(&[20.0, 0.0, 0.0]));
+    assert_eq!(mark.points().last(), Some(&[40.0, 40.0, 0.0]));
+}
+
+#[test]
+fn symbol_reference_points_anchor_in_content_coordinates() {
+    let doc = SvgDocument::parse(
+        br##"
+        <svg width="100" height="80">
+          <defs>
+            <symbol id="pin" viewBox="10 20 8 4" refX="14" refY="22">
+              <line x1="14" y1="22" x2="18" y2="24"/>
+            </symbol>
+            <symbol id="base" viewBox="0 0 8 4" refX="center" refY="bottom">
+              <line x1="4" y1="4" x2="8" y2="0"/>
+            </symbol>
+          </defs>
+          <use href="#pin" x="25" y="30" width="32" height="32"/>
+          <use href="#base" x="25" y="30" width="32" height="32"/>
+        </svg>"##,
+    )
+    .unwrap();
+    assert_eq!(doc.shapes.len(), 2);
+    for shape in &doc.shapes {
+        assert_eq!(shape.path.points().first(), Some(&[25.0, 30.0, 0.0]));
+    }
+    assert_eq!(doc.shapes[0].path.points().last(), Some(&[41.0, 38.0, 0.0]));
+    assert_eq!(doc.shapes[1].path.points().last(), Some(&[41.0, 14.0, 0.0]));
+}

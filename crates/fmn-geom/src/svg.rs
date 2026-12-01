@@ -21,7 +21,8 @@
 //! | Feature                                            | Decision |
 //! |----------------------------------------------------|----------|
 //! | `svg` (root and nested viewports)                  | accepted; nested `overflow` clipping is NOT applied |
-//! | `g`, `a` (fragment hrefs only), `symbol`, `defs`   | accepted |
+//! | `g`, `a` (fragment hrefs only), `defs` | accepted |
+//! | `symbol` | rendered only on `use`; instance dimensions, viewBox, aspect ratio, refX/refY and inherited style are applied; viewport overflow clipping is not applied |
 //! | `use` (fragment hrefs only)                        | accepted, under `max_use_expansions` with cycle detection ([`SvgError::Cycle`]) |
 //! | `path` — M/L/H/V/C/S/Q/T/A/Z, relative + absolute  | accepted; arcs go endpoint→center (SVG F.6.5), then cubic→quad through the one error-bounded converter ([`crate::cubic`]) |
 //! | `rect` (incl. `rx`/`ry`), `circle`, `ellipse`, `line`, `polyline`, `polygon` | accepted |
@@ -3217,7 +3218,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         vp: Viewport,
     ) -> Result<(), SvgError> {
         for child in &el.children {
-            self.render_element(child, affine, style, vp)?;
+            self.render_element(child, affine, style, vp, None)?;
         }
         Ok(())
     }
@@ -3293,9 +3294,10 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         affine: Affine,
         parent: &Style,
         vp: Viewport,
+        use_host: Option<&Element>,
     ) -> Result<(), SvgError> {
         self.push_css_subject(el)?;
-        let result = self.render_scoped_element(el, affine, parent, vp);
+        let result = self.render_scoped_element(el, affine, parent, vp, use_host);
         self.css_path.pop();
         result
     }
@@ -3306,12 +3308,13 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         affine: Affine,
         parent: &Style,
         vp: Viewport,
+        use_host: Option<&Element>,
     ) -> Result<(), SvgError> {
         let line = el.line;
         let name = local_name(el.name.as_str());
         self.check_refusals(el)?;
-        if name == "style" {
-            // Collected before rendering. CSS can never make its text render.
+        if name == "style" || (name == "symbol" && use_host.is_none()) {
+            // Style sheets are collected before rendering. A symbol draws only at a use site.
             return Ok(());
         }
         let mut style = parent.clone();
@@ -3342,38 +3345,33 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             return self.render_children(el, affine, &style, vp);
         }
         match name {
-            "g" | "a" | "symbol" => {
+            "g" | "a" => {
                 self.render_children(el, affine, &style, vp)?;
             }
             "defs" | "title" | "desc" | "metadata" => {}
-            "svg" => {
-                let vb = parse_viewbox(attr(el, "viewBox"), line)?;
-                let x = match attr(el, "x") {
-                    Some(v) => vp.x(parse_length(v, line, "x")?),
-                    None => 0.0,
+            "svg" | "symbol" => {
+                let view_box = parse_viewbox(attr(el, "viewBox"), line)?;
+                let size = Viewport {
+                    width: viewport_dimension(el, use_host, "width", vp.width)?,
+                    height: viewport_dimension(el, use_host, "height", vp.height)?,
                 };
-                let y = match attr(el, "y") {
-                    Some(v) => vp.y(parse_length(v, line, "y")?),
-                    None => 0.0,
-                };
-                let width = match attr(el, "width") {
-                    Some(v) => vp.x(parse_length(v, line, "width")?),
-                    None => vp.width,
-                };
-                let height = match attr(el, "height") {
-                    Some(v) => vp.y(parse_length(v, line, "height")?),
-                    None => vp.height,
-                };
-                if width > 0.0 && height > 0.0 {
-                    let inner_vp = Viewport { width, height };
-                    let map = Affine::translate(x, y).then(viewbox_affine(
-                        vb,
-                        inner_vp,
-                        attr(el, "preserveAspectRatio"),
-                        line,
-                    )?);
-                    // Nested overflow clipping is NOT applied (module docs).
-                    self.render_children(el, affine.then(map), &style, inner_vp.user_space(vb))?;
+                if size.width > 0.0 && size.height > 0.0 {
+                    let x = opt_length(el, "x", vp, Viewport::x, line)?.unwrap_or(0.0);
+                    let y = opt_length(el, "y", vp, Viewport::y, line)?.unwrap_or(0.0);
+                    let mut map =
+                        viewbox_affine(view_box, size, attr(el, "preserveAspectRatio"), line)?;
+                    let user_space = size.user_space(view_box);
+                    if name == "symbol" {
+                        // Only explicitly anchored axes discard their viewBox alignment offset.
+                        if let Some(rx) = symbol_anchor(el, "refX", user_space.width)? {
+                            map.e = -map.a * rx;
+                        }
+                        if let Some(ry) = symbol_anchor(el, "refY", user_space.height)? {
+                            map.f = -map.d * ry;
+                        }
+                    }
+                    let placed = affine.then(Affine::translate(x, y).then(map));
+                    self.render_children(el, placed, &style, user_space)?;
                 }
             }
             "use" => self.render_use(el, affine, &style, vp)?,
@@ -3554,7 +3552,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         // at the root of this use-element shadow tree.
         let old_scope = self.css_scope;
         self.css_scope = self.css_path.len();
-        let result = self.render_element(target, placed, style, vp);
+        let result = self.render_element(target, placed, style, vp, Some(el));
         self.css_scope = old_scope;
         self.use_stack.pop();
         result
@@ -3717,6 +3715,58 @@ fn opt_length(
         Some(v) => Ok(Some(axis(vp, parse_length(v, line, name)?))),
         None => Ok(None),
     }
+}
+
+/// A use instance can override either dimension of its target independently.
+/// Missing and automatic dimensions fall back first to the target, then to 100%.
+fn viewport_dimension(
+    target: &Element,
+    host: Option<&Element>,
+    name: &'static str,
+    reference: f64,
+) -> Result<f64, SvgError> {
+    for el in host.into_iter().chain(std::iter::once(target)) {
+        let Some(value) = attr(el, name) else {
+            continue;
+        };
+        if value.trim().eq_ignore_ascii_case("auto") {
+            continue;
+        }
+        let size = match parse_length(value, el.line, name)? {
+            Length::User(n) => n,
+            Length::Percent(p) => p * reference,
+        };
+        if !size.is_finite() {
+            return Err(SvgError::NonFinite {
+                line: el.line,
+                context: name,
+            });
+        }
+        if size < 0.0 {
+            return Err(malformed(
+                el.line,
+                format!("viewport {name} must be non-negative"),
+            ));
+        }
+        return Ok(size);
+    }
+    Ok(reference)
+}
+
+fn symbol_anchor(el: &Element, name: &'static str, extent: f64) -> Result<Option<f64>, SvgError> {
+    let Some(value) = attr(el, name) else {
+        return Ok(None);
+    };
+    let length = match (name, value.trim()) {
+        ("refX", "left") | ("refY", "top") => Length::Percent(0.0),
+        (_, "center") => Length::Percent(0.5),
+        ("refX", "right") | ("refY", "bottom") => Length::Percent(1.0),
+        _ => parse_length(value, el.line, name)?,
+    };
+    Ok(Some(match length {
+        Length::User(value) => value,
+        Length::Percent(fraction) => fraction * extent,
+    }))
 }
 
 /// The root viewport dimension: the attribute (% resolves against the
