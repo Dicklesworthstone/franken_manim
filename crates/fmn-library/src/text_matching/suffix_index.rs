@@ -51,28 +51,26 @@ fn append<'a>(states: &mut Vec<State<'a>>, last: usize, key: Option<&'a str>, en
     current
 }
 
-/// Returns (source start, target start, length), breaking ties in that order.
-/// Claimed source slots enter the index as a separator no target key can match;
-/// claimed target slots terminate the current suffix.
-pub(super) fn longest_block(
-    source: &[&str],
-    target: &[&str],
-    used_source: &[bool],
-    used_target: &[bool],
+/// Find the longest contiguous sequence of equal source keys. Return the
+/// earliest (source start, target start, length) on ties. A missing key on
+/// either side is an unmatchable slot and cannot join blocks across a claim.
+pub fn longest_common_string_block<'a, 'b>(
+    source: impl IntoIterator<Item = Option<&'a str>>,
+    target: impl IntoIterator<Item = Option<&'b str>>,
 ) -> (usize, usize, usize) {
     let mut states = vec![State::default()];
     let mut last = 0;
-    for (i, &key) in source.iter().enumerate() {
-        last = append(&mut states, last, (!used_source[i]).then_some(key), i);
+    for (i, key) in source.into_iter().enumerate() {
+        last = append(&mut states, last, key, i);
     }
 
     let (mut state, mut length) = (0, 0);
     let mut best = (0, 0, 0);
-    for (i, &key) in target.iter().enumerate() {
-        if used_target[i] {
+    for (i, key) in target.into_iter().enumerate() {
+        let Some(key) = key else {
             (state, length) = (0, 0);
             continue;
-        }
+        };
         loop {
             if let Some(&next) = states[state].next.get(&Some(key)) {
                 state = next;
@@ -132,7 +130,16 @@ mod tests {
                     }
                 }
                 assert_eq!(
-                    longest_block(source, target, used_source, used_target),
+                    longest_common_string_block(
+                        source
+                            .iter()
+                            .zip(used_source)
+                            .map(|(&k, &used)| (!used).then_some(k)),
+                        target
+                            .iter()
+                            .zip(used_target)
+                            .map(|(&k, &used)| (!used).then_some(k)),
+                    ),
                     expected
                 );
             }

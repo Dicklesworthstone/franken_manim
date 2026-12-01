@@ -76,6 +76,32 @@ def test_custom_block_plan_controls_real_children_and_native_metadata():
     assert target in scene.mobjects and source not in scene.mobjects
 
 
+def test_repeated_glyph_edit_uses_native_block_search_and_live_span_masks():
+    source = ml.Text("x" * 160)
+    target = ml.Text("x" * 80 + "+" + "x" * 80)
+    rounds = []
+    native_search = ml._native._string_longest_block
+
+    def observe(left, right):
+        block = native_search(left, right)
+        rounds.append(block)
+        return block
+
+    ml._native._string_longest_block = observe
+    try:
+        animation = ml.TransformMatchingStrings(source, target)
+    finally:
+        ml._native._string_longest_block = native_search
+    assert rounds == [(0, 0, 80), (80, 81, 80), (0, 0, 0)]
+    for child, a, b in zip(animation.animations[:2], (0, 80), (0, 81)):
+        assert list(child.mobject.family_members_with_points()) == [
+            source._string_submobject(i) for i in range(a, a + 80)
+        ]
+        assert list(child.target_mobject.family_members_with_points()) == [
+            target._string_submobject(i) for i in range(b, b + 80)
+        ]
+
+
 def test_invalid_native_span_cannot_be_bypassed_by_authored_matcher():
     calls = []
     class Authored(ml.TransformMatchingStrings):
@@ -482,7 +508,7 @@ assert getattr(ml, "__franken_manim__", False), "requires the real native Franke
 if not globals().get('_FMN_INTEGER_MATCHING_GAUNTLET', False):
     _cases = sorted((name, case) for name, case in globals().items()
                     if name.startswith("test_") and callable(case))
-    assert len(_cases) == 19, "matching native authoring acceptance inventory changed"
+    assert len(_cases) == 20, "matching native authoring acceptance inventory changed"
     for _name, _case in _cases:
         _case()
         print("matching authoring acceptance passed:", _name)

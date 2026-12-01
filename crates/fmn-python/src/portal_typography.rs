@@ -93,6 +93,29 @@ fn _string_span_selections(
     Ok(data.select_ranges(&selections))
 }
 
+/// Search one round on native source keys. Python owns the next round's mask:
+/// a grouped glyph can claim other slots in its live mobject family.
+#[pyfunction]
+fn _string_longest_block(
+    py: Python<'_>,
+    source: Vec<Option<pyo3::pybacked::PyBackedStr>>,
+    target: Vec<Option<pyo3::pybacked::PyBackedStr>>,
+) -> PyResult<(usize, usize, usize)> {
+    use fmn_library::text_matching::{MAX_MATCHING_PARTS, longest_common_string_block};
+
+    if source.len().max(target.len()) > MAX_MATCHING_PARTS {
+        return Err(PyValueError::new_err(
+            "string matching exceeds the 65536-part budget",
+        ));
+    }
+    Ok(py.detach(|| {
+        longest_common_string_block(
+            source.iter().map(Option::as_deref),
+            target.iter().map(Option::as_deref),
+        )
+    }))
+}
+
 /// Match complete source occurrences without reclaiming already-owned parts.
 #[pyfunction]
 fn _string_matching_occurrences(
@@ -784,6 +807,7 @@ pub(crate) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(_string_find_spans, module)?)?;
     module.add_function(wrap_pyfunction!(_string_span_selections, module)?)?;
     module.add_function(wrap_pyfunction!(_string_matching_occurrences, module)?)?;
+    module.add_function(wrap_pyfunction!(_string_longest_block, module)?)?;
     module.add_function(wrap_pyfunction!(_tex_substring_path_count, module)?)?;
     module.add_function(wrap_pyfunction!(_build_styled_text, module)?)?;
     module.add_function(wrap_pyfunction!(_validate_tex_options, module)?)?;

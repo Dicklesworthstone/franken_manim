@@ -83,6 +83,24 @@ class StringPlanningTests(unittest.TestCase):
         return [(child_text(child.mobject), child_text(child.target_mobject))
                 for child in animation.animations if child._native_kind == "transform"]
 
+    def test_authored_key_equality_stays_in_python(self):
+        class Folded(str):
+            def __hash__(self):
+                return hash(self.casefold())
+            def __eq__(self, other):
+                return self.casefold() == other.casefold() if isinstance(other, str) else False
+
+        class FoldedText(self.g.TransformMatchingStrings):
+            def _native_span_keys(self, mobject):
+                return [(part, Folded(key)) for part, key in super()._native_span_keys(mobject)]
+
+        def unexpected(*args):
+            raise AssertionError("custom string equality must be called by Python")
+
+        self.g._string_longest_block = unexpected
+        animation = FoldedText(self.g.StringMobject("aB"), self.g.StringMobject("Ab"))
+        self.assertEqual(self.pairs(animation), [("aB", "Ab")])
+
     def test_real_marker_and_correct_public_lineage(self):
         self.assertEqual(self.g.__engine__, "FrankenManim")
         animation = self.make("ab", "ba")

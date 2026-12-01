@@ -1405,7 +1405,11 @@ def _install_matching_strings(g):
         keys = [self._native_span_keys(source), self._native_span_keys(target)]
         claimed = claimed_parts(self, *keys)
         sequences = [[key for _, key in side] for side in keys]
-        masks = [object(), object()]
+        native_block = g.get("_string_longest_block")
+        if native_block is not None and any(type(key) is not str for side in sequences for key in side):
+            # Authored span-key overrides can supply objects with their own equality.
+            native_block = None
+        masks = (None, None) if native_block is not None else (object(), object())
         used = [[bool(point_ids(part) & claimed[side]) for part, _ in entries]
                 for side, entries in enumerate(keys)]
         for side in range(2):
@@ -1474,16 +1478,18 @@ def _install_matching_strings(g):
             for source_indices, target_indices in zip(occurrences(0, key), occurrences(1, key)):
                 claim(source_indices, target_indices)
 
-        # Repeated longest-block matching also handles reordered runs. The
-        # two side-specific non-string sentinels cannot collide with authored
-        # text (including the Reference's literal "Null1"/"Null2" strings).
+        # Re-read the masks after each claim: a live group can consume more
+        # drawable parts than the source span that selected it.
         while True:
-            matcher = g["_difflib"].SequenceMatcher(None, *sequences, autojunk=False)
-            block = matcher.find_longest_match()
-            if block.size == 0:
+            if native_block is None:
+                start, other, size = g["_difflib"].SequenceMatcher(
+                    None, *sequences, autojunk=False
+                ).find_longest_match()
+            else:
+                start, other, size = native_block(*sequences)
+            if size == 0:
                 break
-            claim(list(range(block.a, block.a + block.size)),
-                  list(range(block.b, block.b + block.size)))
+            claim(range(start, start + size), range(other, other + size))
         return pairs
 
     def no_shape_fallback(self, sources, targets):

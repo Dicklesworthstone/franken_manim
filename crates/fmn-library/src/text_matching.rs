@@ -25,6 +25,7 @@
 //! checkpoint restore. No source search or lifecycle callback is repeated.
 
 mod suffix_index;
+pub use suffix_index::longest_common_string_block;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -410,7 +411,16 @@ fn string_pairs_remaining(
             },
         )?;
         let (a, b, length) = if sparse_cost > dense_cost {
-            suffix_index::longest_block(source, target, &used_source, &used_target)
+            longest_common_string_block(
+                source
+                    .iter()
+                    .zip(&used_source)
+                    .map(|(&key, &used)| (!used).then_some(key)),
+                target
+                    .iter()
+                    .zip(&used_target)
+                    .map(|(&key, &used)| (!used).then_some(key)),
+            )
         } else {
             sparse_longest_block(source, &used_source, &positions)
         };
