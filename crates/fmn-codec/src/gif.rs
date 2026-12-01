@@ -13,6 +13,9 @@
 //! centisecond rounding never accumulates drift. Alpha below 128 maps
 //! to a reserved transparent index (GIF's 1-bit transparency).
 
+mod decode;
+pub use decode::{DecodedGif, GifDecodeError, decode_gif};
+
 use std::collections::BTreeMap;
 
 /// Typed refusals of the GIF encoder.
