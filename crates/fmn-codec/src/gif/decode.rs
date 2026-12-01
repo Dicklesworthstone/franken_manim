@@ -221,9 +221,10 @@ pub fn decode_gif(bytes: &[u8], max_input_bytes: u64, max_pixels: u64) -> Result
                         transparent = (gce[0] & 1 != 0).then_some(gce[3]);
                     }
                     label => {
-                        // Plain text consumes the pending graphic control;
-                        // comments and application extensions do not.
-                        if label == 0x01 {
+                        // GIF89a §12 classifies even unrecognized extensions by
+                        // label. A graphic-rendering block consumes the pending
+                        // GCE. Control and special-purpose blocks preserve it.
+                        if label <= 0x7f && label != 0x3b {
                             transparent = None;
                         }
                         input.skip_blocks()?;

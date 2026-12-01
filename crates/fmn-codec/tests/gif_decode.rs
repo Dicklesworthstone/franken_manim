@@ -38,6 +38,42 @@ fn interlaced_subrectangle_has_correct_rows_offsets_and_transparency() {
 }
 
 #[test]
+fn skipped_extensions_follow_their_graphic_control_scope() {
+    let original = hex(INTERLACED);
+    let descriptor = original.windows(3).position(|b| b == [0x2c, 2, 0]).unwrap();
+
+    // Each extension sits between the GCE and the image. Rendering blocks
+    // consume its transparency, even when their label is unfamiliar.
+    for (extension, retains_transparency) in [
+        (b"\x21\xfe\x03abc\x00".as_slice(), true), // comment
+        (b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x00\x00\x00", true), // application
+        (b"\x21\x80\x01a\x00", true),              // unknown control
+        (
+            b"\x21\x01\x0c\x00\x00\x00\x00\x04\x00\x04\x00\x01\x01\x01\x00\x01a\x00",
+            false,
+        ), // plain text
+        (b"\x21\x02\x01a\x00", false),             // unknown graphic-rendering extension
+    ] {
+        let mut bytes = original.clone();
+        bytes.splice(descriptor..descriptor, extension.iter().copied());
+        let decoded = decode_gif(&bytes, bytes.len() as u64, 55).unwrap();
+        // First pixel of the subrectangle uses palette index 0, named in the GCE.
+        let pixel = (decoded.width as usize + 2) * 4;
+        let expected = if retains_transparency {
+            [0; 4]
+        } else {
+            [0, 255, 15, 255]
+        };
+        assert_eq!(
+            &decoded.rgba[pixel..pixel + 4],
+            &expected,
+            "label {:#x}",
+            extension[1]
+        );
+    }
+}
+
+#[test]
 fn native_animation_with_local_tables_decodes_only_its_first_raster() {
     let mut random = 12345u32;
     let mut first = Vec::new();
