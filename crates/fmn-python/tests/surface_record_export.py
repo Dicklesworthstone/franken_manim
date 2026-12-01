@@ -126,6 +126,54 @@ class SurfaceRecordExportTests(unittest.TestCase):
         for obj in (surface, surface.copy(), copy.deepcopy(surface)):
             np.testing.assert_array_equal(obj.get_shader_data(), expected)
 
+    def test_camera_sorted_obj_faces_render_until_the_authored_updater_stops(self):
+        from types import SimpleNamespace
+
+        vertices = "v -2 -1.5 0.5\nv 2 -1.5 0.5\nv 0 1.5 0.5\n" + (
+            "v -2 -1.5 -0.5\nv 2 -1.5 -0.5\nv 0 1.5 -0.5\n")
+        with tempfile.TemporaryDirectory() as directory:
+            def mesh(name, faces):
+                path = Path(directory) / (name + '.obj')
+                path.write_text(vertices + faces)
+                obj = m.ThreeDModel(str(path))[0]
+                obj.deactivate_depth_test()
+                obj.set_shading(0, 0, 0)
+                colors = obj.data['rgba']
+                colors[:] = np.where((obj.get_points()[:, 2] > 0)[:, None],
+                                     [1, 0, 0, .6], [0, 0, 1, .6])
+                return obj
+
+            surface = mesh('near_first', 'f 1 2 3\nf 4 5 6\n')
+            oracle = mesh('far_first', 'f 4 5 6\nf 1 2 3\n')
+            capture = m.Camera(resolution=(64, 48))
+            def pixels(obj):
+                return capture.capture_snapshot(obj).pixels()
+            near, far = pixels(surface), pixels(oracle)
+            self.assertNotEqual(near, far)
+            location = np.array([0., 0., -10.])
+            supplied = SimpleNamespace(get_location=lambda: location.copy())
+            surface.always_sort_to_camera(supplied)
+            self.assertEqual(pixels(surface), near)
+            location[2] = 10.
+            surface.update()
+            self.assertEqual(pixels(surface), far)
+            surface.remove_updater(surface.updaters[-1])
+            location[2] = -10.
+            surface.update()
+            self.assertEqual(pixels(surface), far)
+            surface.always_sort_to_camera(supplied)
+            surface.clear_updaters()
+            location[2] = 10.
+            surface.update()
+            self.assertEqual(pixels(surface), near)
+            # Replacing a once-valid order with rewired topology restores the
+            # canonical retained mesh and leaves the custom export intact.
+            surface.sort_faces_back_to_front(m.OUT)
+            surface.triangle_indices = np.array([0, 1, 5])
+            surface.sort_faces_back_to_front(m.OUT)
+            self.assertEqual(pixels(surface), near)
+            np.testing.assert_array_equal(surface.get_triangle_indices(), [0, 1, 5])
+
     def test_bad_indices_raise_without_rewriting_source_records(self):
         surface = m.Surface(resolution=(2, 3))
         before = surface.data.copy()

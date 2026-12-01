@@ -11511,17 +11511,29 @@ class Surface(Mobject):
         return points.reshape((nu * nv, *resolution[2:]))
 
     def sort_faces_back_to_front(self, vect=None):
+        """Sort faces by their first vertex and retain that order for rendering.
+
+        UV and triangle meshes support permutations of their original faces.
+        Custom vertex tables with different topology keep their NumPy export
+        order; the retained mesh uses its original topology for those tables.
+        """
+        from fmn_python.surface_face_order import publish_face_order
+
         if vect is None:
             vect = _OUT
         tri_is = self.triangle_indices
         points = self.get_points()
         dots = _np.dot(points[tri_is[::3]], _np.asarray(vect, dtype=float).T)
         indices = _np.argsort(dots)
-        for k in range(3):
-            tri_is[k::3] = tri_is[k::3][indices]
+        ordered = tri_is.reshape(-1, 3)[indices].reshape(-1)
+        if not tri_is.flags.writeable:
+            raise ValueError("assignment destination is read-only")
+        publish_face_order(self, ordered, _surface_face_topology, _set_surface_face_order)
+        tri_is[:] = ordered
         return self
 
     def always_sort_to_camera(self, camera):
+        """Update the retained face order from this camera until the updater stops."""
         def updater(surface):
             vect = camera.get_location() - surface.get_center()
             surface.sort_faces_back_to_front(vect)

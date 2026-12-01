@@ -53,6 +53,58 @@ fn _surface_grid_resolution(target: &Bound<'_, BridgeMobject>) -> PyResult<Optio
     })?
 }
 
+type SurfaceFaceTopology = (Option<(usize, usize)>, usize);
+
+/// OBJ children are ordinary Surface shells; the Stage owns their actual topology.
+#[pyfunction]
+fn _surface_face_topology(
+    target: &Bound<'_, BridgeMobject>,
+) -> PyResult<Option<SurfaceFaceTopology>> {
+    with_stage(target, |stage, mob| {
+        let entry = stage
+            .get(mob)
+            .ok_or_else(|| StaleHandleError::new_err("surface is stale"))?;
+        let primitive = entry.render_primitive();
+        Ok(primitive
+            .surface_face_count(entry.buffer.len())
+            .map(|_| (primitive.surface_resolution(), entry.buffer.len())))
+    })?
+}
+
+#[pyfunction]
+#[pyo3(signature = (target, ordinals))]
+fn _set_surface_face_order(
+    target: &Bound<'_, BridgeMobject>,
+    ordinals: Option<&Bound<'_, PyBytes>>,
+) -> PyResult<()> {
+    with_stage(target, |stage, mob| -> PyResult<()> {
+        let entry = stage
+            .get(mob)
+            .ok_or_else(|| StaleHandleError::new_err("surface is stale"))?;
+        let count = entry
+            .render_primitive()
+            .surface_face_count(entry.buffer.len())
+            .ok_or_else(|| PyValueError::new_err("surface topology changed during face ordering"))?;
+        let order: Vec<u32> = if let Some(encoded) = ordinals {
+            let (words, tail) = encoded.as_bytes().as_chunks::<4>();
+            if !tail.is_empty() || words.len() != count {
+                return Err(PyValueError::new_err("face order must cover the current surface"));
+            }
+            words.iter().copied().map(u32::from_le_bytes).collect()
+        } else {
+            if entry.buffer.surface_face_order_for(entry.render_primitive()).is_none() {
+                return Ok(());
+            }
+            let count = u32::try_from(count)
+                .map_err(|_| PyValueError::new_err("too many surface faces"))?;
+            (0..count).collect()
+        };
+        stage
+            .set_surface_face_order(mob, &order)
+            .map_err(native_error)
+    })?
+}
+
 /// Presence is owned by the native records, including intermediate morph
 /// values. Python must not infer it from the finite inert geometry in holes.
 #[pyfunction]
@@ -327,6 +379,8 @@ fn _align_surface_grids(
 
 pub(super) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     initialization::install(module)?;
+    module.add_function(wrap_pyfunction!(_surface_face_topology, module)?)?;
+    module.add_function(wrap_pyfunction!(_set_surface_face_order, module)?)?;
     module.add_function(wrap_pyfunction!(_surface_grid_resolution, module)?)?;
     module.add_function(wrap_pyfunction!(_surface_sample_validity, module)?)?;
     module.add_function(wrap_pyfunction!(_become_schema_compatible, module)?)?;
