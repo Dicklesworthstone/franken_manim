@@ -12,6 +12,10 @@ sys.path.insert(0, str(PYTHON))
 from fmn_python.surface_face_order import _face_order
 
 
+class BridgeSurface:
+    pass
+
+
 def methods():
     parsed = ast.parse((PYTHON / "manimlib_bootstrap.py").read_text())
     names = {"Surface": ("sort_faces_back_to_front", "always_sort_to_camera", "compute_triangle_indices"),
@@ -20,13 +24,13 @@ def methods():
              for method in cls.body if getattr(method, 'name', '') in names[cls.name]]
     def publish(obj, encoded):
         obj.order = None if encoded is None else np.frombuffer(encoded, dtype="<u4").tolist()
-    env = dict(_np=np, _OUT=np.array([0., 0., 1.]), _surface_face_topology=lambda obj: obj.layout,
+    env = dict(_BridgeMobject=BridgeSurface, _np=np, _OUT=np.array([0., 0., 1.]), _surface_face_topology=lambda obj: obj.layout,
                _set_surface_face_order=publish)
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "surface_methods", "exec"), env)
     return {name: env[name] for group in names.values() for name in group}
 
 
-class Surface:
+class Surface(BridgeSurface):
     locals().update(methods())
 
     def __init__(self, resolution=None):
@@ -103,6 +107,21 @@ class SurfaceFaceOrderTests(unittest.TestCase):
             surface.sort_faces_back_to_front()
             self.assertIsNone(surface.order)
             np.testing.assert_array_equal(surface.triangle_indices, table.flatten())
+
+    def test_recompute_clears_sorted_grid_and_triangle_soup_orders(self):
+        for shape in ((2, 3), None):
+            with self.subTest(shape=shape):
+                surface = Surface(shape)
+                canonical = surface.triangle_indices.copy()
+                surface.triangle_indices = canonical.reshape(-1, 3)[::-1].flatten()
+                surface.sort_faces_back_to_front()
+                self.assertIsNotNone(surface.order)
+                np.testing.assert_array_equal(surface.compute_triangle_indices(), canonical)
+                self.assertIsNone(surface.order)
+        # Preparation uses the actual method unbound on ordinary metadata.
+        for shape in ((0, 3), (2, 2)):
+            holder = SimpleNamespace(resolution=shape)
+            self.assertEqual(len(Surface.compute_triangle_indices(holder)), 0 if 0 in shape else 6)
 
     def test_negative_indices_and_read_only_input(self):
         surface = Surface()

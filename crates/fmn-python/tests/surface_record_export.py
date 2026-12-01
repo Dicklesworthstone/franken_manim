@@ -166,6 +166,10 @@ class SurfaceRecordExportTests(unittest.TestCase):
             location[2] = 10.
             surface.update()
             self.assertEqual(pixels(surface), near)
+            surface.sort_faces_back_to_front(m.OUT)
+            self.assertEqual(pixels(surface), far)
+            np.testing.assert_array_equal(surface.compute_triangle_indices(), np.arange(6))
+            self.assertEqual(pixels(surface), near)
             # Replacing a once-valid order with rewired topology restores the
             # canonical retained mesh and leaves the custom export intact.
             surface.sort_faces_back_to_front(m.OUT)

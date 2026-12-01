@@ -11436,20 +11436,33 @@ class Surface(Mobject):
         )
 
     def compute_triangle_indices(self):
-        nu, nv = self.resolution
-        if nu == 0 or nv == 0:
-            self.triangle_indices = _np.zeros(0, dtype=int)
-            return self.triangle_indices
-        index_grid = _np.arange(nu * nv).reshape((nu, nv))
-        indices = _np.zeros(6 * (nu - 1) * (nv - 1), dtype=int)
-        indices[0::6] = index_grid[:-1, :-1].flatten()
-        indices[1::6] = index_grid[+1:, :-1].flatten()
-        indices[2::6] = index_grid[:-1, +1:].flatten()
-        indices[3::6] = index_grid[:-1, +1:].flatten()
-        indices[4::6] = index_grid[+1:, :-1].flatten()
-        indices[5::6] = index_grid[+1:, +1:].flatten()
+        """Restore canonical vertex and retained face order for this topology."""
+        resolution = getattr(self, "resolution", None)
+        if resolution is None:
+            # OBJ material children use Surface shells with native triangle soup.
+            layout = _surface_face_topology(self)
+            if layout is None or layout[0] is not None:
+                raise AttributeError("surface grid has no resolution")
+            indices = _np.arange(layout[1], dtype=int)
+        else:
+            nu, nv = resolution
+            if nu == 0 or nv == 0:
+                indices = _np.zeros(0, dtype=int)
+            else:
+                index_grid = _np.arange(nu * nv).reshape((nu, nv))
+                indices = _np.zeros(6 * (nu - 1) * (nv - 1), dtype=int)
+                indices[0::6] = index_grid[:-1, :-1].flatten()
+                indices[1::6] = index_grid[+1:, :-1].flatten()
+                indices[2::6] = index_grid[:-1, +1:].flatten()
+                indices[3::6] = index_grid[:-1, +1:].flatten()
+                indices[4::6] = index_grid[+1:, :-1].flatten()
+                indices[5::6] = index_grid[+1:, +1:].flatten()
+        # Surface alignment also uses this function on a detached metadata
+        # holder to prepare candidate topology before touching the live Stage.
+        if isinstance(self, _BridgeMobject):
+            _set_surface_face_order(self, None)
         self.triangle_indices = indices
-        return self.triangle_indices
+        return indices
 
     def get_triangle_indices(self):
         if "surface_validity" in self.data.dtype.names:

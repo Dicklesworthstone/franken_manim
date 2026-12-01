@@ -191,8 +191,10 @@ def install_surface_textures(native: Any) -> None:
         return self
 
     def mesh_indices(self):
-        self.triangle_indices = np.arange(self.n_records(), dtype=int)
-        return self.triangle_indices
+        indices = np.arange(self.n_records(), dtype=int)
+        g["_set_surface_face_order"](self, None)
+        self.triangle_indices = indices
+        return indices
 
     _method(Textured, "__init__", surface_init)
     _method(Geometry, "__init__", geometry_init)

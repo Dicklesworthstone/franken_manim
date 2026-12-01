@@ -77,10 +77,15 @@ fn _set_surface_face_order(
     target: &Bound<'_, BridgeMobject>,
     ordinals: Option<&Bound<'_, PyBytes>>,
 ) -> PyResult<()> {
-    with_stage(target, |stage, mob| -> PyResult<()> {
+    let result = with_stage(target, |stage, mob| -> PyResult<()> {
         let entry = stage
             .get(mob)
             .ok_or_else(|| StaleHandleError::new_err("surface is stale"))?;
+        if ordinals.is_none()
+            && entry.buffer.surface_face_order_for(entry.render_primitive()).is_none()
+        {
+            return Ok(());
+        }
         let count = entry
             .render_primitive()
             .surface_face_count(entry.buffer.len())
@@ -92,9 +97,6 @@ fn _set_surface_face_order(
             }
             words.iter().copied().map(u32::from_le_bytes).collect()
         } else {
-            if entry.buffer.surface_face_order_for(entry.render_primitive()).is_none() {
-                return Ok(());
-            }
             let count = u32::try_from(count)
                 .map_err(|_| PyValueError::new_err("too many surface faces"))?;
             (0..count).collect()
@@ -102,7 +104,16 @@ fn _set_surface_face_order(
         stage
             .set_surface_face_order(mob, &order)
             .map_err(native_error)
-    })?
+    })
+    .and_then(std::convert::identity);
+    match result {
+        // A public init hook can compute its index table before construction
+        // has given the shell a nursery. There is no retained order to clear.
+        Err(error) if ordinals.is_none() && error.is_instance_of::<StaleHandleError>(target.py()) => {
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 /// Presence is owned by the native records, including intermediate morph
