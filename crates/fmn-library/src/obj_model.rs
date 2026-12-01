@@ -1061,6 +1061,7 @@ impl ObjPlacement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreeDModel {
     mesh: ObjMesh,
+    render_primitive: RenderPrimitive,
     vertex_colors: ObjVertexColors,
     height: f64,
     color: Srgb,
@@ -1085,6 +1086,7 @@ impl ThreeDModel {
         Ok(Self {
             mesh,
             vertex_colors,
+            render_primitive: RenderPrimitive::TriangleMesh,
             height: DEFAULT_MODEL_HEIGHT,
             color: GREY,
             opacity: 1.0,
@@ -1121,6 +1123,14 @@ impl ThreeDModel {
     #[must_use]
     pub fn with_depth_test(mut self, depth_test: bool) -> Self {
         self.depth_test = depth_test;
+        self
+    }
+
+    /// Sort triangles back to front for each captured camera. Triangles at
+    /// equal depth retain their authored order.
+    #[must_use]
+    pub fn always_sort_to_camera(mut self) -> Self {
+        self.render_primitive = RenderPrimitive::CameraSortedTriangleMesh;
         self
     }
 
@@ -1204,7 +1214,7 @@ impl From<ThreeDModel> for Mobject {
         };
         Mobject::from_buffer(buffer)
             .with_uniforms(uniforms)
-            .with_render_primitive(RenderPrimitive::TriangleMesh)
+            .with_render_primitive(model.render_primitive)
             .with_z_index(model.z_index)
     }
 }

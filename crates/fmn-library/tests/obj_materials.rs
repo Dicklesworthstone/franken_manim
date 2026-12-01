@@ -123,6 +123,26 @@ fn geometry_authority_and_contiguous_painter_order_are_preserved() {
         vec![Some("A"), Some("B"), Some("A")]
     );
     assert_eq!(doc.runs()[2].triangles, 2..3);
+    let materials = BTreeMap::from([("A".into(), material()), ("B".into(), material())]);
+    let mesh = doc
+        .clone()
+        .always_sort_to_camera()
+        .to_mobject(3., &materials, &BTreeMap::new())
+        .unwrap();
+    let authored = doc.to_mobject(3., &materials, &BTreeMap::new()).unwrap();
+    assert_eq!(mesh.submobjects.len(), 3);
+    for (sorted, original) in mesh.submobjects.iter().zip(&authored.submobjects) {
+        assert_eq!(
+            sorted.render_primitive,
+            RenderPrimitive::CameraSortedTriangleMesh
+        );
+        assert_eq!(original.render_primitive, RenderPrimitive::TriangleMesh);
+        assert_eq!(
+            sorted.buffer.read_column("point"),
+            original.buffer.read_column("point")
+        );
+    }
+
     assert_eq!(
         doc.material_names().into_iter().collect::<Vec<_>>(),
         vec!["A", "B"]
@@ -901,6 +921,77 @@ fn imported_vertex_colors_render_the_interpolated_triangle_through_both_loaders(
         let actual = stage(model);
         for threads in [1, 4] {
             assert_eq!(render_model(&actual, threads), expected);
+        }
+    }
+}
+
+#[test]
+fn obj_face_sorting_follows_the_camera_for_plain_and_material_models() {
+    const VERTICES: &str = "v -2 -1.5 .5 1 0 0\nv 2 -1.5 .5 1 0 0\nv 0 1.5 .5 1 0 0\n\
+        v -2 -1.5 -.5 0 0 1\nv 2 -1.5 -.5 0 0 1\nv 0 1.5 -.5 0 0 1\n\
+        vt .25 .5\nvt .75 .5\nusemtl layers\n";
+    let near = "f 1/1 2/1 3/1\n";
+    let far = "f 4/2 5/2 6/2\n";
+    let near_first = format!("{VERTICES}{near}{far}");
+    let far_first = format!("{VERTICES}{far}{near}");
+    let build = |source: &str, sorted: bool| {
+        let model = fmn_library::ThreeDModel::from_obj(source.as_bytes())
+            .unwrap()
+            .with_depth_test(false);
+        let document = ObjDocument::parse(source.as_bytes()).unwrap();
+        let (model, document) = if sorted {
+            (
+                model.always_sort_to_camera(),
+                document.always_sort_to_camera(),
+            )
+        } else {
+            (model, document)
+        };
+        let layered = |material: ObjMaterial, images| {
+            document
+                .to_mobject(3., &BTreeMap::from([("layers".into(), material)]), &images)
+                .unwrap()
+        };
+        let mapped = ObjMaterial {
+            texture: Some("colors.png".into()),
+            ..material()
+        };
+        [
+            Mobject::from(model),
+            layered(material(), BTreeMap::new()),
+            layered(mapped, BTreeMap::from([("layers".into(), image())])),
+        ]
+        .map(|model| {
+            let mut stage = Stage::new();
+            let root = stage.add(model);
+            stage.add_to_scene(root).unwrap();
+            stage
+        })
+    };
+    let sorted = build(&near_first, true);
+    let authored = [build(&far_first, false), build(&near_first, false)];
+    let (mut camera, mut renderer) = map_camera_renderer(1);
+    for (phi, order) in [(0., 0), (std::f64::consts::PI, 1), (0., 0)] {
+        camera
+            .frame_mut()
+            .set_euler_angles(None, Some(phi), None)
+            .unwrap();
+        let mut pixels = |stage: &Stage| {
+            renderer.render_with_camera(stage, &camera).unwrap();
+            renderer.frame().plane(0).to_vec()
+        };
+        for (index, stage) in sorted.iter().enumerate() {
+            let expected = pixels(&authored[order][index]);
+            assert_ne!(
+                expected,
+                pixels(&authored[1 - order][index]),
+                "face order must affect image {index}"
+            );
+            assert_eq!(
+                pixels(stage),
+                expected,
+                "wrong face order for image {index}"
+            );
         }
     }
 }

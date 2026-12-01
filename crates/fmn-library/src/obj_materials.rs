@@ -135,6 +135,7 @@ pub struct ObjMaterialRun {
 #[derive(Debug, Clone)]
 pub struct ObjDocument {
     mesh: ObjMesh,
+    render_primitive: RenderPrimitive,
     vertex_colors: ObjVertexColors,
     libraries: Vec<String>,
     runs: Vec<ObjMaterialRun>,
@@ -219,6 +220,7 @@ impl ObjDocument {
         }
         Ok(Self {
             mesh,
+            render_primitive: RenderPrimitive::TriangleMesh,
             vertex_colors,
             libraries,
             runs,
@@ -250,6 +252,15 @@ impl ObjDocument {
             .iter()
             .filter_map(|run| run.material.clone())
             .collect()
+    }
+
+    /// Sort triangles back to front within each contiguous material run for
+    /// each captured camera. Material runs keep their authored order, and
+    /// triangles at equal depth keep their order within the run.
+    #[must_use]
+    pub fn always_sort_to_camera(mut self) -> Self {
+        self.render_primitive = RenderPrimitive::CameraSortedTriangleMesh;
+        self
     }
 
     /// Compose a complete native model before publishing it into a Stage.
@@ -363,7 +374,7 @@ impl ObjDocument {
                 }
             }
             let mut child = Mobject::from_buffer(buffer)
-                .with_render_primitive(RenderPrimitive::TriangleMesh)
+                .with_render_primitive(self.render_primitive)
                 .with_uniforms(Uniforms {
                     shading: MODEL_SHADING,
                     depth_test: true,
