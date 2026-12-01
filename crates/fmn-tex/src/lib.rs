@@ -36,6 +36,7 @@
 
 mod engine;
 mod error;
+mod glyph_outlines;
 mod memory_cache;
 mod preamble;
 mod request;

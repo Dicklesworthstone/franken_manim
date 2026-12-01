@@ -175,6 +175,7 @@ pub struct TexEngine {
     fingerprint: CacheKey,
     cache: Mutex<Option<Arc<Namespace>>>,
     memory_cache: Mutex<MemoryCache>,
+    glyph_outlines: crate::glyph_outlines::GlyphOutlines,
     persistent_hits: AtomicU64,
     persistent_bytes_read: AtomicU64,
     persistent_bytes_written: AtomicU64,
@@ -236,6 +237,7 @@ impl TexEngine {
             fingerprint,
             cache: Mutex::new(None),
             memory_cache: Mutex::new(MemoryCache::default()),
+            glyph_outlines: Default::default(),
             persistent_hits: AtomicU64::new(0),
             persistent_bytes_read: AtomicU64::new(0),
             persistent_bytes_written: AtomicU64::new(0),
@@ -718,27 +720,36 @@ impl TexEngine {
         prim: Prim,
     ) -> Result<Vec<PathContour>, TexError> {
         let layout = &typeset.layout;
-        let single = match prim {
-            Prim::Glyph(i) => Layout {
-                glyphs: vec![layout.glyphs.get(i).cloned().ok_or(TexError::BadPrim {
+        match prim {
+            Prim::Glyph(i) => {
+                let glyph = layout.glyphs.get(i).ok_or_else(|| TexError::BadPrim {
                     what: format!("glyph {i} of {}", layout.glyphs.len()),
-                })?],
-                ..Layout::default()
-            },
-            Prim::Rule(i) => Layout {
-                rules: vec![layout.rules.get(i).cloned().ok_or(TexError::BadPrim {
+                })?;
+                self.glyph_outlines
+                    .resolve(&self.math, glyph)
+                    .map_err(TexError::Math)
+            }
+            Prim::Rule(i) => {
+                let rule = layout.rules.get(i).ok_or_else(|| TexError::BadPrim {
                     what: format!("rule {i} of {}", layout.rules.len()),
-                })?],
-                ..Layout::default()
-            },
-            Prim::Path(i) => Layout {
-                paths: vec![layout.paths.get(i).cloned().ok_or(TexError::BadPrim {
+                })?;
+                fmd_math::paths::resolve_paths(
+                    &self.math,
+                    &Layout {
+                        rules: vec![rule.clone()],
+                        ..Layout::default()
+                    },
+                )
+                .map_err(TexError::Math)
+            }
+            Prim::Path(i) => layout
+                .paths
+                .get(i)
+                .map(|path| path.contours.clone())
+                .ok_or_else(|| TexError::BadPrim {
                     what: format!("path {i} of {}", layout.paths.len()),
-                })?],
-                ..Layout::default()
-            },
-        };
-        fmd_math::paths::resolve_paths(&self.math, &single).map_err(TexError::Math)
+                }),
+        }
     }
 
     /// Warm the cache for a batch of strings, in parallel, before the
