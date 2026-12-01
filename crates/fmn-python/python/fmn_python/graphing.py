@@ -399,10 +399,50 @@ def _graph_range(values, density):
     return (start, stop) if len(values) == 2 else (start, stop, step)
 
 
+def _first_quadratic_crossing(start, handle, end, x):
+    """First t in [0,1] where a scalar quadratic Bézier takes the value x."""
+    if start == x:
+        return 0.
+    # Scale by an exact power of two before forming differences and products.
+    # Charts can express ordinary world geometry in very large or small units.
+    exponent = math.frexp(max(abs(start), abs(handle), abs(end), abs(x)))[1]
+    start, handle, end, x = (math.ldexp(value, -exponent)
+                              for value in (start, handle, end, x))
+    slope = handle - start
+    curvature = (end - handle) - slope
+    offset = start - x
+    roots = [1.] if end == x else []
+    if curvature == 0:
+        if slope != 0:
+            roots.append(-offset / (2 * slope))
+    else:
+        discriminant = slope * slope - curvature * offset
+        if discriminant >= 0:
+            # The two roots have product offset / curvature. Choose the sign
+            # which adds magnitudes, then recover the other without cancellation.
+            q = -slope - math.copysign(math.sqrt(discriminant), slope)
+            if q != 0:
+                roots.extend((q / curvature, offset / q))
+    return min((t for t in roots if 0 <= t <= 1), default=None)
+
+
 def _install_graph_queries(native):
     g = vars(native)
     Coordinates, VMobject, np = g["CoordinateSystem"], g["VMobject"], g["_np"]
     original_graph = Coordinates.get_graph
+    Axes = g.get("Axes")
+    chart_methods = {}
+    curve_methods = {}
+    if Axes is not None and g.get("_FMN_COORDINATE_MAPPING_INSTALLED"):
+        chart_methods = {name: getattr(Axes, name) for name in
+                         ("p2c", "point_to_coords", "c2p", "coords_to_point")}
+        curve_methods = {name: getattr(VMobject, name) for name in
+                         ("get_points", "get_num_curves", "get_num_points",
+                          "get_nth_curve_points", "get_nth_curve_function")}
+
+    def stock_methods(obj, methods):
+        return all(getattr(getattr(obj, name), "__func__", None) is method
+                   for name, method in methods.items())
 
     def get_graph(self, function, x_range=None, bind=False, **kwargs):
         if not callable(function):
@@ -476,6 +516,21 @@ def _install_graph_queries(native):
         # A null curve is a topological break, not a drawable chord. Searching
         # it would return invented points across a pole or missing interval.
         breaks = {int(end) // 2 for end in ends[:-1]}
+        if (chart_methods and isinstance(self, Axes)
+                and stock_methods(self, chart_methods) and stock_methods(graph, curve_methods)):
+            # Affine projection commutes with the stock quadratic evaluator.
+            # Map the live control points once, discard curves outside their
+            # control hull, and search the remaining curves in drawing order.
+            xs = self.p2c(graph.get_points())[0]
+            a, h, b = xs[:-1:2], xs[1::2], xs[2::2]
+            candidates = ((np.minimum(np.minimum(a, h), b) <= x)
+                          & (x <= np.maximum(np.maximum(a, h), b)))
+            candidates[ends[:-1] // 2] = False
+            for index in np.flatnonzero(candidates):
+                t = _first_quadratic_crossing(float(a[index]), float(h[index]), float(b[index]), x)
+                if t is not None:
+                    return point(graph.get_nth_curve_function(int(index))(t))
+            return None
         for index in range(n_points // 2):
             if index in breaks:
                 continue

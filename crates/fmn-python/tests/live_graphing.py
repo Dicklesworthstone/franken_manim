@@ -175,6 +175,15 @@ class LiveGraphingAcceptance(unittest.TestCase):
         graph.reverse_points()
         np.testing.assert_allclose(axes.i2gp(1, graph), axes.c2p(1, 2 * ((math.sqrt(5) - 1) / 2) ** 2), atol=2e-5)
 
+    def test_folded_geometric_graph_chooses_the_first_real_intersection(self):
+        axes = self.axes()
+        graph = m.VMobject().set_points([axes.c2p(0, 0), axes.c2p(2, 1), axes.c2p(0, 2)])
+        np.testing.assert_allclose(axes.i2gp(.75, graph), axes.c2p(.75, .5), atol=2e-5)
+        np.testing.assert_allclose(axes.i2gp(1, graph), axes.c2p(1, 1), atol=2e-5)
+        self.assertIsNone(axes.i2gp(1.1, graph))
+        graph.reverse_points()
+        np.testing.assert_allclose(axes.i2gp(.75, graph), axes.c2p(.75, 1.5), atol=2e-5)
+
     def test_native_callback_failure_preserves_last_graph_and_next_wait_recovers(self):
         axes = self.axes()
         should_fail = [False]

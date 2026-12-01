@@ -173,6 +173,95 @@ def fixture():
     return native
 
 
+class AffineGraphIntersectionTests(unittest.TestCase):
+    def setUp(self):
+        from fmn_python.coordinate_mapping import install_coordinate_mapping
+
+        self.native = fixture()
+        self.visited = []
+        vmobject = self.native.VMobject
+        build_curve = vmobject.get_nth_curve_function
+
+        def evaluator(graph, index):
+            self.visited.append(index)
+            return build_curve(graph, index)
+
+        vmobject.get_nth_curve_function = evaluator
+        vmobject.get_nth_curve_points = lambda graph, i: graph.points[2*i:2*i+3]
+
+        class Axis:
+            def __init__(self, start, end):
+                self._get_start = lambda: start
+                self._get_end = lambda: end
+
+        class Axes(self.native.CoordinateSystem):
+            def __init__(self):
+                super().__init__()
+                self.shift[:] = [4, -2, 3]
+                self.transform[:] = [[0, 2, 0], [2, 1, 0], [2, -1, 1]]
+                self.axes = [Axis(self.shift, self.shift + self.transform[:, i]) for i in (0, 1)]
+
+            def get_all_ranges(self):
+                return [(0, 1, 1), (0, 1, 1)]
+
+            coords_to_point = self.native.CoordinateSystem.c2p
+            point_to_coords = self.native.CoordinateSystem.p2c
+
+            def p2c(self, points):
+                return self.point_to_coords(points)
+
+        self.native.Axes = Axes
+        install_coordinate_mapping(self.native)
+        graphing.install_graphing(self.native)
+        self.axes = Axes()
+
+    def test_repeated_x_extremum_and_branch_order(self):
+        # x(t)=4t(1-t), y(t)=2t, with two different scene points at x=.75.
+        axes = self.axes
+        graph = self.native.VMobject(axes.c2p([0, 2, 0], [0, 1, 2]))
+        for x, y in ((0., 0.), (.75, .5), (1., 1.)):
+            np.testing.assert_allclose(axes.i2gp(x, graph), axes.c2p(x, y), atol=1e-12)
+        self.assertIsNone(axes.i2gp(1.01, graph))
+        graph.points[:] = graph.points[::-1].copy()
+        np.testing.assert_allclose(axes.i2gp(.75, graph), axes.c2p(.75, 1.5), atol=1e-12)
+
+    def test_late_endpoint_does_not_hide_earlier_crossing(self):
+        axes = self.axes
+        # x(t)=6t-4t² crosses its endpoint x=2 at t=.5 and t=1.
+        graph = self.native.VMobject(axes.c2p([0, 3, 2], [0, 1, 2]))
+        np.testing.assert_allclose(axes.i2gp(2., graph), axes.c2p(2, 1), atol=1e-12)
+
+    def test_live_path_skips_gaps_and_only_evaluates_matching_curve(self):
+        axes = self.axes
+        xs = np.linspace(0, 100, 201)
+        graph = self.native.VMobject().set_points_as_corners(axes.c2p(xs, 3+xs))
+        graph.add_subpath(axes.c2p([110, 112, 110], [3, 4, 5]))
+        self.assertIsNone(axes.i2gp(105., graph))
+        self.assertEqual(self.visited, [])
+        np.testing.assert_allclose(axes.i2gp(110.75, graph), axes.c2p(110.75, 3.5), atol=1e-10)
+        self.assertEqual(self.visited, [201])
+        graph.points[:] += axes.transform[:, 0] * 2
+        self.assertIsNone(axes.i2gp(110.75, graph))
+
+    def test_authored_inverse_or_curve_evaluator_uses_public_queries(self):
+        axes = self.axes
+        graph = self.native.VMobject(axes.c2p([0, 1, 2], [0, 1, 2]))
+        inverse = axes.p2c
+        queries = []
+
+        def authored(point):
+            self.assertEqual(point.shape, (3,))
+            queries.append(point)
+            return inverse(point)
+
+        axes.p2c = authored
+        np.testing.assert_allclose(axes.i2gp(.75, graph), axes.c2p(.75, .75), atol=1e-6)
+        self.assertGreater(len(queries), 2)
+        del axes.p2c
+        graph.get_nth_curve_function = lambda i: lambda t: axes.c2p(4+t, 2+t)
+        np.testing.assert_allclose(axes.i2gp(4.5, graph), axes.c2p(4.5, 2.5), atol=1e-6)
+
+
 class LiveGraphTests(unittest.TestCase):
     def setUp(self):
         self.native = fixture()
