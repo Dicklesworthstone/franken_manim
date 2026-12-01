@@ -2,6 +2,7 @@
 import copy
 import re
 import unittest
+from unittest.mock import patch
 
 import manimlib as m
 import numpy as np
@@ -31,6 +32,17 @@ class TextSelectionTests(unittest.TestCase):
         self.assertEqual(tuple(map(id, literal)), tuple(map(id, pattern)))
         self.assertGreater(len(literal), 0)
         self.assertEqual(tuple(map(id, literal)), tuple(map(id, text.select_part('café', 1))))
+
+    def test_batch_selectors_preserve_runtime_replacements_on_the_base_class(self):
+        text = m.Text('αβα')
+        select = text.get_submob_indices_lists_by_selector
+        self.assertEqual(select('α'), [[0], [2]])
+        with patch.object(m.StringMobject, '_byte_span', lambda self, span: (2, 4)):
+            self.assertEqual(select('α'), [[1], [1]])
+        # A custom finder can return raw Python slice boundaries and a generator.
+        with patch.object(m.StringMobject, 'find_spans_by_selector',
+                          lambda self, selector: iter([(-1, None), (0, 1)])):
+            self.assertEqual(select('α'), [[2], [0]])
 
     def test_authored_selector_dispatch_preserves_argument_forms(self):
         calls = []

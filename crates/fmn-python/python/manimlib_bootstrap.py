@@ -7959,7 +7959,23 @@ class StringMobject(SVGMobject, _abc.ABC):
         )
 
     def _selector_byte_spans(self, selector):
-        return [self._byte_span(span) for span in self.find_spans_by_selector(selector)]
+        find = self.find_spans_by_selector
+        spans = find(selector)
+        if (getattr(find, "__func__", None) is not _DEFAULT_STRING_FIND_SPANS
+                or getattr(self._byte_span, "__func__", None) is not _DEFAULT_STRING_BYTE_SPAN
+                or len(spans) < 2):
+            return [self._byte_span(span) for span in spans]
+        if self.string.isascii():
+            return spans
+        # The built-in selector returns normalized character indices. Encode
+        # each interval between needed boundaries once, even for repeated text.
+        byte_offsets = {}
+        previous = offset = 0
+        for index in sorted({index for span in spans for index in span}):
+            offset += len(self.string[previous:index].encode("utf-8"))
+            byte_offsets[index] = offset
+            previous = index
+        return [(byte_offsets[start], byte_offsets[end]) for start, end in spans]
 
     def _string_submobject(self, ordinal):
         current = self
@@ -8019,6 +8035,11 @@ class StringMobject(SVGMobject, _abc.ABC):
 
     def get_string(self):
         return self.string
+
+
+# Identity at class definition also detects later replacements on the base class.
+_DEFAULT_STRING_FIND_SPANS = StringMobject.find_spans_by_selector
+_DEFAULT_STRING_BYTE_SPAN = StringMobject._byte_span
 
 
 class MarkupText(StringMobject):

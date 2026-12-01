@@ -73,12 +73,24 @@ impl SpanMapData {
     /// order. The full typeset and this compact map share one selector.
     #[must_use]
     pub fn select(&self, range: (usize, usize)) -> Vec<usize> {
-        fmn_tex::select_source_spans(
-            self.entries
-                .iter()
-                .map(|entry| fmn_tex::Span::new(entry.start, entry.end)),
-            fmn_tex::Span::new(range.0, range.1),
-        )
+        fmn_tex::select_source_spans(self.source_spans(), fmn_tex::Span::new(range.0, range.1))
+    }
+
+    fn source_spans(&self) -> impl Iterator<Item = fmn_tex::Span> + '_ {
+        self.entries
+            .iter()
+            .map(|entry| fmn_tex::Span::new(entry.start, entry.end))
+    }
+
+    /// Resolve a batch of UTF-8 ranges in caller order, retaining the emission
+    /// order within each selected group.
+    #[must_use]
+    pub fn select_ranges(&self, ranges: &[(usize, usize)]) -> Vec<Vec<usize>> {
+        let ranges: Vec<_> = ranges
+            .iter()
+            .map(|&(start, end)| fmn_tex::Span::new(start, end))
+            .collect();
+        fmn_tex::select_source_ranges(self.source_spans(), &ranges)
     }
 
     /// Non-overlapping literal occurrences as UTF-8 source byte ranges.
@@ -98,10 +110,10 @@ impl SpanMapData {
     /// without owning that command's ink.
     #[must_use]
     pub fn occurrences(&self, needle: &str) -> Vec<Vec<usize>> {
-        Self::find_occurrences(&self.source, needle)
-            .into_iter()
-            .map(|range| self.select(range))
-            .collect()
+        fmn_tex::select_source_ranges(
+            self.source_spans(),
+            &fmn_tex::find_occurrences(&self.source, needle),
+        )
     }
 }
 
@@ -317,6 +329,31 @@ mod tests {
         for range in ranges {
             assert_eq!(data.select(range), text.select(range));
             assert_eq!(data.select(range).len(), 4);
+        }
+    }
+
+    #[test]
+    fn batch_selections_preserve_shared_boundaries_overlaps_and_painter_order() {
+        let data = SpanMapData {
+            source: "éπx".into(),
+            entries: [(4, 5), (0, 4), (2, 2), (0, 2), (2, 4)]
+                .into_iter()
+                .map(|(start, end)| SpanMapEntry {
+                    start,
+                    end,
+                    kind: SpanKindU8::MathGlyph,
+                })
+                .collect(),
+        };
+        for ranges in [
+            vec![(0, 2), (2, 2), (2, 4), (4, 5)],
+            vec![(0, 2), (0, 4), (2, 5)],
+            vec![(2, 5), (0, 5), (0, 2), (0, 2), (2, 2)],
+        ] {
+            assert_eq!(
+                data.select_ranges(&ranges),
+                ranges.into_iter().map(|r| data.select(r)).collect::<Vec<_>>()
+            );
         }
     }
 

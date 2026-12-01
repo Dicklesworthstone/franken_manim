@@ -52,7 +52,7 @@ pub use request::TypesetRequest;
 pub use session::{TexSession, TypesetSessionReport};
 pub use typeset::{
     KEYWORD_INK_COMMANDS, Prim, Sub, TYPESET_DOCUMENT_LIMIT_BYTES, TYPESET_FORMAT_VERSION, Typeset,
-    TypesetError, select_source_spans,
+    TypesetError, select_source_ranges, select_source_spans,
 };
 
 // The math surface consumers need alongside the engine: placed-layout

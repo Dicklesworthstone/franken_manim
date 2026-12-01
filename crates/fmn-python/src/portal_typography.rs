@@ -82,17 +82,15 @@ fn _string_span_selections(
     selections: Vec<(usize, usize)>,
 ) -> PyResult<Vec<Vec<usize>>> {
     let data = string_span_map(source, spans)?;
-    selections
-        .into_iter()
-        .map(|range @ (start, end)| {
-            if start > end || source.get(start..end).is_none() {
-                return Err(super::tex_error(
-                    "string selections must be valid UTF-8 byte intervals",
-                ));
-            }
-            Ok(data.select(range))
-        })
-        .collect()
+    if selections
+        .iter()
+        .any(|&(start, end)| source.get(start..end).is_none())
+    {
+        return Err(super::tex_error(
+            "string selections must be valid UTF-8 byte intervals",
+        ));
+    }
+    Ok(data.select_ranges(&selections))
 }
 
 /// Match complete source occurrences without reclaiming already-owned parts.

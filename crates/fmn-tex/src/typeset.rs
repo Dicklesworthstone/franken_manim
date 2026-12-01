@@ -333,6 +333,45 @@ pub fn select_source_spans(spans: impl IntoIterator<Item = Span>, selection: Spa
         .collect()
 }
 
+/// Select whole primitives for a batch of source ranges. Results retain
+/// selection order and emission order, including empty groups and shared
+/// boundaries. Literal and regex matches have ordered starts and ends, so
+/// binary search locates their containing ranges in one pass over the ink.
+#[must_use]
+pub fn select_source_ranges(
+    spans: impl IntoIterator<Item = Span>,
+    ranges: &[Span],
+) -> Vec<Vec<usize>> {
+    match ranges {
+        [] => return Vec::new(),
+        [range] => return vec![select_source_spans(spans, *range)],
+        _ => {}
+    }
+    let mut groups = vec![Vec::new(); ranges.len()];
+    let ordered = ranges
+        .windows(2)
+        .all(|w| w[0].start <= w[1].start && w[0].end <= w[1].end);
+    for (ordinal, ink) in spans.into_iter().enumerate() {
+        if ordered {
+            let first = ranges.partition_point(|range| range.end < ink.end);
+            let past = ranges.partition_point(|range| range.start <= ink.start);
+            if first < past {
+                for group in &mut groups[first..past] {
+                    group.push(ordinal);
+                }
+            }
+        } else {
+            // Mixed selectors can supply nested, duplicate, or reversed-order ranges.
+            for (range, group) in ranges.iter().zip(&mut groups) {
+                if range.start <= ink.start && ink.end <= range.end {
+                    group.push(ordinal);
+                }
+            }
+        }
+    }
+    groups
+}
+
 /// A typeset string: the layout, the submobject table, and the source.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Typeset {
@@ -406,10 +445,10 @@ impl Typeset {
     /// `TransformMatchingTex` surface, by source identity (§11.3).
     #[must_use]
     pub fn occurrences(&self, needle: &str) -> Vec<Vec<usize>> {
-        fmd_math::find_occurrences(&self.source, needle)
-            .into_iter()
-            .map(|span| self.select(span))
-            .collect()
+        select_source_ranges(
+            self.subs.iter().map(|sub| sub.span),
+            &fmd_math::find_occurrences(&self.source, needle),
+        )
     }
 
     // ── The cache payload codec ─────────────────────────────────────────
