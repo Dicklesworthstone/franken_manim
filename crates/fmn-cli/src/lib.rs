@@ -5475,19 +5475,34 @@ impl PreRunCounter {
         }
     }
 
-    fn count_capture(&mut self) -> Result<(), IntegrationError> {
+    fn count_frames(&mut self, frames: u64) -> Result<(), IntegrationError> {
         if self.segments_only && !self.segment_active {
             return Ok(());
         }
         self.frames = self
             .frames
-            .checked_add(1)
+            .checked_add(frames)
             .ok_or_else(|| IntegrationError::new("prerun", "frame count exhausted"))?;
         Ok(())
     }
 }
 
 impl SceneSink for PreRunCounter {
+    fn accepts_pure_segments(&self) -> bool {
+        true
+    }
+
+    fn capture_pure_segment(
+        &mut self,
+        segment: &fmn::animation::pure_frame::PureSegment,
+    ) -> Result<(), IntegrationError> {
+        // Choreo still finishes the proven program on the owner. The prerun
+        // only needs its nominal sample count, even for an animated play.
+        let frames = u64::try_from(segment.frame_count())
+            .map_err(|_| IntegrationError::new("prerun", "negative segment frame count"))?;
+        self.count_frames(frames)
+    }
+
     fn capture_state_required(&self) -> bool {
         false
     }
@@ -5497,7 +5512,7 @@ impl SceneSink for PreRunCounter {
         _: CaptureReason,
         _: fmn_scene::studio_bridge::FrameMetadata,
     ) -> Result<(), IntegrationError> {
-        self.count_capture()
+        self.count_frames(1)
     }
 
     fn event(&mut self, event: LifecycleEvent) -> Result<(), IntegrationError> {
@@ -5518,7 +5533,7 @@ impl SceneSink for PreRunCounter {
         _reason: CaptureReason,
         _packet: fmn_scene::studio_bridge::FramePacket,
     ) -> Result<(), IntegrationError> {
-        self.count_capture()
+        self.count_frames(1)
     }
 }
 
@@ -5658,6 +5673,22 @@ impl<'a> SubdividedRenderSink<'a> {
 }
 
 impl SceneSink for SubdividedRenderSink<'_> {
+    fn accepts_pure_segments(&self) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|active| active.sink.accepts_pure_segments())
+    }
+
+    fn capture_pure_segment(
+        &mut self,
+        segment: &fmn::animation::pure_frame::PureSegment,
+    ) -> Result<(), IntegrationError> {
+        let active = self.current.as_mut().ok_or_else(|| {
+            IntegrationError::new("subdivide", "pure segment arrived without an active output")
+        })?;
+        active.sink.capture_pure_segment(segment)
+    }
+
     fn capture_state_required(&self) -> bool {
         self.current
             .as_ref()
@@ -5704,15 +5735,16 @@ impl SceneSink for SubdividedRenderSink<'_> {
     }
 
     fn event(&mut self, event: LifecycleEvent) -> Result<(), IntegrationError> {
-        match event.phase {
-            LifecyclePhase::DriveSegment if !event.skipping => {
-                self.begin(event.play_index, event.time.frames())
-            }
-            LifecyclePhase::FinishSegment if !event.skipping => {
-                self.finish_current(event.play_index, event.time.frames())
-            }
-            _ => Ok(()),
+        if event.phase == LifecyclePhase::DriveSegment && !event.skipping {
+            self.begin(event.play_index, event.time.frames())?;
         }
+        if let Some(active) = self.current.as_mut() {
+            active.sink.event(event)?;
+        }
+        if event.phase == LifecyclePhase::FinishSegment && !event.skipping {
+            self.finish_current(event.play_index, event.time.frames())?;
+        }
+        Ok(())
     }
 
     fn capture(

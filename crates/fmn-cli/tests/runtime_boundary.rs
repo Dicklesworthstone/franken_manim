@@ -876,8 +876,17 @@ fn prerun_and_subdivide_drive_real_per_segment_outputs() {
     assert!(records[0].contains("\"kind\":\"prerun\""));
     assert!(records[0].contains("\"frames\":3"));
     assert!(records[0].contains("\"segments\":2"));
+    let mut subdivision_payload = Vec::new();
     for (index, frames) in [2, 1].into_iter().enumerate() {
         let record = records[index + 1];
+        assert!(
+            record.contains("\"pure_segments\":1,\"serial_segments\":0"),
+            "{record}"
+        );
+        assert!(
+            record.contains(&format!("\"pure_frames\":{frames}")),
+            "{record}"
+        );
         assert!(record.contains("\"kind\":\"render\""), "{record}");
         assert!(
             record.contains(&format!("\"subdivision\":{index}")),
@@ -887,6 +896,8 @@ fn prerun_and_subdivide_drive_real_per_segment_outputs() {
         let artifact = root.join(format!("circle_shift.v1/{index:05}.y4m"));
         let bytes = std::fs::read(&artifact).expect("read subdivided y4m artifact");
         assert!(bytes.starts_with(b"YUV4MPEG2 W96 H54 F8:1"));
+        let header_end = bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+        subdivision_payload.extend_from_slice(&bytes[header_end..]);
         assert_eq!(
             bytes
                 .windows(6)
@@ -901,6 +912,29 @@ fn prerun_and_subdivide_drive_real_per_segment_outputs() {
                 .is_file()
         );
     }
+
+    // Each subdivision restarts its output sequence at zero, but samples
+    // must use the original scene clock and match the continuous export.
+    let continuous_root = output_root("subdivide-continuous-reference");
+    let continuous = run_clean(&[
+        "--robot",
+        "--format",
+        "y4m",
+        "--resolution",
+        "96x54",
+        "--fps",
+        "8",
+        "--threads",
+        "1",
+        "--video_dir",
+        continuous_root.to_str().unwrap(),
+        BUILTIN_SCENE_SOURCE,
+        "circle_shift.v1",
+    ]);
+    assert!(continuous.status.success(), "{continuous:?}");
+    let bytes = std::fs::read(continuous_root.join("circle_shift.y4m")).unwrap();
+    let header_end = bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    assert_eq!(subdivision_payload, &bytes[header_end..]);
 
     let compiled_root = output_root("prerun-subdivide-compiled");
     let source = compiled_root.join("two_waits.fmtl");
