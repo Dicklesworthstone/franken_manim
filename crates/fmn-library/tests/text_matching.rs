@@ -325,6 +325,27 @@ fn strings_move_reordered_runs_as_whole_blocks() {
 }
 
 #[test]
+fn inserting_a_glyph_in_repeated_text_animates_both_existing_runs() {
+    let mut stage = Stage::new();
+    let text = "x".repeat(1026);
+    let mut edited = text.clone();
+    edited.insert(513, '+');
+    let (source, sm, s) = fixture(&mut stage, &text, 0.0);
+    let (target, tm, t) = fixture(&mut stage, &edited, 10.0);
+    let animation = TransformMatchingStrings::new(&mut stage, source, target, &sm, &tm).unwrap();
+    assert_eq!(animation.animations().len(), 3);
+    for (index, (from, to)) in [(&s[..513], &t[..513]), (&s[513..], &t[514..])]
+        .iter()
+        .enumerate()
+    {
+        let pair = animation.animations()[index].preflight_mobjects();
+        assert_eq!(stage.get(pair[0]).unwrap().submobjects(), *from);
+        assert_eq!(stage.get(pair[1]).unwrap().submobjects(), *to);
+    }
+    assert_eq!(animation.animations()[2].state().mobject(), t[513]);
+}
+
+#[test]
 fn consuming_a_block_does_not_invent_adjacency_across_its_old_position() {
     let mut stage = Stage::new();
     let (source, sm, _) = fixture(&mut stage, "AXB", 0.0);

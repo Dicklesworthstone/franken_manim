@@ -24,6 +24,8 @@
 //! Choreo's closed matching carrier for durable declarations and mid-play
 //! checkpoint restore. No source search or lifecycle callback is repeated.
 
+mod suffix_index;
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use fmn_anim::{
@@ -37,7 +39,7 @@ use crate::tex::{TexBindingError, TexSpanBinding};
 
 /// Maximum native parts and traversed family edges on either operand.
 pub const MAX_MATCHING_PARTS: usize = 65_536;
-/// Maximum equal-key comparisons in a longest-block search, across all rounds.
+/// Maximum sparse pair probes or dense source/target part visits, across matching rounds.
 pub const MAX_MATCHING_COMPARISONS: usize = 1_048_576;
 /// Maximum authored expression mappings in one animation.
 pub const MAX_MATCHING_KEY_MAP_ENTRIES: usize = 4096;
@@ -375,55 +377,77 @@ fn string_pairs_remaining(
             (0..target.len()).collect(),
         )]);
     }
-    let mut positions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (index, key) in target.iter().enumerate() {
-        if !target_claims[index] {
-            positions.entry(*key).or_default().push(index);
-        }
-    }
     let mut used_source = source_claims.to_vec();
     let mut used_target = target_claims.to_vec();
     let mut pairs = Vec::new();
-    let mut comparisons = 0;
+    let mut remaining = MAX_MATCHING_COMPARISONS;
+    let dense_cost = source.len() + target.len();
     loop {
-        let mut previous: BTreeMap<usize, usize> = BTreeMap::new();
-        let mut best = (0, 0, 0);
-        for (i, key) in source.iter().enumerate() {
-            let mut current = BTreeMap::new();
-            if !used_source[i] {
-                for &j in positions.get(*key).into_iter().flatten() {
-                    if used_target[j] {
-                        continue;
-                    }
-                    comparisons += 1;
-                    if comparisons > MAX_MATCHING_COMPARISONS {
-                        return Err(TextMatchingError::BudgetExceeded {
-                            resource: "equal-key comparisons",
-                            limit: MAX_MATCHING_COMPARISONS,
-                        });
-                    }
-                    let length = j
-                        .checked_sub(1)
-                        .and_then(|before| previous.get(&before))
-                        .copied()
-                        .unwrap_or(0)
-                        + 1;
-                    current.insert(j, length);
-                    if length > best.2 {
-                        best = (i + 1 - length, j + 1 - length, length);
-                    }
+        let mut positions: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+        for (index, &key) in target.iter().enumerate() {
+            if !used_target[index] {
+                positions.entry(key).or_default().push(index);
+            }
+        }
+        // Count candidate pairs only up to the cost of scanning both strings.
+        // Every subsequent lookup sees only unclaimed target positions.
+        let mut sparse_cost = 0;
+        for (index, &key) in source.iter().enumerate() {
+            if !used_source[index] {
+                sparse_cost += positions.get(key).map_or(0, Vec::len);
+                if sparse_cost > dense_cost {
+                    break;
                 }
             }
-            previous = current;
         }
-        let (a, b, length) = best;
-        if length == 0 {
+        if sparse_cost == 0 {
             return Ok(pairs);
         }
+        remaining = remaining.checked_sub(sparse_cost.min(dense_cost)).ok_or(
+            TextMatchingError::BudgetExceeded {
+                resource: "longest-block search work",
+                limit: MAX_MATCHING_COMPARISONS,
+            },
+        )?;
+        let (a, b, length) = if sparse_cost > dense_cost {
+            suffix_index::longest_block(source, target, &used_source, &used_target)
+        } else {
+            sparse_longest_block(source, &used_source, &positions)
+        };
         used_source[a..a + length].fill(true);
         used_target[b..b + length].fill(true);
         pairs.push(((a..a + length).collect(), (b..b + length).collect()));
     }
+}
+
+/// Extend only equal-key diagonals. Processing source then target positions in
+/// ascending order gives the earliest source/target tie break.
+fn sparse_longest_block(
+    source: &[&str],
+    used_source: &[bool],
+    positions: &BTreeMap<&str, Vec<usize>>,
+) -> (usize, usize, usize) {
+    let mut previous: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut best = (0, 0, 0);
+    for (i, key) in source.iter().enumerate() {
+        let mut current = BTreeMap::new();
+        if !used_source[i] {
+            for &j in positions.get(*key).into_iter().flatten() {
+                let length = j
+                    .checked_sub(1)
+                    .and_then(|before| previous.get(&before))
+                    .copied()
+                    .unwrap_or(0)
+                    + 1;
+                current.insert(j, length);
+                if length > best.2 {
+                    best = (i + 1 - length, j + 1 - length, length);
+                }
+            }
+        }
+        previous = current;
+    }
+    best
 }
 
 fn charge_mapping_work(work: &mut usize, amount: usize) -> Result<(), TextMatchingError> {
@@ -1187,10 +1211,36 @@ mod tests {
     }
 
     #[test]
-    fn pathological_repeated_keys_refuse_bounded_search() {
+    fn dense_edits_match_the_whole_run_or_both_sides_of_an_insertion() {
+        let source = vec!["A"; 2048];
+        let mut target = source.clone();
+        target.push("A");
+        assert_eq!(
+            string_pairs(&source, &target).unwrap(),
+            [((0..2048).collect::<Vec<_>>(), (0..2048).collect::<Vec<_>>())]
+        );
+        target[1024] = "B";
+        assert_eq!(
+            string_pairs(&source, &target).unwrap(),
+            [
+                ((0..1024).collect::<Vec<_>>(), (0..1024).collect::<Vec<_>>()),
+                ((1024..2048).collect(), (1025..2049).collect())
+            ]
+        );
+    }
+
+    #[test]
+    fn fragmented_search_still_refuses_at_the_work_limit() {
+        // Reversing distinct keys forces a separate longest-block round per key.
+        let words: Vec<_> = (0..1450).map(|i| i.to_string()).collect();
+        let source: Vec<_> = words.iter().map(String::as_str).collect();
+        let target: Vec<_> = source.iter().rev().copied().collect();
         assert!(matches!(
-            string_pairs(&vec!["A"; 1025], &vec!["A"; 1026]),
-            Err(TextMatchingError::BudgetExceeded { .. })
+            string_pairs(&source, &target),
+            Err(TextMatchingError::BudgetExceeded {
+                resource: "longest-block search work",
+                ..
+            })
         ));
     }
 
