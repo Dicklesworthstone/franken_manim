@@ -30,7 +30,8 @@ pub(super) fn flow(boxes: Vec<InlineBox>, width: Option<f64>, leading: f64) -> V
     let mut lines: Vec<MeasuredLine> = Vec::new();
     let (mut line, mut x, mut height, mut depth) = (Vec::new(), 0.0, leading * 0.8, leading * 0.2);
     let mut pending_space = 0.0;
-    for item in boxes {
+    let mut items = boxes.into_iter();
+    while let Some(item) = items.next() {
         if item.hard_break {
             lines.push((std::mem::take(&mut line), height, depth));
             (x, height, depth, pending_space) = (0.0, leading * 0.8, leading * 0.2, 0.0);
@@ -42,19 +43,31 @@ pub(super) fn flow(boxes: Vec<InlineBox>, width: Option<f64>, leading: f64) -> V
             }
             continue;
         }
-        if !line.is_empty()
-            && pending_space > 0.0
-            && width.is_some_and(|w| x + pending_space + item.advance > w)
-        {
+        // Adjacent runs can be pieces of one word, including a style
+        // change or a formula followed by punctuation. Decide the wrap at
+        // its preceding space using the complete advance, then emit the
+        // original boxes in order so each remains independently animatable.
+        let mut following = 0;
+        let mut advance = item.advance;
+        for next in items.as_slice() {
+            if next.space || next.hard_break {
+                break;
+            }
+            following += 1;
+            advance += next.advance;
+        }
+        if !line.is_empty() && width.is_some_and(|w| x + pending_space + advance > w) {
             lines.push((std::mem::take(&mut line), height, depth));
             (x, height, depth, pending_space) = (0.0, leading * 0.8, leading * 0.2, 0.0);
         }
         x += pending_space;
         pending_space = 0.0;
-        line.push((item.geometry, x));
-        x += item.advance;
-        height = height.max(item.height);
-        depth = depth.max(item.depth);
+        for piece in std::iter::once(item).chain(items.by_ref().take(following)) {
+            line.push((piece.geometry, x));
+            x += piece.advance;
+            height = height.max(piece.height);
+            depth = depth.max(piece.depth);
+        }
     }
     if !line.is_empty() {
         lines.push((line, height, depth));

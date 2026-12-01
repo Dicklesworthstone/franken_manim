@@ -1267,6 +1267,7 @@ fn nonbreaking_spaces_hold_measurements_together_without_extra_glyphs() {
         for breaker in [LineBreaker::Greedy, LineBreaker::LeastBadness] {
             let mut request = TextRequest::plain(&text);
             request.breaker = breaker;
+            // Even an overlong number-and-unit pair is indivisible.
             request.width = Some(plain(&book, "12").width + 0.01);
             let result = lay(&book, &request);
             assert_eq!(result.lines.len(), 3, "{breaker:?}, {glue:?}");
@@ -1283,7 +1284,28 @@ fn nonbreaking_spaces_hold_measurements_together_without_extra_glyphs() {
         let result = lay(&book, &request);
         let natural = plain(&book, &prefix);
         assert!((result.lines[0].width - request.width.unwrap()).abs() < EPS);
+        // All extra slack belongs to the ordinary space following 'a'.
         assert!((result.glyphs[1].x - natural.glyphs[1].x - 0.3).abs() < EPS);
         assert!((result.glyphs[3].x - natural.glyphs[3].x - 0.3).abs() < EPS);
     }
+}
+
+#[test]
+fn escaped_markup_spaces_use_the_decoded_line_break_class() {
+    use fmn_text::shape::{ShapedItem, shape};
+
+    let book = book();
+    let markup = "a 12&#x202F;<b>kg</b> z";
+    let mut request = TextRequest::markup(markup);
+    request.width = Some(plain(&book, "12").width + 0.01);
+    let result = lay(&book, &request);
+    assert_eq!(result.lines.len(), 3);
+    assert_eq!(result.lines[1].glyphs, (1, 5));
+    let chars = parse_markup_with_scoped_styles(markup, &CharStyle::base(), &[]).unwrap();
+    let items = shape(&book, &chars, false).unwrap();
+    // Public shaping still exposes a space as its advance and source span.
+    assert!(items.iter().any(|item| matches!(
+        item, ShapedItem::Space { width, span }
+            if *width > 0.0 && &markup[span.0..span.1] == "&#x202F;"
+    )));
 }

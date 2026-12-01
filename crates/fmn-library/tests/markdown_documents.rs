@@ -502,3 +502,47 @@ fn tables_admit_only_bounded_rectangular_grids() {
         .is_err()
     );
 }
+
+#[test]
+fn wrapping_measures_the_entire_word_across_style_math_and_nonbreaking_spaces() {
+    let (book, engine) = (book(), engine());
+    for source in [
+        "prefix **ab**cdef",
+        "prefix $x$units",
+        "prefix 12\u{202f}kg",
+    ] {
+        let wide = Markdown::new(source)
+            .build_with_math(&book, &engine)
+            .unwrap();
+        let boxes = wide.blocks[0].vmob.children();
+        let last = boxes.last().unwrap().extent().unwrap().1[0];
+        // The initial piece fits, but the complete unbroken run does not.
+        let width = last - boxes.last().unwrap().length_over_dim(0) * 0.5;
+        let narrow = Markdown::new(source)
+            .build_with_math_options(
+                &book,
+                &engine,
+                MarkdownMathOptions {
+                    line_width: Some(width),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let wrapped = narrow.blocks[0].vmob.children();
+        assert_eq!(wrapped.len(), boxes.len(), "{source}");
+        assert!(
+            wrapped[0].extent().unwrap().0[1] > wrapped[1].extent().unwrap().1[1],
+            "{source}"
+        );
+        let shift = |index: usize| {
+            let old = boxes[index].extent().unwrap().0;
+            let new = wrapped[index].extent().unwrap().0;
+            [new[0] - old[0], new[1] - old[1]]
+        };
+        for index in 1..boxes.len() {
+            same_shape(&boxes[index], &wrapped[index]);
+            assert!((shift(index)[0] - shift(1)[0]).abs() < 1e-10, "{source}");
+            assert!((shift(index)[1] - shift(1)[1]).abs() < 1e-10, "{source}");
+        }
+    }
+}

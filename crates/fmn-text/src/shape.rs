@@ -29,8 +29,6 @@ pub enum ShapedItem {
     Space {
         /// Advance, ems.
         width: f64,
-        /// May wrapping or justification use this gap?
-        breakable: bool,
         /// Source span of the space character(s).
         span: (usize, usize),
     },
@@ -45,19 +43,11 @@ pub enum ShapedItem {
 /// no-break, figure and narrow no-break spaces stay inside their word.
 #[must_use]
 pub fn is_breakable_space(ch: char) -> bool {
-    ch.is_whitespace() && !matches!(ch, '\u{00a0}' | '\u{2007}' | '\u{202f}')
+    ch.is_whitespace() && !is_nonbreaking_space(ch)
 }
 
-impl ShapedItem {
-    pub(crate) fn is_breakable_space(&self) -> bool {
-        matches!(
-            self,
-            Self::Space {
-                breakable: true,
-                ..
-            }
-        )
-    }
+pub(crate) fn is_nonbreaking_space(ch: char) -> bool {
+    matches!(ch, '\u{00a0}' | '\u{2007}' | '\u{202f}')
 }
 
 /// A shaped glyph with full provenance and resolved style.
@@ -134,10 +124,11 @@ pub fn shape(
         if sc.ch.is_whitespace() {
             flush(&mut items, &mut run, &run_face);
             run_face = None;
-            let breakable = is_breakable_space(sc.ch);
-            let gid = face.font.glyph_index(sc.ch);
-            // Some bundled and user faces omit the specialized space glyphs.
-            let width = if !breakable && gid != 0 {
+            let fixed = is_nonbreaking_space(sc.ch);
+            // Prefer the authored space's advance for GL (nonbreaking)
+            // characters. Some bundled or user faces omit these glyphs.
+            let gid = face.font.glyph_index(if fixed { sc.ch } else { ' ' });
+            let width = if gid != 0 {
                 glyph_metrics(face, gid).advance
             } else if sc.ch == '\u{202f}' {
                 0.2
@@ -152,7 +143,6 @@ pub fn shape(
             } * sc.style.size_factor;
             items.push(ShapedItem::Space {
                 width,
-                breakable,
                 span: sc.span,
             });
             continue;

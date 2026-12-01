@@ -646,7 +646,7 @@ impl<'a> Composer<'a> {
                 * scale,
             height: built.layout.height * scale,
             depth: built.layout.depth * scale,
-            space: source.chars().all(char::is_whitespace),
+            space: source.chars().all(fmn_text::shape::is_breakable_space),
             hard_break: false,
         })
     }
@@ -868,11 +868,12 @@ impl<'a> Composer<'a> {
         let mut start = 0;
         let mut space = None;
         for (index, ch) in source.char_indices() {
-            if space.is_some_and(|s| s != ch.is_whitespace()) {
+            let breakable = fmn_text::shape::is_breakable_space(ch);
+            if space.is_some_and(|s| s != breakable) {
                 boxes.push(self.text_box(book, &source[start..index], face, size, budget)?);
                 start = index;
             }
-            space = Some(ch.is_whitespace());
+            space = Some(breakable);
         }
         if start < source.len() {
             boxes.push(self.text_box(book, &source[start..], face, size, budget)?);

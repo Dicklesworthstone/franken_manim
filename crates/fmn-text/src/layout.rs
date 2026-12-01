@@ -231,9 +231,33 @@ pub fn layout_text_with_style(
     };
     crate::maps::apply_maps(&mut chars, req.text, &req.maps);
     crate::maps::apply_overrides(&mut chars, req.overrides);
-    let items = crate::shape::shape(book, &chars, req.ligatures)?;
-    let lines = break_lines(&items, req);
-    place(book, &items, &lines, req)
+    let text = ParagraphItems {
+        shaped: crate::shape::shape(book, &chars, req.ligatures)?,
+        // Use the decoded character with its original byte span. An escaped
+        // markup space must behave the same as the literal Unicode scalar.
+        fixed_spaces: if req.width.is_some() {
+            chars
+                .iter()
+                .filter(|sc| crate::shape::is_nonbreaking_space(sc.ch))
+                .map(|sc| sc.span.0)
+                .collect()
+        } else {
+            Default::default()
+        },
+    };
+    let lines = break_lines(&text, req);
+    place(book, &text, &lines, req)
+}
+
+struct ParagraphItems {
+    shaped: Vec<ShapedItem>,
+    fixed_spaces: Vec<usize>,
+}
+
+impl ParagraphItems {
+    fn breakable(&self, item: &ShapedItem) -> bool {
+        matches!(item, ShapedItem::Space { span, .. } if self.fixed_spaces.binary_search(&span.0).is_err())
+    }
 }
 
 /// A line as item-index ranges plus which break ended it.
@@ -256,35 +280,37 @@ fn item_width(item: &ShapedItem) -> f64 {
 /// Break into lines: paragraphs split at `\n` (always hard); within a
 /// paragraph, break at spaces per the requested breaker when a measure is
 /// set.
-fn break_lines(items: &[ShapedItem], req: &TextRequest<'_>) -> Vec<LineSpec> {
+fn break_lines(text: &ParagraphItems, req: &TextRequest<'_>) -> Vec<LineSpec> {
+    let items = &text.shaped;
     let mut out = Vec::new();
     let mut para_start = 0;
     for (ix, item) in items.iter().enumerate() {
         if matches!(item, ShapedItem::Newline { .. }) {
-            break_paragraph(items, para_start, ix, req, &mut out);
+            break_paragraph(text, para_start, ix, req, &mut out);
             para_start = ix + 1;
         }
     }
-    break_paragraph(items, para_start, items.len(), req, &mut out);
+    break_paragraph(text, para_start, items.len(), req, &mut out);
     out
 }
 
 fn break_paragraph(
-    items: &[ShapedItem],
+    text: &ParagraphItems,
     start: usize,
     end: usize,
     req: &TextRequest<'_>,
     out: &mut Vec<LineSpec>,
 ) {
+    let items = &text.shaped;
     let measure = req.width;
     let Some(measure) = measure else {
-        out.push(line_spec(items, start, end, true, 0.0));
+        out.push(line_spec(text, start, end, true, 0.0));
         return;
     };
     // Word extents: (first item, one-past-last item, width).
-    let words = split_words(items, start, end);
+    let words = split_words(text, start, end);
     if words.is_empty() {
-        out.push(line_spec(items, start, end, true, 0.0));
+        out.push(line_spec(text, start, end, true, 0.0));
         return;
     }
     let breaks = match req.breaker {
@@ -297,7 +323,7 @@ fn break_paragraph(
         let last_word = words[break_after];
         let is_last = bi == breaks.len() - 1;
         out.push(line_spec(
-            items,
+            text,
             first_word.0,
             last_word.1,
             is_last,
@@ -308,17 +334,18 @@ fn break_paragraph(
 }
 
 fn line_spec(
-    items: &[ShapedItem],
+    text: &ParagraphItems,
     start: usize,
     end: usize,
     hard_break: bool,
     indent: f64,
 ) -> LineSpec {
+    let items = &text.shaped;
     let mut width = indent;
     let mut space_count = 0;
     for item in &items[start..end] {
         width += item_width(item);
-        if item.is_breakable_space() {
+        if text.breakable(item) {
             space_count += 1;
         }
     }
@@ -332,17 +359,18 @@ fn line_spec(
 
 /// Words within a paragraph: `(first item, one-past-last, width)`,
 /// excluding surrounding spaces.
-fn split_words(items: &[ShapedItem], start: usize, end: usize) -> Vec<(usize, usize, f64)> {
+fn split_words(text: &ParagraphItems, start: usize, end: usize) -> Vec<(usize, usize, f64)> {
+    let items = &text.shaped;
     let mut words = Vec::new();
     let mut ix = start;
     while ix < end {
-        if items[ix].is_breakable_space() {
+        if text.breakable(&items[ix]) {
             ix += 1;
             continue;
         }
         let word_start = ix;
         let mut width = 0.0;
-        while ix < end && !items[ix].is_breakable_space() {
+        while ix < end && !text.breakable(&items[ix]) {
             width += item_width(&items[ix]);
             ix += 1;
         }
@@ -446,10 +474,11 @@ const DECO_THICKNESS: f64 = 0.045;
 #[allow(clippy::too_many_lines)]
 fn place(
     book: &FontBook,
-    items: &[ShapedItem],
+    text: &ParagraphItems,
     lines: &[LineSpec],
     req: &TextRequest<'_>,
 ) -> Result<TextLayout, TextError> {
+    let items = &text.shaped;
     let measure = req.width;
     let max_natural = lines
         .iter()
@@ -483,12 +512,15 @@ fn place(
         for item in &items[spec.items.0..spec.items.1] {
             match item {
                 ShapedItem::Newline { .. } => {}
-                ShapedItem::Space {
-                    width, breakable, ..
-                } => {
+                ShapedItem::Space { width, .. } => {
                     flush_deco(&mut layout, &mut underline, x, false);
                     flush_deco(&mut layout, &mut strike, x, true);
-                    x += width + if *breakable { space_stretch } else { 0.0 };
+                    x += width
+                        + if text.breakable(item) {
+                            space_stretch
+                        } else {
+                            0.0
+                        };
                 }
                 ShapedItem::Glyph(g) => {
                     x += g.kern;
