@@ -130,32 +130,48 @@ fn _string_matching_occurrences(
             "matching availability must have one entry per native source-span part",
         ));
     }
-    let mut result = Vec::new();
-    for range @ (start, end) in fmn_library::SpanMapData::find_occurrences(source, needle) {
-        let overlaps = |entry: &fmn_library::SpanMapEntry| entry.start < end && entry.end > start;
-        if data
-            .entries
-            .iter()
-            .zip(&unavailable)
-            .any(|(entry, taken)| overlaps(entry) && *taken)
-        {
+    let ranges = fmn_library::SpanMapData::find_occurrences(source, needle);
+    if ranges.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Literal occurrences are disjoint and sorted. Each glyph overlaps one
+    // interval of occurrence indices, even if a macro spans the entire text.
+    let mut exclusions = vec![(0, 0); ranges.len()];
+    for (entry, taken) in data.entries.iter().zip(unavailable) {
+        let first = ranges.partition_point(|&(_, end)| end <= entry.start);
+        let past = ranges.partition_point(|&(start, _)| start < entry.end);
+        if first >= past {
             continue;
         }
-        if data
-            .entries
-            .iter()
-            .any(|entry| overlaps(entry) && !(start <= entry.start && entry.end <= end))
-        {
-            return Err(super::tex_error(format!(
-                "Matching key {needle:?} splits a native source-span part"
-            )));
-        }
-        let selected = data.select(range);
-        if !selected.is_empty() {
-            result.push(selected);
+        let (start, end) = ranges[first];
+        let (blocked, split) = &mut exclusions[first];
+        if taken {
+            *blocked = (*blocked).max(past);
+        } else if past > first + 1 || start > entry.start || end < entry.end {
+            *split = (*split).max(past);
         }
     }
-    Ok(result)
+    let (mut blocked_until, mut split_until) = (0, 0);
+    let mut available = Vec::new();
+    for (i, (range, (blocked, split))) in ranges.into_iter().zip(exclusions).enumerate() {
+        blocked_until = blocked_until.max(blocked);
+        split_until = split_until.max(split);
+        // Previously claimed ink vetoes the entire occurrence, including a
+        // split that would otherwise be an authoring error.
+        if i >= blocked_until {
+            if i < split_until {
+                return Err(super::tex_error(format!(
+                    "Matching key {needle:?} splits a native source-span part"
+                )));
+            }
+            available.push(range);
+        }
+    }
+    Ok(data
+        .select_ranges(&available)
+        .into_iter()
+        .filter(|group| !group.is_empty())
+        .collect())
 }
 
 /// Count native primitives for a snippet absent from the live formula.

@@ -44,6 +44,20 @@ class TextSelectionTests(unittest.TestCase):
                           lambda self, selector: iter([(-1, None), (0, 1)])):
             self.assertEqual(select('α'), [[2], [0]])
 
+    def test_literal_matching_keeps_claimed_macros_and_shared_boundaries(self):
+        occurrences = m._native._string_matching_occurrences
+        source = 'αααα'
+        # Painter order differs from byte order; an empty span at byte 2
+        # belongs to both touching selections, as for ordinary text selection.
+        spans = [(6, 8), (2, 4), (0, 2), (2, 2), (4, 6)]
+        self.assertEqual(occurrences(source, spans, 'α', [False] * 5),
+                         [[2, 3], [1, 3], [4], [0]])
+        # One claimed macro covers three occurrences and suppresses all their
+        # split errors. The unclaimed final glyph is still available.
+        self.assertEqual(occurrences(source, spans + [(0, 6)], 'α', [False] * 5 + [True]), [[0]])
+        with self.assertRaisesRegex(Exception, 'splits a native source-span part'):
+            occurrences(source, spans + [(0, 6)], 'α', [False] * 6)
+
     def test_authored_selector_dispatch_preserves_argument_forms(self):
         calls = []
         class Authored(m.Text):
