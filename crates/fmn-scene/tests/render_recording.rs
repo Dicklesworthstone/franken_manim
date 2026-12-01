@@ -536,6 +536,68 @@ fn compact_recording_preserves_every_callback_frame_across_block_boundaries() {
 }
 
 #[test]
+fn face_order_only_edits_survive_compact_packets_and_render_projection() {
+    let mut scene = scene();
+    let primitive = fmn_mobject::RenderPrimitive::TriangleMesh;
+    let schema = RecordSchema::new(
+        &[("point", 3), ("d_normal_point", 3), ("rgba", 4)],
+        &["point"], &["point", "d_normal_point"],
+    ).unwrap();
+    let mut buffer = RecordBuffer::new(schema, 6).unwrap();
+    // Coincident translucent layers expose order without changing any record.
+    for (face, rgba) in [[1., 0., 0., 0.6], [0., 0., 1., 0.6]].iter().enumerate() {
+        for (corner, [x, y]) in [[-2., -1.], [2., -1.], [0., 1.]].into_iter().enumerate() {
+            let row = 3 * face + corner;
+            buffer.write(row, "point", &[x, y, 0.]);
+            buffer.write(row, "d_normal_point", &[x, y, 1.]);
+            buffer.write(row, "rgba", rgba);
+        }
+    }
+    let mesh = scene.stage_mut().add(Mobject::from_buffer(buffer).with_render_primitive(primitive));
+    scene.stage_mut().add_to_scene(mesh).unwrap();
+    scene.stage_mut().add_dt_updater(mesh, |stage, mob, dt| {
+        if dt > 0.0 {
+            let reversed = stage.get(mob).unwrap().buffer.surface_face_order().is_some();
+            let order = if reversed { [0, 1] } else { [1, 0] };
+            stage.set_surface_face_order(mob, &order).unwrap();
+        }
+    }, false).unwrap();
+    let mut sink = Paired {
+        full: SceneBundleRecorder::new_compact(8, CompactRecordingLimits::default()).unwrap(),
+        compact: SceneBundleRecorder::new_compact_render_only(8, CompactRecordingLimits::default()).unwrap(),
+        packets: Vec::new(),
+    };
+    scene.wait_frames(4, &mut sink).unwrap();
+    let (full, render_only, packets) = sink.finish();
+    let mut raster = renderer(1);
+    let camera = fmn_render::Camera::new(fmn_render::CameraConfig {
+        resolution: (96, 64), ..Default::default()
+    }).unwrap();
+    let mut draw = |stage: &Stage| {
+        raster.render_with_camera(stage, &camera).unwrap();
+        raster.frame().plane(0).to_vec()
+    };
+    let captured: Vec<_> = packets.iter().map(|packet| {
+        let frozen = packet.state().materialize();
+        let order = frozen.get(mesh).unwrap().buffer.surface_face_order().map(<[u32]>::to_vec);
+        (order, draw(&frozen))
+    }).collect();
+    assert_eq!(captured.len(), 4);
+    assert!(captured.windows(2).all(|pair| pair[0].0 != pair[1].0 && pair[0].1 != pair[1].1));
+    for artifact in [full, render_only] {
+        let bundle = TimelineBundle::from_bytes(&artifact.bytes).unwrap();
+        assert_eq!(bundle.segment_kind(0), Some(BundleSegmentKind::CompactRecorded));
+        for index in [3, 0, 2, 1] {
+            let (expected_order, expected_pixels) = &captured[index];
+            let replay = bundle.stage_at(index as u32).unwrap();
+            let root = replay.roots()[0];
+            assert_eq!(replay.get(root).unwrap().buffer.surface_face_order(), expected_order.as_deref());
+            assert_eq!(&draw(&replay), expected_pixels);
+        }
+    }
+}
+
+#[test]
 fn compact_storage_budget_does_not_redefine_legacy_snapshot_work() {
     let mut source = scene();
     let root = rect(source.stage_mut(), -1.0, [0.0, 0.5, 1.0, 0.75]);

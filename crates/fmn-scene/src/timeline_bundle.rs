@@ -944,6 +944,8 @@ fn rooted_states_equal(left: &Stage, right: &Stage) -> bool {
                 || left.z_index(left_mob) != right.z_index(right_mob)
                 || left_entry.submobjects() != right_entry.submobjects()
                 || left_entry.render_primitive() != right_entry.render_primitive()
+                || left_entry.buffer.surface_face_order_for(left_entry.render_primitive())
+                    != right_entry.buffer.surface_face_order_for(right_entry.render_primitive())
                 || left_entry.image_resource() != right_entry.image_resource()
                 || left.shape(left_mob) != right.shape(right_mob)
                 || left.primitive_hint(left_mob).is_some()
@@ -1359,6 +1361,20 @@ mod tests {
             assert!(fmn_render::camera::planar_draw_refusal(entry).is_some());
             assert!(pure_requires_camera(&begin, &end, PathFunc::Straight));
         }
+    }
+
+    #[test]
+    fn pure_proof_compares_authored_triangle_order_with_identical_records() {
+        let mut stage = Stage::new();
+        let buffer = RecordBuffer::new(RecordSchema::vmobject(), 6).unwrap();
+        let mob = stage.add(Mobject::from_buffer(buffer)
+            .with_render_primitive(fmn_mobject::RenderPrimitive::TriangleMesh));
+        stage.add_to_scene(mob).unwrap();
+        let before = stage.snapshot().materialize();
+        stage.set_surface_face_order(mob, &[1, 0]).unwrap();
+        assert!(!rooted_states_equal(&before, &stage));
+        stage.set_surface_face_order(mob, &[0, 1]).unwrap();
+        assert!(rooted_states_equal(&before, &stage));
     }
 
     #[test]
