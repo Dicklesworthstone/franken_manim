@@ -338,5 +338,132 @@ class GeometricGraphQueryTests(unittest.TestCase):
             self.axes.i2gp(0., graph)
 
 
+
+class DifferentialGuideTests(unittest.TestCase):
+    def setUp(self):
+        from fmn_python.calculus import install_graph_calculus
+        native = fixture()
+        import ast
+        from test_graphing_protocol import MODULE
+
+        class Line:
+            def __init__(self, start, end, **style):
+                self.start, self.end, self.style = np.array(start), np.array(end), style
+
+            def set_width(self, length):
+                self.start, self.end = np.array([-length / 2, 0., 0.]), np.array([length / 2, 0., 0.])
+
+            def rotate(self, angle):
+                rotate = np.array([[math.cos(angle), -math.sin(angle), 0.],
+                                   [math.sin(angle), math.cos(angle), 0.], [0., 0., 1.]])
+                self.start, self.end = rotate @ self.start, rotate @ self.end
+
+            def move_to(self, center):
+                self.start += center
+                self.end += center
+
+        # Install the original methods first, including the authored-angle
+        # fallback. Line is a geometry-observing stand-in for native records.
+        native.Line, native.VGroup = Line, lambda *members: members
+        native._LEFT, native._RIGHT, native._DOWN = [-1., 0., 0.], [1., 0., 0.], [0., -1., 0.]
+        native.BLUE, native.BLACK, native.GREEN, native.RED, native.YELLOW = 'b', 'k', 'g', 'r', 'y'
+        native._space_angle_of_vector = lambda direction: math.atan2(direction[1], direction[0])
+        original = native.CoordinateSystem
+        tree = ast.parse((MODULE.parent.parent / 'manimlib_bootstrap.py').read_text())
+        cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'CoordinateSystem')
+        names = ('angle_of_tangent', 'get_tangent_line')
+        env = dict(Line=Line, _LEFT=[-1., 0., 0.], _RIGHT=[1., 0., 0.],
+                   _space_angle_of_vector=native._space_angle_of_vector)
+        exec(compile(ast.Module(body=[n for n in cls.body if getattr(n, 'name', '') in names],
+                                type_ignores=[]), 'manimlib_bootstrap.py', 'exec'), env)
+        for name in names:
+            setattr(original, name, env[name])
+        class Axes(original):
+            def coords_to_point(self, x, y):
+                return original.c2p(self, x, y)
+
+            def c2p(self, x, y):
+                return self.coords_to_point(x, y)
+        native.Axes = Axes
+        graphing.install_graphing(native)
+        install_graph_calculus(native)
+        self.native, self.axes = native, original()
+        self.axes.transform = np.array([[0., -1., 0.], [2., 0., 0.], [1., 2., 1.]])
+        self.axes.shift = np.array([1., 3., 5.])
+
+    def test_tangent_center_length_and_out_of_plane_direction(self):
+        from types import SimpleNamespace
+        seen = []
+        graph = SimpleNamespace(underlying_function=lambda x: seen.append(x) or 3 * x)
+        tangent = self.axes.get_tangent_line(1., graph, length=8.)
+        np.testing.assert_allclose((tangent.start + tangent.end) / 2, self.axes.c2p(1., 3.))
+        expected = np.array([-3., 2., 7.])
+        np.testing.assert_allclose(tangent.end - tangent.start, 8 * expected / np.linalg.norm(expected))
+        self.assertEqual(seen, [1., 1. + 1e-8])
+
+    def test_descending_secant_triangle_uses_chart_axes_and_chord_midpoint(self):
+        from types import SimpleNamespace
+        seen = []
+        graph = SimpleNamespace(underlying_function=lambda x: seen.append(x) or x*x)
+        run, rise, secant = self.axes.get_secant_slope_group(2., graph, -1., secant_length=4.)
+        start, corner, end = [self.axes.c2p(*coords) for coords in ((2,4), (1,4), (1,1))]
+        np.testing.assert_array_equal([run.start, run.end, rise.start, rise.end], [start, corner, corner, end])
+        self.assertEqual([child.style['stroke_color'] for child in (run,rise,secant)], ['y','g','r'])
+        np.testing.assert_allclose((secant.start + secant.end)/2, (start+end)/2)
+        np.testing.assert_allclose(secant.end - secant.start, 4*(end-start)/np.linalg.norm(end-start))
+        self.assertEqual(seen, [2., 1.])
+
+    def test_translated_stock_axes_keep_a_sub_ulp_analytic_probe(self):
+        from types import SimpleNamespace
+        axes = self.native.Axes()
+        axes.shift = np.array([2.**33, 2.**34, 0.])
+        axes.get_all_ranges = lambda: [(0., 1024.), (0., 1024.)]
+        axes.axes = [SimpleNamespace(_get_start=lambda: axes.shift,
+                                     _get_end=lambda d=d: axes.shift + d)
+                     for d in ([1024., 0., 0.], [0., 1024., 0.])]
+        graph = SimpleNamespace(underlying_function=lambda x: x)
+        np.testing.assert_array_equal(axes.c2p(0., 0.), axes.c2p(1e-8, 1e-8))
+        np.testing.assert_allclose(axes.tangent_direction(0., graph), np.array([1., 1., 0.])/math.sqrt(2))
+        self.assertAlmostEqual(axes.angle_of_tangent(0., graph), math.pi/4)
+
+    def test_styled_line_factory_and_authored_direction_hooks(self):
+        from types import SimpleNamespace
+        called = []
+        class Styled:
+            def __init__(self, left, right):
+                called.append(('factory', tuple(left), tuple(right)))
+            def set_width(self, width):
+                called.append(('width', width))
+            def rotate(self, angle, axis=None):
+                called.append(('rotate', angle, None if axis is None else tuple(axis)))
+            def move_to(self, center):
+                called.append(('center', tuple(center)))
+
+        graph = SimpleNamespace(underlying_function=lambda x: x*x)
+        self.axes.tangent_direction = lambda x, graph, dx: [1., 0., 1.]
+        line = self.axes.get_tangent_line(1., graph, length=3., line_func=Styled)
+        self.assertIsInstance(line, Styled)
+        self.assertEqual(called[:3], [('factory', (-1.,0.,0.), (1.,0.,0.)),
+                                     ('width', 3.), ('rotate', 0., None)])
+        self.assertEqual(called[3], ('rotate', math.pi/4, (0., -1., 0.)))
+        self.assertEqual(called[4], ('center', tuple(self.axes.c2p(1., 1.))))
+
+    def test_length_and_probe_admission_precedes_callback(self):
+        from types import SimpleNamespace
+        graph = SimpleNamespace(underlying_function=lambda x: self.fail('callback before validation'))
+        for dx, length in [(0., None), (float('nan'), None), (1., float('inf')), (1., -1.)]:
+            with self.subTest(dx=dx, length=length), self.assertRaises(ValueError):
+                self.axes.get_secant_slope_group(1., graph, dx, secant_length=length)
+
+    def test_missing_geometric_probe_and_authored_angle_override(self):
+        graph = self.native.VMobject().set_points_as_corners(
+            self.axes.c2p(np.array([0., 1.]), np.array([2., 3.])))
+        with self.assertRaisesRegex(ValueError, 'graph'):
+            self.axes.get_secant_line(0., graph, 2.)
+        self.axes.angle_of_tangent = lambda x, graph: .345
+        tangent = self.axes.get_tangent_line(0., graph, 2.)
+        np.testing.assert_allclose(tangent.end - tangent.start, [2*math.cos(.345), 2*math.sin(.345), 0])
+
+
 if __name__ == '__main__':
     unittest.main()

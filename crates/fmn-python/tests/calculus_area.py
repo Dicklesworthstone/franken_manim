@@ -50,6 +50,20 @@ class GraphAreaAcceptance(unittest.TestCase):
     def coordinates(self, axes, points):
         return np.array([axes.p2c(p) for p in points])
 
+    def test_secant_and_tangent_on_tilted_live_axes(self):
+        axes = self.axes().rotate(.8, axis=m.RIGHT).shift([.2, -.3, 1.])
+        graph = axes.get_graph(lambda x: x*x, x_range=(-2, 2, .2))
+        run, rise, secant = axes.get_secant_slope_group(0., graph, 1.)
+        a, b, c = [axes.c2p(*xy) for xy in [(0., 0.), (1., 0.), (1., 1.)]]
+        for segment, start, end in [(run, a, b), (rise, b, c), (secant, a, c)]:
+            self.assertIsInstance(segment, m.Line)
+            np.testing.assert_allclose(segment.get_start(), start, atol=1e-6)
+            np.testing.assert_allclose(segment.get_end(), end, atol=1e-6)
+        tangent = axes.get_tangent_line(.5, graph, length=2.)
+        direction = axes.c2p(1., 1.) - a
+        np.testing.assert_allclose(tangent.get_vector(), 2*direction / np.linalg.norm(direction), atol=1e-6)
+        np.testing.assert_allclose(tangent.get_center(), axes.c2p(.5, .25), atol=1e-6)
+
     def test_omitted_colors_keep_definition_time_defaults(self):
         axes = self.axes()
         graph = self.line(axes, [(-1, -1), (1, 1)])

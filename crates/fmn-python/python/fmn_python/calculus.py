@@ -112,6 +112,7 @@ def install_graph_calculus(native):
 
     _bind_method(Coordinates, "get_riemann_rectangles", get_riemann_rectangles)
     _install_graph_areas(g, point)
+    _install_graph_differentials(g, point)
     g["_FMN_GRAPH_CALCULUS_INSTALLED"] = True
 
 
@@ -228,3 +229,146 @@ def _install_graph_areas(g, point):
         return result
 
     _bind_method(Coordinates, "get_area_under_graph", get_area_under_graph)
+
+def _install_graph_differentials(g, point):
+    Coordinates, Axes, Line, np = g["CoordinateSystem"], g["Axes"], g["Line"], g["_np"]
+    colors = g["YELLOW"], g["GREEN"], g["RED"]
+    original_tangent = Coordinates.get_tangent_line
+    stock_query = Coordinates.input_to_graph_point
+    stock_forward, stock_abbreviation = Axes.coords_to_point, Axes.c2p
+
+    def length_in_world(value):
+        value = _finite(value, "graph line length")
+        if not 0 < value <= np.finfo(np.float32).max:
+            raise ValueError("graph line length must be positive and fit finite float32 geometry")
+        return value
+
+    def samples(axes, x, graph, dx, *, corner=False):
+        x, dx = _finite(x, "graph x"), _finite(dx, "graph dx")
+        next_x = x + dx
+        if next_x == x or not math.isfinite(next_x):
+            raise ValueError("graph x + dx must be finite and differ from x")
+
+        query = axes.input_to_graph_point
+        # Only the stock analytic affine path has a known linear basis. Form
+        # the finite difference before world translation on this path, so a
+        # small probe still has direction on a chart far from the origin.
+        if (isinstance(axes, Axes)
+                and getattr(query, "__func__", None) is stock_query
+                and getattr(axes.coords_to_point, "__func__", None) is stock_forward
+                and getattr(axes.c2p, "__func__", None) is stock_abbreviation
+                and (function := getattr(graph, "underlying_function", None)) is not None):
+            y = _finite(function(x), "graph callback height")
+            next_y = _finite(function(next_x), "graph callback height")
+            start, end = point(axes.c2p(x, y)), point(axes.c2p(next_x, next_y))
+            delta = np.zeros(3)
+            for axis, terms, diff in zip(axes.axes, axes.get_all_ranges(), (next_x - x, next_y - y)):
+                basis = (point(axis._get_end()) - point(axis._get_start())) / (terms[1] - terms[0])
+                delta += diff * basis
+            elbow = point(axes.c2p(next_x, y)) if corner else None
+        else:
+            p = query(x, graph)
+            if p is None:
+                raise ValueError("graph has no point at the first probe")
+            start = point(p)
+            p = query(next_x, graph)
+            if p is None:
+                raise ValueError("graph has no point at the second probe")
+            end = point(p)
+            delta = end - start
+            elbow = None
+            if corner:
+                coords = np.asarray(axes.p2c(start.copy()))
+                if (coords.ndim != 1 or coords.size < 2 or coords.dtype.kind not in "biuf"
+                        or not np.isfinite(coords).all()):
+                    raise ValueError("graph inverse coordinates must contain finite x and y")
+                elbow = point(axes.c2p(next_x, *coords[1:]))
+        return start, end, delta, elbow
+
+    def unit(delta):
+        scale = max(abs(delta))
+        if scale == 0 or not np.isfinite(delta).all():
+            raise ValueError("graph probes have no finite nonzero direction")
+        scaled = delta / scale
+        return scaled / np.linalg.norm(scaled)
+
+    def endpoints(center, delta, length):
+        half = unit(delta) * (length / 2)
+        return point(center - half), point(center + half)
+
+    def tangent_direction(self, x, graph, dx=1e-8):
+        """Unit direction in world space from x toward x + dx."""
+        _, _, delta, _ = samples(self, x, graph, dx)
+        return unit(delta)
+
+    def angle_of_tangent(self, x, graph, dx=1e-8):
+        """Angle of the tangent projected onto world XY."""
+        direction = self.tangent_direction(x, graph, dx)
+        if direction[0] == 0 and direction[1] == 0:
+            raise ValueError("graph tangent has no world-XY projection")
+        return g["_space_angle_of_vector"](direction)
+
+    def get_tangent_line(self, x, graph, length=5, line_func=Line):
+        """Line of world length centered on the graph, including its z direction."""
+        if getattr(self.angle_of_tangent, "__func__", None) is not angle_of_tangent:
+            # Authored angles keep the established planar rotation protocol.
+            return original_tangent(self, x, graph, length, line_func)
+        length = length_in_world(length)
+        factory = Line if line_func is None else line_func
+        if not callable(factory):
+            raise TypeError("line_func must be callable")
+        direction = self.tangent_direction
+        if getattr(direction, "__func__", None) is tangent_direction:
+            start, _, delta, _ = samples(self, x, graph, 1e-8)
+            direction = unit(delta)
+        else:
+            start = point(self.input_to_graph_point(x, graph))
+            direction = unit(point(direction(x, graph, 1e-8)))
+        half = direction * (length / 2)
+        left, right = point(start - half), point(start + half)
+        if factory is Line:
+            return factory(left, right)
+        # Styled factories historically receive canonical LEFT/RIGHT, then
+        # width, rotation and placement hooks. Preserve that construction
+        # (including buffers/dash geometry); add the pitch only when needed.
+        line = factory(g["_LEFT"], g["_RIGHT"])
+        line.set_width(length)
+        dx, dy, dz = direction
+        planar = math.hypot(dx, dy)
+        yaw = g["_space_angle_of_vector"](direction) if planar else 0.
+        line.rotate(yaw)
+        if dz:
+            axis = np.array([dy / planar, -dx / planar, 0.]) if planar else g["_DOWN"]
+            line.rotate(math.atan2(dz, planar), axis=axis)
+        line.move_to(start)
+        return line
+
+    def get_secant_line(self, x, graph, dx, length=None, line_func=Line):
+        """Chord from x to x + dx, optionally extended around its midpoint."""
+        if length is not None:
+            length = length_in_world(length)
+        factory = Line if line_func is None else line_func
+        if not callable(factory):
+            raise TypeError("line_func must be callable")
+        start, end, delta, _ = samples(self, x, graph, dx)
+        if length is not None:
+            start, end = endpoints((start + end) / 2, delta, length)
+        return factory(start, end)
+
+    def get_secant_slope_group(self, x, graph, dx, secant_length=None):
+        """Run, rise and secant, in chart-axis directions and painter order."""
+        if secant_length is not None:
+            secant_length = length_in_world(secant_length)
+        start, end, delta, elbow = samples(self, x, graph, dx, corner=True)
+        a, b = ((start, end) if secant_length is None
+                else endpoints((start + end) / 2, delta, secant_length))
+        return g["VGroup"](
+            Line(start, elbow, stroke_color=colors[0], stroke_width=2),
+            Line(elbow, end, stroke_color=colors[1], stroke_width=2),
+            Line(a, b, stroke_color=colors[2], stroke_width=2),
+        )
+
+    for name, method in (("tangent_direction", tangent_direction), ("angle_of_tangent", angle_of_tangent),
+                         ("get_tangent_line", get_tangent_line),
+                         ("get_secant_line", get_secant_line), ("get_secant_slope_group", get_secant_slope_group)):
+        _bind_method(Coordinates, name, method)
