@@ -46,11 +46,32 @@ impl Scaled {
         }
     }
 
-    fn product(self, other: Self) -> Self {
-        Self::new(
-            self.significand * other.significand,
-            self.exponent + other.exponent,
-        )
+    fn determinant(a: Self, b: Self, c: Self, d: Self) -> Self {
+        let ab = a.significand * b.significand;
+        let cd = c.significand * d.significand;
+        let ab_exp = a.exponent + b.exponent;
+        let cd_exp = c.exponent + d.exponent;
+        // Each nonzero significand has magnitude in [1, 2). Only products
+        // with nearby exponents can cancel. Align their exact 106-bit
+        // products before subtracting; at most 108 magnitude bits are needed.
+        if ab != 0.0 && cd != 0.0 && ab.signum() == cd.signum() && ab_exp.abs_diff(cd_exp) <= 2 {
+            let integer = |value: f64| {
+                let fraction = value.to_bits() & ((1_u64 << 52) - 1);
+                let mantissa = i128::from((1_u64 << 52) | fraction);
+                if value.is_sign_negative() {
+                    -mantissa
+                } else {
+                    mantissa
+                }
+            };
+            let base = ab_exp.min(cd_exp);
+            let left = (integer(a.significand) * integer(b.significand)) << (ab_exp - base);
+            let right = (integer(c.significand) * integer(d.significand)) << (cd_exp - base);
+            #[allow(clippy::cast_precision_loss)]
+            let difference = (left - right) as f64;
+            return Self::new(difference, base - 104);
+        }
+        Self::new(ab, ab_exp).add(Self::new(-cd, cd_exp))
     }
 
     fn add(self, other: Self) -> Self {
@@ -97,7 +118,10 @@ impl Area {
             .chain(b)
             .all(|value| value == 0.0 || (LOW..=HIGH).contains(&value.abs()))
         {
-            return Self(cross(a, b).map(|value| Scaled::new(value, 0)));
+            let area = cross(a, b);
+            if !cancelling_products(a, b, area) {
+                return Self(area.map(|value| Scaled::new(value, 0)));
+            }
         }
         let edge = |point: Vec3| {
             std::array::from_fn::<_, 3, _>(|i| Scaled::difference(point[i], origin[i]))
@@ -107,10 +131,7 @@ impl Area {
         Self(std::array::from_fn(|i| {
             let j = (i + 1) % 3;
             let k = (i + 2) % 3;
-            let positive = a[j].product(b[k]);
-            let mut negative = a[k].product(b[j]);
-            negative.significand = -negative.significand;
-            positive.add(negative)
+            Scaled::determinant(a[j], b[k], a[k], b[j])
         }))
     }
 
@@ -140,6 +161,15 @@ impl Area {
             .sqrt();
         bounded.map(|value| value / length)
     }
+}
+
+/// Two separately rounded products can hide the determinant entirely. Check
+/// its rounding-error scale before trusting an ordinary cross product.
+pub(super) fn cancelling_products(a: Vec3, b: Vec3, area: Vec3) -> bool {
+    let products = [a[1] * b[2], a[2] * b[0], a[0] * b[1]];
+    products.into_iter().zip(area).any(|(product, delta)| {
+        product.is_normal() && delta.abs() <= product.abs() * (8.0 * f64::EPSILON)
+    })
 }
 
 /// The same bounded area construction also serves hard faces when their raw

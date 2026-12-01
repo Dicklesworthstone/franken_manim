@@ -506,6 +506,9 @@ impl ObjMesh {
         let a = sub(v1, v0);
         let b = sub(v2, v0);
         let normal = cross(a, b);
+        if smoothing::cancelling_products(a, b, normal) {
+            return smoothing::face_normal(self, corners);
+        }
         let squared = normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2];
         if squared.is_normal() {
             // Preserve ordinary meshes' arithmetic and certified output.

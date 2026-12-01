@@ -191,6 +191,30 @@ fn finite_extreme_scales_generate_finite_consistent_normals() {
     );
     assert!(mesh.normals.iter().flatten().all(|value| value.is_finite()));
 }
+#[test]
+fn near_parallel_edges_retain_area_weight_and_winding_across_source_units() {
+    // n*n - (n-1)*(n+1) is exactly one, even though both rounded products
+    // are identical in binary64. The adjacent YZ face has the same area.
+    let n = f64::from(1_u32 << 28);
+    for exponent in [-700, 0, 700] {
+        let scale = 2.0_f64.powi(exponent);
+        let large = n * scale;
+        let low = (n - 1.0) * scale;
+        let high = (n + 1.0) * scale;
+        let vertices = format!(
+            "v 0 0 0\nv {large:e} {low:e} 0\nv {high:e} {large:e} 0\nv 0 {scale:e} 0\nv 0 0 {scale:e}\n"
+        );
+        for (face, sign) in [("1 2 3", 1.0), ("1 3 2", -1.0)] {
+            let hard = ObjMesh::parse(format!("{vertices}f {face}\n").as_bytes()).unwrap();
+            assert_eq!(hard.face_normal(0), [0.0, 0.0, sign]);
+            let smooth =
+                ObjMesh::parse(format!("{vertices}s 1\nf {face}\nf 1 4 5\n").as_bytes()).unwrap();
+            let unit = 0.5_f64.sqrt();
+            near(smooth.corner_normal(0, 0), [unit, 0.0, sign * unit]);
+            near(smooth.corner_normal(1, 0), [unit, 0.0, sign * unit]);
+        }
+    }
+}
 
 #[test]
 fn thin_triangles_and_balanced_neighbors_keep_their_true_smoothing_weights() {
