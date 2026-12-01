@@ -1684,7 +1684,7 @@ fn get_response(
             let info = get_audio_info(reader)?;
             let start = reader.get_u64()?;
             let frames = reader.get_u32()?;
-            if frames > MAX_AUDIO_CHUNK_FRAMES
+            if frames > info.max_chunk_frames()
                 || start
                     .checked_add(u64::from(frames))
                     .is_none_or(|n| n > info.sample_frames)
@@ -1724,15 +1724,29 @@ fn put_audio_info(writer: &mut Writer, info: StudioAudioInfo) {
     writer
         .put_digest(&info.source)
         .put_u32(info.sample_rate)
-        .put_u16(info.channels)
-        .put_u64(info.sample_frames);
+        .put_u16(info.channels);
+    // Mono/stereo retain their historical wire representation. Only surround
+    // has an explicit mask, and is refused by older worker implementations.
+    if let Some(mask) = info.channel_mask {
+        writer.put_u32(mask);
+    }
+    writer.put_u64(info.sample_frames);
 }
 
 fn get_audio_info(reader: &mut Reader<'_>) -> Result<StudioAudioInfo, ProtocolError> {
+    let source = reader.get_digest()?;
+    let sample_rate = reader.get_u32()?;
+    let channels = reader.get_u16()?;
+    let channel_mask = if channels > 2 {
+        Some(reader.get_u32()?)
+    } else {
+        None
+    };
     let info = StudioAudioInfo {
-        source: reader.get_digest()?,
-        sample_rate: reader.get_u32()?,
-        channels: reader.get_u16()?,
+        source,
+        sample_rate,
+        channels,
+        channel_mask,
         sample_frames: reader.get_u64()?,
     };
     info.validate()

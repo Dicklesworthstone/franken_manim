@@ -267,6 +267,9 @@ impl RecordedTimeline {
         }
         identity.update(&soundtrack.sample_rate().to_le_bytes());
         identity.update(&soundtrack.channels().to_le_bytes());
+        if let Some(mask) = soundtrack.channel_mask() {
+            identity.update(&mask.to_le_bytes());
+        }
         identity.update(&soundtrack.sample_frames().to_le_bytes());
         for sample in soundtrack.samples() {
             identity.update(&sample.to_le_bytes());

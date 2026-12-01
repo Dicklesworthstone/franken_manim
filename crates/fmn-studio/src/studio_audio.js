@@ -12,20 +12,32 @@
     }
     return Number(text);
   };
+  // FMTL interleaves speakers in ascending WAVE bit order. Match the native
+  // stereo mix, including the silent LFE and the half-gain back center.
+  const surroundMasks = new Set([0xb, 0x7, 0x33, 0x107, 0x37, 0x607, 0x3f, 0x60f, 0x70f, 0x63f]);
+  const k = Math.SQRT1_2;
+  const speakers = [[1, 1, 0], [2, 0, 1], [4, k, k], [8, 0, 0], [16, k, 0],
+    [32, 0, k], [256, 0.5, 0.5], [512, k, 0], [1024, 0, k]];
   function metadata(value) {
     if (value?.schema !== "fmn.studio.audio" || value.version !== 1 ||
         !/^[0-9a-f]{64}$/.test(value.source) || !uint(value.worker_generation) || value.worker_generation < 1 ||
         !uint(value.sample_rate) || value.sample_rate < 1 || value.sample_rate > 384000 ||
-        ![1, 2].includes(value.channels) || !uint(value.sample_frames) ||
+        !uint(value.channels) || value.channels < 1 || value.channels > 8 || !uint(value.sample_frames) ||
         !uint(value.fps) || value.fps < 1 || !uint(value.picture_frames) || value.picture_frames < 1 ||
         !uint(value.max_chunk_frames) || value.max_chunk_frames < 1 || value.max_chunk_frames > MAX_FRAMES ||
+        value.max_chunk_frames * value.channels * 4 > MAX_BYTES ||
         !uint(value.picture_frames * value.sample_rate) || !uint(value.sample_frames * value.fps)) {
       throw new Error("Unsupported or invalid recorded narration metadata.");
     }
-    return Object.freeze({...value});
+    const mask = value.channel_mask ?? 0;
+    if (value.channels <= 2 ? mask !== 0 : !surroundMasks.has(mask) ||
+        speakers.filter(([bit]) => (mask & bit) !== 0).length !== value.channels) {
+      throw new Error("Unsupported or invalid recorded narration metadata.");
+    }
+    return Object.freeze({...value, channel_mask: mask});
   }
   const identity = info => JSON.stringify([info.source, info.worker_generation, info.sample_rate,
-    info.channels, info.sample_frames, info.fps, info.picture_frames, info.max_chunk_frames]);
+    info.channels, info.channel_mask, info.sample_frames, info.fps, info.picture_frames, info.max_chunk_frames]);
   // Absolute rational boundaries, matching frames_to_samples; no sum of rounded durations.
   const sampleAtFrame = (info, frame) => Number((2n * BigInt(frame) * BigInt(info.sample_rate) + BigInt(info.fps)) / (2n * BigInt(info.fps)));
   async function bounded(response, limit) {
@@ -93,12 +105,23 @@
       const digest = hex(await this.crypto.subtle.digest("SHA-256", bytes));
       if (digest !== response.headers.get("X-FMN-SHA256")) throw new Error("Recorded audio checksum mismatch.");
       const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-      const channels = Array.from({length: info.channels}, () => new Float32Array(expected));
+      const channels = Array.from({length: Math.min(info.channels, 2)}, () => new Float32Array(expected));
+      const weights = info.channel_mask ? speakers.filter(([bit]) => (bit & info.channel_mask) !== 0) : null;
       for (let frame = 0; frame < expected; frame++) {
+        let left = 0, right = 0;
         for (let channel = 0; channel < info.channels; channel++) {
           const value = data.getFloat32((frame * info.channels + channel) * 4, true);
           if (!Number.isFinite(value)) throw new Error("Non-finite recorded audio sample.");
-          channels[channel][frame] = value;
+          if (weights) {
+            left += value * weights[channel][1];
+            right += value * weights[channel][2];
+          } else {
+            channels[channel][frame] = value;
+          }
+        }
+        if (weights) {
+          channels[0][frame] = Math.max(-1, Math.min(1, left));
+          channels[1][frame] = Math.max(-1, Math.min(1, right));
         }
       }
       return {start, frames: expected, channels};
@@ -194,8 +217,8 @@
       if (chunk.start !== this.queuedEnd || chunk.frames < 1 || when < this.context.currentTime) {
         throw new Error("Narration buffer underrun. Press Play narration to resume without skipping samples.");
       }
-      const buffer = this.context.createBuffer(this.info.channels, chunk.frames, this.info.sample_rate);
-      for (let channel = 0; channel < this.info.channels; channel++) buffer.copyToChannel(chunk.channels[channel], channel);
+      const buffer = this.context.createBuffer(chunk.channels.length, chunk.frames, this.info.sample_rate);
+      chunk.channels.forEach((samples, channel) => buffer.copyToChannel(samples, channel));
       const node = this.context.createBufferSource(); node.buffer = buffer; node.connect(this.gain);
       const slot = {node, endTime: when + chunk.frames / this.info.sample_rate};
       node.onended = () => { node.disconnect(); this.slots.delete(slot); };
@@ -315,7 +338,8 @@
     onState: event => {
       $("audio-play").textContent = active(event.status) ? "Pause narration" : "Play narration";
       $("audio-play").setAttribute("aria-pressed", String(active(event.status)));
-      $("audio-status").textContent = safe(event.message);
+      const mix = event.info?.channels > 2 ? ` (${event.info.channels}-channel source, stereo preview)` : "";
+      $("audio-status").textContent = safe(event.message + mix);
       $("audio-status").dataset.state = event.status;
     },
     onFrame: frame => {

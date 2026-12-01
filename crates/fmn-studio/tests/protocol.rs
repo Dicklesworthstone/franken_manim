@@ -272,6 +272,7 @@ fn audio_protocol_refuses_invalid_shapes_clocks_and_payloads_before_publication(
         source: sha256(b"capture"),
         sample_rate: 48_000,
         channels: 2,
+        channel_mask: None,
         sample_frames: 2,
     };
     let wire = |info: StudioAudioInfo, start: u64, frames: u32, bytes: &[u8], digest| {
@@ -282,7 +283,11 @@ fn audio_protocol_refuses_invalid_shapes_clocks_and_payloads_before_publication(
             .put_str("Sound")
             .put_digest(&info.source)
             .put_u32(info.sample_rate)
-            .put_u16(info.channels)
+            .put_u16(info.channels);
+        if info.channels > 2 {
+            writer.put_u32(info.channel_mask.unwrap_or(0));
+        }
+        writer
             .put_u64(info.sample_frames)
             .put_u64(start)
             .put_u32(frames)
@@ -296,7 +301,28 @@ fn audio_protocol_refuses_invalid_shapes_clocks_and_payloads_before_publication(
         .collect();
     let valid = wire(info, 0, 1, &samples, sha256(&samples));
     assert!(ResponseEnvelope::from_bytes(&valid, limits).is_ok());
+    let surround = StudioAudioInfo {
+        channels: 3,
+        channel_mask: Some(0xb),
+        ..info
+    };
+    let pcm: Vec<_> = [0.125_f32, 0.25, 0.5]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    let encoded = wire(surround, 0, 1, &pcm, sha256(&pcm));
+    let decoded = ResponseEnvelope::from_bytes(&encoded, limits).unwrap();
+    assert_eq!(decoded.to_bytes(limits).unwrap(), encoded);
+    let WorkerResponse::AudioChunk { chunk, .. } = decoded.response else {
+        panic!("expected a surround audio chunk");
+    };
+    assert_eq!(chunk.info(), surround);
+    assert_eq!(chunk.bytes(), pcm);
     for metadata in [
+        StudioAudioInfo {
+            channel_mask: Some(0x3f),
+            ..surround
+        },
         StudioAudioInfo {
             sample_rate: 0,
             ..info

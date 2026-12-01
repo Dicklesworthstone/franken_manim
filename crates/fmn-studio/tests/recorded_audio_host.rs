@@ -28,14 +28,6 @@ impl RebuildDriver for NoBuild {
 }
 
 fn recording() -> StudioRecordedAudio {
-    let mut timeline = fmn_anim::Timeline::new(3).unwrap();
-    timeline.wait(1.0).unwrap();
-    let pictures = fmn_scene::export_timeline_bundle(
-        timeline,
-        &mut fmn_mobject::Stage::new(),
-        &fmn_core::rng::RngRoot::from_seed(0),
-    )
-    .unwrap();
     let pcm = BundleSoundtrack::new(
         10,
         2,
@@ -44,8 +36,21 @@ fn recording() -> StudioRecordedAudio {
             .collect(),
     )
     .unwrap();
+    recording_with(pcm)
+}
+
+fn recording_with(soundtrack: BundleSoundtrack) -> StudioRecordedAudio {
+    let mut timeline = fmn_anim::Timeline::new(3).unwrap();
+    timeline.wait(1.0).unwrap();
+    let pictures = fmn_scene::export_timeline_bundle(
+        timeline,
+        &mut fmn_mobject::Stage::new(),
+        &fmn_core::rng::RngRoot::from_seed(0),
+    )
+    .unwrap();
     let bytes =
-        attach_bundle_soundtrack(&pictures, &pcm, fmn_scene::DEFAULT_MAX_BUNDLE_BYTES).unwrap();
+        attach_bundle_soundtrack(&pictures, &soundtrack, fmn_scene::DEFAULT_MAX_BUNDLE_BYTES)
+            .unwrap();
     StudioRecordedAudio::decode("compiled/lecture.fmtl", &bytes)
         .unwrap()
         .1
@@ -194,6 +199,42 @@ fn authenticated_metadata_and_original_pcm_are_exact_and_do_not_touch_the_worker
     let index = request(&host, &audio, "/", Some(&token()), None);
     assert!(index.starts_with(b"HTTP/1.1 200 "));
     assert!(String::from_utf8_lossy(body(&index)).contains("FrankenManim Studio"));
+}
+
+#[test]
+fn recorded_surround_http_preserves_mask_and_raw_channels_under_the_transport_limit() {
+    let samples = [0.0_f32, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875];
+    let audio = recording_with(
+        BundleSoundtrack::new_with_layout(48_000, 8, Some(0x63f), samples.repeat(2)).unwrap(),
+    );
+    let host = host(
+        &audio,
+        Arc::new(FakeClock::new()),
+        Arc::new(AtomicBool::new(true)),
+        StudioHostConfig::default(),
+    );
+    let metadata = request(&host, &audio, "/api/audio", Some(&token()), None);
+    let text = std::str::from_utf8(body(&metadata)).unwrap();
+    assert!(text.contains("\"channels\":8,\"channel_mask\":1599"));
+    assert!(text.contains("\"max_chunk_frames\":16384"));
+    let response = request(
+        &host,
+        &audio,
+        &chunk(&audio, 1, 16_384),
+        Some(&token()),
+        None,
+    );
+    assert!(response.starts_with(b"HTTP/1.1 200 "));
+    let expected: Vec<_> = samples.into_iter().flat_map(f32::to_le_bytes).collect();
+    assert_eq!(body(&response), expected);
+    let oversized = request(
+        &host,
+        &audio,
+        &chunk(&audio, 1, 16_385),
+        Some(&token()),
+        None,
+    );
+    assert!(oversized.starts_with(b"HTTP/1.1 400 "));
 }
 
 #[test]

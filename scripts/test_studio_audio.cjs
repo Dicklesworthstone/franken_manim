@@ -44,7 +44,9 @@ function fixture(m=info(), options={}) {
 
 test("metadata refuses malformed clocks, unsafe cursors, generations and channel layouts",()=>{
   for(const override of [{schema:"other"},{version:2},{source:"a"},{worker_generation:0},{worker_generation:2**54},
-    {sample_rate:0},{sample_rate:Infinity},{channels:3},{sample_frames:-1},{sample_frames:2**54},
+    {sample_rate:0},{sample_rate:Infinity},{channels:3},{channels:2,channel_mask:7},
+    {channels:4,channel_mask:7,max_chunk_frames:100},{channels:3,channel_mask:7,max_chunk_frames:65536},
+    {channels:3,channel_mask:0x111,max_chunk_frames:100},{sample_frames:-1},{sample_frames:2**54},
     {fps:0},{picture_frames:0},{max_chunk_frames:0},{max_chunk_frames:65537},{picture_frames:2**52}]) {
     assert.throws(()=>info(override), /metadata/);
   }
@@ -62,6 +64,41 @@ test("transport authenticates headers only and verifies little-endian stereo cha
   assert(!calls[0].url.includes("secret")); assert.equal(calls[0].options.headers["X-FMN-Capability"],"secret-capability");
   assert.equal(calls[0].options.redirect,"error");assert.equal(calls[0].options.cache,"no-store");
   assert.equal(new URL(calls[0].url,"http://localhost").searchParams.get("worker_generation"),"3");
+});
+test("authenticated surround impulses reach the ordered stereo device channels", async () => {
+  const k = Math.fround(Math.SQRT1_2);
+  const speakers = new Map([
+    ["FL", [1, 0]], ["FR", [0, 1]], ["FC", [k, k]], ["LFE", [0, 0]],
+    ["BL", [k, 0]], ["BR", [0, k]], ["BC", [0.5, 0.5]], ["SL", [k, 0]], ["SR", [0, k]],
+  ]);
+  const layouts = [
+    [0xb, "FL FR LFE"], [0x7, "FL FR FC"], [0x33, "FL FR BL BR"], [0x107, "FL FR FC BC"],
+    [0x37, "FL FR FC BL BR"], [0x607, "FL FR FC SL SR"], [0x3f, "FL FR FC LFE BL BR"],
+    [0x60f, "FL FR FC LFE SL SR"], [0x70f, "FL FR FC LFE BC SL SR"], [0x63f, "FL FR FC LFE BL BR SL SR"],
+  ];
+  for (const [mask, names] of layouts) {
+    const layout = names.split(" "), channels = layout.length, frames = channels + 2;
+    const m = info({channels, channel_mask: mask, sample_frames: frames,
+      max_chunk_frames: Math.floor(524288 / (channels * 4))});
+    const bytes = new Uint8Array(frames * channels * 4), data = new DataView(bytes.buffer);
+    for (let c = 0; c < channels; c++) {
+      data.setFloat32((c * channels + c) * 4, 1, true);
+      data.setFloat32((channels * channels + c) * 4, 1, true);
+      data.setFloat32(((channels + 1) * channels + c) * 4, -1, true);
+    }
+    const headers = (await response(m, 0, frames)).headers;
+    headers.set("X-FMN-SHA256", await digest(bytes));
+    const f = fixture(m);
+    const verified = new Transport(async () => new Response(bytes, {headers}), "cap", webcrypto);
+    f.transport.chunk = verified.chunk.bind(verified);
+    assert(await f.player.play());
+    const [buffer] = f.context.buffers;
+    assert.equal(buffer.channels, 2);
+    for (let side = 0; side < 2; side++) {
+      assert.deepEqual([...buffer.values[side]], [...layout.map(name => speakers.get(name)[side]), 1, -1]);
+    }
+    await f.player.dispose();
+  }
 });
 test("every response ownership and cursor header is checked before playback",async()=>{
   const m=info();

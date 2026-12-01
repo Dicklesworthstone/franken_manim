@@ -107,6 +107,21 @@ fn immutable_soundtrack_binds_actual_pcm_and_pictures_and_does_not_advance() {
 }
 
 #[test]
+fn speaker_layout_binds_the_capture_identity_for_the_same_pcm() {
+    let mut identities = Vec::new();
+    for mask in [0xb, 0x7] {
+        let mut recorded = timeline(32, 1 << 20);
+        let soundtrack =
+            BundleSoundtrack::new_with_layout(48_000, 3, Some(mask), vec![0.0, 0.0, 1.0]).unwrap();
+        recorded.attach_soundtrack(soundtrack).unwrap();
+        let metadata = info(&mut recorded).unwrap();
+        assert_eq!(metadata.channel_mask, Some(mask));
+        identities.push(metadata.source);
+    }
+    assert_ne!(identities[0], identities[1]);
+}
+
+#[test]
 fn soundtrack_refusal_preserves_picture_and_combined_budget() {
     let mut recorded = timeline(16, 1 << 20);
     let before = (recorded.encoded_bytes(), recorded.last_state_hash());

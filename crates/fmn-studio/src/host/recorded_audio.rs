@@ -374,14 +374,15 @@ fn audio_info_body(
     generation: u64,
 ) -> String {
     format!(
-        "{{\"schema\":\"fmn.studio.audio\",\"version\":1,\"source\":\"{}\",\"sample_rate\":{},\"channels\":{},\"sample_frames\":{},\"fps\":{},\"picture_frames\":{},\"max_chunk_frames\":{},\"worker_generation\":{generation}}}",
+        "{{\"schema\":\"fmn.studio.audio\",\"version\":1,\"source\":\"{}\",\"sample_rate\":{},\"channels\":{},\"channel_mask\":{},\"sample_frames\":{},\"fps\":{},\"picture_frames\":{},\"max_chunk_frames\":{},\"worker_generation\":{generation}}}",
         info.source.to_hex(),
         info.sample_rate,
         info.channels,
+        info.channel_mask.unwrap_or(0),
         info.sample_frames,
         fps,
         picture_frames,
-        MAX_AUDIO_CHUNK_FRAMES,
+        info.max_chunk_frames(),
     )
 }
 

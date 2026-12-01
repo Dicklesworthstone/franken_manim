@@ -9,6 +9,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use fmn_codec::wav::ChannelLayout;
 use fmn_hash::{Digest, sha256};
 use fmn_scene::timeline_bundle::{BundleReadError, BundleSoundtrack, TimelineBundle};
 
@@ -26,8 +27,10 @@ pub struct StudioAudioInfo {
     pub source: Digest,
     /// Recorded sample clock, not a requested device rate.
     pub sample_rate: u32,
-    /// Recorded interleaving: one mono channel or left/right stereo.
+    /// Number of interleaved source channels.
     pub channels: u16,
+    /// WAVE speaker mask in interleaving order, present only for surround.
+    pub channel_mask: Option<u32>,
     /// Stored duration, including any tail beyond the last picture.
     pub sample_frames: u64,
 }
@@ -57,7 +60,7 @@ pub struct StudioAudioChunk {
 pub enum StudioAudioError {
     /// The client is requesting a previous/different recording generation.
     SourceChanged,
-    /// The request must contain 1..=MAX_AUDIO_CHUNK_FRAMES sample frames.
+    /// The request must contain at least one frame and fit this layout's chunk limit.
     ChunkSize,
     /// A sample cursor beyond EOF is not a valid position in this recording.
     Position,
@@ -75,7 +78,7 @@ impl fmt::Display for StudioAudioError {
             Self::SourceChanged => {
                 "Studio audio source changed; refresh its metadata before playback"
             }
-            Self::ChunkSize => "Studio audio requests require 1..=65536 sample frames",
+            Self::ChunkSize => "Studio audio request exceeds the frame or PCM byte limit",
             Self::Position => "Studio audio sample cursor is beyond the recording",
             Self::Allocation => "could not allocate the bounded Studio audio response",
             Self::Metadata => "invalid or over-budget Studio audio metadata",
@@ -87,9 +90,17 @@ impl fmt::Display for StudioAudioError {
 impl std::error::Error for StudioAudioError {}
 
 impl StudioAudioInfo {
+    /// Maximum request size on this track under the raw PCM byte ceiling.
+    #[must_use]
+    pub fn max_chunk_frames(self) -> u32 {
+        let bytes_per_frame = u32::from(self.channels).max(1) * 4;
+        MAX_AUDIO_CHUNK_FRAMES.min(MAX_AUDIO_CHUNK_BYTES as u32 / bytes_per_frame)
+    }
+
     pub(crate) fn validate(self) -> Result<(), StudioAudioError> {
         if !(1..=384_000).contains(&self.sample_rate)
-            || !matches!(self.channels, 1 | 2)
+            || ChannelLayout::from_mask(self.channels, self.channel_mask).is_err()
+            || (self.channels <= 2 && self.channel_mask.is_some())
             || self.sample_frames
                 > (MAX_CAPTURED_AUDIO_BYTES / 4 / usize::from(self.channels)) as u64
         {
@@ -136,6 +147,7 @@ impl StudioAudioTrack {
             source: self.source,
             sample_rate: self.soundtrack.sample_rate(),
             channels: self.soundtrack.channels(),
+            channel_mask: self.soundtrack.channel_mask(),
             sample_frames: self.soundtrack.sample_frames(),
         }
     }
@@ -162,10 +174,10 @@ impl StudioAudioTrack {
         if expected_source != self.source {
             return Err(StudioAudioError::SourceChanged);
         }
-        if frames == 0 || frames > MAX_AUDIO_CHUNK_FRAMES {
+        let info = self.info();
+        if frames == 0 || frames > info.max_chunk_frames() {
             return Err(StudioAudioError::ChunkSize);
         }
-        let info = self.info();
         let remaining = info
             .sample_frames
             .checked_sub(start)
@@ -415,20 +427,37 @@ mod tests {
     }
 
     #[test]
-    fn mono_and_stereo_maximum_responses_respect_the_wire_ceiling() {
-        for channels in [1, 2] {
-            let frames = MAX_AUDIO_CHUNK_FRAMES as usize;
+    fn maximum_responses_respect_the_wire_ceiling_at_every_channel_count() {
+        for (channels, mask) in [
+            (1, None),
+            (2, None),
+            (3, Some(0xb)),
+            (4, Some(0x33)),
+            (5, Some(0x37)),
+            (6, Some(0x3f)),
+            (7, Some(0x70f)),
+            (8, Some(0x63f)),
+        ] {
+            let frames = (MAX_AUDIO_CHUNK_BYTES / 4 / usize::from(channels))
+                .min(MAX_AUDIO_CHUNK_FRAMES as usize);
             let track = StudioAudioTrack::new(
                 sha256(b"large"),
-                BundleSoundtrack::new(
+                BundleSoundtrack::new_with_layout(
                     192_000,
                     channels,
+                    mask,
                     vec![0.125; (frames + 1) * usize::from(channels)],
                 )
                 .unwrap(),
             );
+            let info = track.info();
+            assert_eq!(info.max_chunk_frames() as usize, frames);
+            assert_eq!(
+                track.chunk(info.source, 1, info.max_chunk_frames() + 1),
+                Err(StudioAudioError::ChunkSize)
+            );
             let chunk = track
-                .chunk(track.info().source, 1, MAX_AUDIO_CHUNK_FRAMES)
+                .chunk(info.source, 1, info.max_chunk_frames())
                 .unwrap();
             assert_eq!(chunk.bytes().len(), frames * usize::from(channels) * 4);
             assert!(chunk.bytes().len() <= MAX_AUDIO_CHUNK_BYTES);
