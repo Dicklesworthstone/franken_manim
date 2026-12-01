@@ -1199,3 +1199,32 @@ fn css_resolved_styles_survive_export_and_reimport_without_stylesheets() {
     let reparsed = SvgDocument::parse(emitted.as_bytes()).unwrap();
     assert_eq!(original, reparsed);
 }
+
+#[test]
+fn nested_viewports_resolve_percentage_geometry_and_inherited_strokes_in_user_units() {
+    let doc = SvgDocument::parse(
+        br##"
+        <svg width="400" height="400" viewBox="0 0 100 100"
+             stroke="black" stroke-width="10%" stroke-dasharray="5% 2" stroke-dashoffset="-5%">
+          <line x1="25%" y1="50%" x2="75%" y2="100%"/>
+          <svg x="25%" y="50%" width="50%" height="50%" viewBox="0 0 20 20">
+            <line x2="50%" y2="100%"/>
+          </svg>
+        </svg>"##,
+    )
+    .unwrap();
+    assert_eq!(doc.shapes.len(), 2);
+    let outer = &doc.shapes[0];
+    assert_eq!(outer.path.points().first(), Some(&[100.0, 200.0, 0.0]));
+    assert_eq!(outer.path.points().last(), Some(&[300.0, 400.0, 0.0]));
+    assert_eq!(outer.style.stroke_width, 40.0);
+    assert_eq!(outer.style.stroke_dasharray, [20.0, 8.0]);
+    assert_eq!(outer.style.stroke_dashoffset, -20.0);
+
+    let inner = &doc.shapes[1];
+    assert_eq!(inner.path.points().first(), Some(&[100.0, 200.0, 0.0]));
+    assert_eq!(inner.path.points().last(), Some(&[200.0, 400.0, 0.0]));
+    assert_eq!(inner.style.stroke_width, 20.0);
+    assert_eq!(inner.style.stroke_dasharray, [10.0, 20.0]);
+    assert_eq!(inner.style.stroke_dashoffset, -10.0);
+}

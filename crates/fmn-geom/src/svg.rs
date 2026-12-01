@@ -1176,6 +1176,14 @@ enum Length {
     Percent(f64),
 }
 
+impl Length {
+    fn value(self) -> f64 {
+        match self {
+            Self::User(value) | Self::Percent(value) => value,
+        }
+    }
+}
+
 /// The viewport percentages resolve against (per SVG §7.10).
 #[derive(Debug, Clone, Copy)]
 struct Viewport {
@@ -1184,6 +1192,14 @@ struct Viewport {
 }
 
 impl Viewport {
+    /// Dimensions for percentages in this viewport's own user coordinate system.
+    fn user_space(self, view_box: Option<[f64; 4]>) -> Self {
+        match view_box {
+            Some([_, _, width, height]) => Self { width, height },
+            None => self,
+        }
+    }
+
     fn x(self, l: Length) -> f64 {
         match l {
             Length::User(n) => n,
@@ -1559,13 +1575,13 @@ struct Style {
     fill_opacity: f64,
     fill_rule: FillRule,
     stroke: PaintInput,
-    stroke_width: f64,
+    stroke_width: Length,
     stroke_opacity: f64,
     line_cap: LineCap,
     line_join: LineJoin,
     miter_limit: f64,
-    dash: Vec<f64>,
-    dash_offset: f64,
+    dash: Vec<Length>,
+    dash_offset: Length,
     /// This element's opacity, before the documented group-opacity fold.
     local_opacity: f64,
     opacity: f64,
@@ -1589,13 +1605,13 @@ impl Default for Style {
             fill_opacity: 1.0,
             fill_rule: FillRule::NonZero,
             stroke: PaintInput::None,
-            stroke_width: 1.0,
+            stroke_width: Length::User(1.0),
             stroke_opacity: 1.0,
             line_cap: LineCap::Butt,
             line_join: LineJoin::Miter,
             miter_limit: 4.0,
             dash: Vec::new(),
-            dash_offset: 0.0,
+            dash_offset: Length::User(0.0),
             local_opacity: 1.0,
             opacity: 1.0,
             color: BLACK,
@@ -2109,7 +2125,6 @@ impl Style {
     fn cascade(
         &mut self,
         el: &Element,
-        vp: Viewport,
         sheet: &StyleSheet,
         path: &[CssSubject<'_>],
         work: &mut CssWork,
@@ -2210,7 +2225,7 @@ impl Style {
             {
                 return Err(unsupported(winner.line, "CSS revert"));
             } else {
-                self.apply(name, value, vp, winner.line)?;
+                self.apply(name, value, winner.line)?;
             }
         }
         self.opacity = parent_opacity * self.local_opacity;
@@ -2243,13 +2258,7 @@ impl Style {
     }
 
     /// Apply one property/value pair.
-    fn apply(
-        &mut self,
-        name: &str,
-        value: &str,
-        vp: Viewport,
-        line: usize,
-    ) -> Result<(), SvgError> {
+    fn apply(&mut self, name: &str, value: &str, line: usize) -> Result<(), SvgError> {
         let keyword = value.trim().to_ascii_lowercase();
         match name {
             "fill" => {
@@ -2278,8 +2287,8 @@ impl Style {
                 };
             }
             "stroke-width" => {
-                let w = vp.other(parse_length(value, line, "stroke-width")?);
-                if w < 0.0 {
+                let w = parse_length(value, line, "stroke-width")?;
+                if w.value() < 0.0 {
                     return Err(malformed(line, "stroke-width must be non-negative"));
                 }
                 self.stroke_width = w;
@@ -2328,8 +2337,8 @@ impl Style {
                         if piece.is_empty() {
                             continue;
                         }
-                        let d = vp.other(parse_length(piece, line, "stroke-dasharray")?);
-                        if d < 0.0 {
+                        let d = parse_length(piece, line, "stroke-dasharray")?;
+                        if d.value() < 0.0 {
                             return Err(malformed(
                                 line,
                                 "stroke-dasharray values must be non-negative",
@@ -2338,7 +2347,7 @@ impl Style {
                         dash.push(d);
                     }
                     // Per spec, an all-zero dasharray renders solid.
-                    if dash.iter().any(|&d| d > 0.0) {
+                    if dash.iter().any(|d| d.value() > 0.0) {
                         self.dash = dash;
                     } else {
                         self.dash.clear();
@@ -2346,7 +2355,7 @@ impl Style {
                 }
             }
             "stroke-dashoffset" => {
-                self.dash_offset = vp.other(parse_length(value, line, "stroke-dashoffset")?);
+                self.dash_offset = parse_length(value, line, "stroke-dashoffset")?;
             }
             "color" => {
                 if value.eq_ignore_ascii_case("currentcolor") {
@@ -3187,15 +3196,9 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         };
         let mut style = Style::default();
         self.push_css_subject(root)?;
-        style.cascade(
-            root,
-            vp,
-            &self.stylesheet,
-            &self.css_path,
-            &mut self.css_work,
-        )?;
+        style.cascade(root, &self.stylesheet, &self.css_path, &mut self.css_work)?;
         if !style.display_none {
-            self.render_children(root, affine, &style, vp)?;
+            self.render_children(root, affine, &style, vp.user_space(view_box))?;
         }
         Ok(SvgDocument {
             width,
@@ -3314,7 +3317,6 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         let mut style = parent.clone();
         style.cascade(
             el,
-            vp,
             &self.stylesheet,
             &self.css_path[self.css_scope..],
             &mut self.css_work,
@@ -3371,7 +3373,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                         line,
                     )?);
                     // Nested overflow clipping is NOT applied (module docs).
-                    self.render_children(el, affine.then(map), &style, inner_vp)?;
+                    self.render_children(el, affine.then(map), &style, inner_vp.user_space(vb))?;
                 }
             }
             "use" => self.render_use(el, affine, &style, vp)?,
@@ -3391,7 +3393,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                     },
                     other => other,
                 })?;
-                self.emit(path, SvgShapeKind::Path, affine, &style, line)?;
+                self.emit(path, SvgShapeKind::Path, affine, &style, vp, line)?;
                 self.render_children(el, affine, &style, vp)?;
             }
             "rect" => {
@@ -3420,7 +3422,14 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                     } else {
                         SvgShapeKind::Rect
                     };
-                    self.emit(rect_path(x, y, w, h, rx, ry)?, kind, affine, &style, line)?;
+                    self.emit(
+                        rect_path(x, y, w, h, rx, ry)?,
+                        kind,
+                        affine,
+                        &style,
+                        vp,
+                        line,
+                    )?;
                 }
                 self.render_children(el, affine, &style, vp)?;
             }
@@ -3433,7 +3442,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                     }
                     if r > 0.0 {
                         let path = ellipse_path(cx, cy, r, r)?;
-                        self.emit(path, SvgShapeKind::Circle, affine, &style, line)?;
+                        self.emit(path, SvgShapeKind::Circle, affine, &style, vp, line)?;
                     }
                 }
                 self.render_children(el, affine, &style, vp)?;
@@ -3450,7 +3459,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 }
                 if rx > 0.0 && ry > 0.0 {
                     let path = ellipse_path(cx, cy, rx, ry)?;
-                    self.emit(path, SvgShapeKind::Ellipse, affine, &style, line)?;
+                    self.emit(path, SvgShapeKind::Ellipse, affine, &style, vp, line)?;
                 }
                 self.render_children(el, affine, &style, vp)?;
             }
@@ -3462,7 +3471,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 let mut path = QuadPath::new();
                 path.start_new_path([x1, y1, 0.0]);
                 path.add_line_to([x2, y2, 0.0], false).map_err(geom)?;
-                self.emit(path, SvgShapeKind::Line, affine, &style, line)?;
+                self.emit(path, SvgShapeKind::Line, affine, &style, vp, line)?;
                 self.render_children(el, affine, &style, vp)?;
             }
             "polyline" | "polygon" => {
@@ -3486,7 +3495,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                     } else {
                         SvgShapeKind::Polyline
                     };
-                    self.emit(path, kind, affine, &style, line)?;
+                    self.emit(path, kind, affine, &style, vp, line)?;
                 }
                 self.render_children(el, affine, &style, vp)?;
             }
@@ -3558,6 +3567,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         kind: SvgShapeKind,
         affine: Affine,
         style: &Style,
+        vp: Viewport,
         line: usize,
     ) -> Result<(), SvgError> {
         if !path.has_points() || style.visibility_hidden {
@@ -3640,13 +3650,15 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 fill_opacity,
                 fill_rule: style.fill_rule,
                 stroke,
-                stroke_width: style.stroke_width * scale,
+                // Percentage lengths inherit as percentages. Each shape resolves
+                // them in its nearest viewport before the affine scales them.
+                stroke_width: vp.other(style.stroke_width) * scale,
                 stroke_opacity,
                 line_cap: style.line_cap,
                 line_join: style.line_join,
                 miter_limit: style.miter_limit,
-                stroke_dasharray: style.dash.iter().map(|d| d * scale).collect(),
-                stroke_dashoffset: style.dash_offset * scale,
+                stroke_dasharray: style.dash.iter().map(|&d| vp.other(d) * scale).collect(),
+                stroke_dashoffset: vp.other(style.dash_offset) * scale,
                 opacity: style.opacity,
             },
             kind,
