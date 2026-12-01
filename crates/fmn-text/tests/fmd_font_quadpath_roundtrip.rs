@@ -11,6 +11,7 @@ use fmd_font::outline::{GlyphOutline, Segment};
 use fmn_core::types::Vec3;
 use fmn_geom::QuadPath;
 use fmn_geom::arclength::{ArcLengthTable, quadratic_arc_length};
+use fmn_text::{FontBook, TextRequest, glyph_quadpath, layout_text};
 
 fn v(x: f64, y: f64) -> Vec3 {
     [x, y, 0.0]
@@ -69,6 +70,7 @@ fn cm() -> Font {
 #[test]
 fn cm_glyphs_roundtrip_into_quadpath_losslessly() {
     let font = cm();
+    let book = FontBook::bundled().unwrap();
     for ch in ['H', 'o', 'i', 'g', '&', 'é', 'ç', '$'] {
         let gid = font.glyph_index(ch);
         assert_ne!(gid, 0, "CM must map {ch:?}");
@@ -109,22 +111,37 @@ fn cm_glyphs_roundtrip_into_quadpath_losslessly() {
         }
         assert_eq!([x0, y0, x1, y1], ext, "{ch:?}: extents drifted");
 
-        // Arc length: the fmn-geom table over the transcribed path equals
-        // an independent sum over the decoded segments plus the deliberate
-        // manim-model contribution of the subpath break curves (each break
-        // is a degenerate quad spanning the gap between one closed
-        // contour's start and the next contour's start).
-        let table_total = ArcLengthTable::for_path(&path).total();
-        let mut expected_total = decoded_arc_length(&outline);
-        for pair in outline.contours.windows(2) {
-            let (a, b) = (pair[0].start, pair[1].start);
-            expected_total += ((b.x - a.x).powi(2) + (b.y - a.y).powi(2)).sqrt();
+        // BN-03: a contour break occupies a curve slot but draws no ink.
+        let table = ArcLengthTable::for_path(&path);
+        let mut curve_index = 0;
+        for contour in outline.contours.iter().take(separators) {
+            curve_index += contour.segments.len();
+            assert_eq!(table.curve_lengths()[curve_index], 0.0, "{ch:?}: pen-up");
+            curve_index += 1;
         }
+        let table_total = table.total();
+        let expected_total = decoded_arc_length(&outline);
         assert!(expected_total > 0.0, "{ch:?}: degenerate outline");
         let rel = (table_total - expected_total).abs() / expected_total;
         assert!(
             rel < 1e-12,
             "{ch:?}: arc length drifted through the round-trip: table {table_total} vs expected {expected_total}"
+        );
+
+        // Exercise Scribe's actual em-scaled, orientation-normalized glyph
+        // transcription against the same independent font-unit measurement.
+        let source = ch.to_string();
+        let layout = layout_text(&book, &TextRequest::plain(&source)).unwrap();
+        let [glyph] = layout.glyphs.as_slice() else {
+            panic!("{ch:?}: expected one placed glyph");
+        };
+        assert_eq!(glyph.gid, gid);
+        let native = glyph_quadpath(&book, glyph).unwrap();
+        assert_eq!(native.subpaths().len(), outline.contours.len());
+        let native_total = native.get_arc_length() * f64::from(font.units_per_em);
+        assert!(
+            (native_total - expected_total).abs() / expected_total < 1e-12,
+            "{ch:?}"
         );
     }
 }
