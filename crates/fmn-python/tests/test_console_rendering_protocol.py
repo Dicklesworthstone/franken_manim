@@ -227,6 +227,35 @@ class ConsoleRenderingProtocol(unittest.TestCase):
         self.assertEqual(original, saved)
         self.assertNotIn("_portal_cli_configuration", vars(self.native))
 
+    def test_camera_flags_without_a_config_file_are_visible_to_scene_source(self):
+        cases = (
+            (["--fps", "12"], (1920, 1080), 12, 1.0),
+            (["-r", "64x48"], (64, 48), 30, 1.0),
+            (["-l"], (854, 480), 30, 1.0),
+            (["--transparent"], (1920, 1080), 30, 0.0),
+            (["-l", "-r", "64x48", "--fps", "12", "-t"], (64, 48), 12, 0.0),
+        )
+        camera = self.native.manim_config["camera"]
+        saved = dict(camera)
+        for index, (flags, resolution, fps, opacity) in enumerate(cases):
+            with self.subTest(flags=flags):
+                expected = (resolution, fps, opacity)
+                self.source.write_text(
+                    "from manimlib import Scene, manim_config\n"
+                    "camera = manim_config['camera']\n"
+                    "at_import = (tuple(camera['resolution']), camera['fps'], camera['background_opacity'])\n"
+                    "class Hello(Scene):\n"
+                    "    def construct(self):\n"
+                    f"        assert at_import == {expected!r}, at_import\n"
+                    "        assert (self.camera.fps, self.camera.background_rgba[3]) == at_import[1:]\n"
+                )
+                code, report, _, _ = self.invoke("--robot", str(self.source), *flags, "--format", "png",
+                                                  "--video_dir", f"camera{index}")
+                self.assertEqual(code, 0, report)
+                self.assertEqual((tuple(report["resolution"]), report["fps"]), (resolution, fps))
+                self.assertIs(self.native.manim_config["camera"], camera)
+                self.assertEqual(camera, saved)
+
     def test_configured_quality_and_fps_reach_output_and_explicit_values_win(self):
         self.native.configuration["values"]["camera"].update(resolution=(180, 100), fps=24)
         self.native.configuration["values"]["resolution_options"]["low"] = (60, 40)

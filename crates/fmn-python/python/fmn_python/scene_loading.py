@@ -68,7 +68,12 @@ def resolve_render_configuration(native, options, width, height, fps):
     if explicit is not None and (not isinstance(explicit, str) or not explicit or "\0" in explicit):
         raise ValueError("--config_file requires a nonempty path without NUL")
     custom = Path("custom_config.yml")
-    if explicit is None and color is None and not custom.is_file():
+    # Quality, raster size, fps and transparency are scene inputs too. Freeze
+    # them before project import even when no configuration document exists.
+    camera_override = (color is not None or options.get("_resolution_explicit")
+                       or options.get("_quality") or options.get("fps") is not None
+                       or options.get("transparent"))
+    if explicit is None and not camera_override and not custom.is_file():
         return None, width, height, fps
     resolver = getattr(native, "_resolved_portal_config", None)
     if not callable(resolver):
