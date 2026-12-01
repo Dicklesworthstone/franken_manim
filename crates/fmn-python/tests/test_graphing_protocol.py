@@ -225,6 +225,38 @@ class AffineGraphIntersectionTests(unittest.TestCase):
         graph.points[:] = graph.points[::-1].copy()
         np.testing.assert_allclose(axes.i2gp(.75, graph), axes.c2p(.75, 1.5), atol=1e-12)
 
+    def test_grazing_query_distinguishes_each_side_of_asymmetric_extremum(self):
+        from fractions import Fraction
+        from math import inf, nextafter
+
+        # With integer controls these extrema are exact nonbinary rationals.
+        for a, h, b in ((0, 3, 1), (3, 10, -3), (0, 2, -1), (0, 2, 0)):
+            extremum = a - Fraction((h-a)**2, a-2*h+b)
+            pivot = float(extremum)
+            for x in (nextafter(pivot, -inf), pivot, nextafter(pivot, inf)):
+                with self.subTest(controls=(a,h,b), x=x):
+                    t = graphing._first_quadratic_crossing(a, h, b, x)
+                    self.assertEqual(t is not None, Fraction(x) <= extremum)
+                    if t is not None:
+                        self.assertLessEqual(t, (h-a) / (2*h-a-b))
+                        self.assertAlmostEqual((1-t)**2*a + 2*t*(1-t)*h + t*t*b, x)
+
+    def test_3d_chart_batches_world_records_and_returns_world_intersection(self):
+        class Chart3D(type(self.axes)):
+            def get_all_ranges(self):
+                return [(0., 1., 1.)] * 3
+
+        axes = Chart3D()
+        axis = type(axes.axes[0])(axes.shift, axes.shift + axes.transform[:, 2])
+        axes.axes.append(axis)
+        controls = np.array([[0, 0, 0], [2, 1, 1], [0, 2, 2], [-1, 2, 3], [-2, 0, 2]])
+        graph = self.native.VMobject()
+        graph.points = (axes.shift + controls @ axes.transform.T).astype(np.float32)
+        self.assertEqual(graph.get_points().shape, (5, 3))
+        np.testing.assert_allclose(axes.p2c(graph.get_points()), controls.T, atol=1e-12)
+        result = axes.i2gp(.75, graph)
+        np.testing.assert_allclose(result, axes.shift + [.75, .5, .5] @ axes.transform.T)
+
     def test_late_endpoint_does_not_hide_earlier_crossing(self):
         axes = self.axes
         # x(t)=6t-4t² crosses its endpoint x=2 at t=.5 and t=1.

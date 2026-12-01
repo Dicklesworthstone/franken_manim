@@ -417,6 +417,17 @@ def _first_quadratic_crossing(start, handle, end, x):
             roots.append(-offset / (2 * slope))
     else:
         discriminant = slope * slope - curvature * offset
+        # Cancellation at a grazing contact can round a negative discriminant
+        # to zero, or hide two distinct crossings. Resolve just the ambiguous
+        # cases against the exact binary values of the projected records.
+        error_scale = slope * slope + abs(offset) * (abs(end - handle) + abs(slope))
+        if abs(discriminant) <= 8 * math.ulp(error_scale):
+            from fractions import Fraction
+            a, h, b, target = map(Fraction, (start, handle, end, x))
+            exact = (h - target) ** 2 - (a - target) * (b - target)
+            if exact < 0:
+                return None
+            discriminant = float(exact)
         if discriminant >= 0:
             # The two roots have product offset / curvature. Choose the sign
             # which adds magnitudes, then recover the other without cancellation.
