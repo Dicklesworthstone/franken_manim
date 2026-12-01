@@ -1257,3 +1257,33 @@ fn random_markup_never_panics() {
         let _ = layout_text(&book, &TextRequest::plain(&s));
     }
 }
+
+#[test]
+fn nonbreaking_spaces_hold_measurements_together_without_extra_glyphs() {
+    let book = book();
+    for glue in ['\u{00a0}', '\u{2007}', '\u{202f}'] {
+        let value = format!("12{glue}kg");
+        let text = format!("a {value} z");
+        for breaker in [LineBreaker::Greedy, LineBreaker::LeastBadness] {
+            let mut request = TextRequest::plain(&text);
+            request.breaker = breaker;
+            request.width = Some(plain(&book, "12").width + 0.01);
+            let result = lay(&book, &request);
+            assert_eq!(result.lines.len(), 3, "{breaker:?}, {glue:?}");
+            assert_eq!(result.lines[1].glyphs, (1, 5));
+            assert_eq!(&text[result.glyphs[3].span.0..result.glyphs[3].span.1], "k");
+            assert_eq!(result.glyphs[3].char_index, 5);
+            assert!((result.lines[1].width - plain(&book, &value).width).abs() < EPS);
+        }
+        let prefix = format!("a {value}");
+        let text = format!("{prefix} lengthy");
+        let mut request = TextRequest::plain(&text);
+        request.width = Some(plain(&book, &prefix).width + 0.3);
+        request.justify = true;
+        let result = lay(&book, &request);
+        let natural = plain(&book, &prefix);
+        assert!((result.lines[0].width - request.width.unwrap()).abs() < EPS);
+        assert!((result.glyphs[1].x - natural.glyphs[1].x - 0.3).abs() < EPS);
+        assert!((result.glyphs[3].x - natural.glyphs[3].x - 0.3).abs() < EPS);
+    }
+}

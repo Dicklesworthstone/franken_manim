@@ -318,7 +318,7 @@ fn line_spec(
     let mut space_count = 0;
     for item in &items[start..end] {
         width += item_width(item);
-        if matches!(item, ShapedItem::Space { .. }) {
+        if item.is_breakable_space() {
             space_count += 1;
         }
     }
@@ -336,13 +336,13 @@ fn split_words(items: &[ShapedItem], start: usize, end: usize) -> Vec<(usize, us
     let mut words = Vec::new();
     let mut ix = start;
     while ix < end {
-        if matches!(items[ix], ShapedItem::Space { .. }) {
+        if items[ix].is_breakable_space() {
             ix += 1;
             continue;
         }
         let word_start = ix;
         let mut width = 0.0;
-        while ix < end && !matches!(items[ix], ShapedItem::Space { .. }) {
+        while ix < end && !items[ix].is_breakable_space() {
             width += item_width(&items[ix]);
             ix += 1;
         }
@@ -483,10 +483,12 @@ fn place(
         for item in &items[spec.items.0..spec.items.1] {
             match item {
                 ShapedItem::Newline { .. } => {}
-                ShapedItem::Space { width, .. } => {
+                ShapedItem::Space {
+                    width, breakable, ..
+                } => {
                     flush_deco(&mut layout, &mut underline, x, false);
                     flush_deco(&mut layout, &mut strike, x, true);
-                    x += width + space_stretch;
+                    x += width + if *breakable { space_stretch } else { 0.0 };
                 }
                 ShapedItem::Glyph(g) => {
                     x += g.kern;

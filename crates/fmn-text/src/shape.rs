@@ -29,6 +29,8 @@ pub enum ShapedItem {
     Space {
         /// Advance, ems.
         width: f64,
+        /// May wrapping or justification use this gap?
+        breakable: bool,
         /// Source span of the space character(s).
         span: (usize, usize),
     },
@@ -37,6 +39,25 @@ pub enum ShapedItem {
         /// Source span of the newline.
         span: (usize, usize),
     },
+}
+
+/// Whitespace that separates words for wrapping and justification. Unicode
+/// no-break, figure and narrow no-break spaces stay inside their word.
+#[must_use]
+pub fn is_breakable_space(ch: char) -> bool {
+    ch.is_whitespace() && !matches!(ch, '\u{00a0}' | '\u{2007}' | '\u{202f}')
+}
+
+impl ShapedItem {
+    pub(crate) fn is_breakable_space(&self) -> bool {
+        matches!(
+            self,
+            Self::Space {
+                breakable: true,
+                ..
+            }
+        )
+    }
 }
 
 /// A shaped glyph with full provenance and resolved style.
@@ -113,15 +134,25 @@ pub fn shape(
         if sc.ch.is_whitespace() {
             flush(&mut items, &mut run, &run_face);
             run_face = None;
-            let space_face = book.family(&family_name)?.face(key);
-            let space_gid = space_face.font.glyph_index(' ');
-            let width = if space_gid == 0 {
-                1.0 / 3.0
+            let breakable = is_breakable_space(sc.ch);
+            let gid = face.font.glyph_index(sc.ch);
+            // Some bundled and user faces omit the specialized space glyphs.
+            let width = if !breakable && gid != 0 {
+                glyph_metrics(face, gid).advance
+            } else if sc.ch == '\u{202f}' {
+                0.2
             } else {
-                glyph_metrics(space_face, space_gid).advance
+                let fallback = if sc.ch == '\u{2007}' { '0' } else { ' ' };
+                let gid = face.font.glyph_index(fallback);
+                if gid == 0 {
+                    1.0 / 3.0
+                } else {
+                    glyph_metrics(face, gid).advance
+                }
             } * sc.style.size_factor;
             items.push(ShapedItem::Space {
                 width,
+                breakable,
                 span: sc.span,
             });
             continue;
