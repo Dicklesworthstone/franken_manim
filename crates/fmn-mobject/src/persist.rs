@@ -5,7 +5,7 @@
 //! self-goldens (§16.3).
 //!
 //! Format guarantees, exactly the §6.7 policy:
-//! - **Versioned schema ids** ([`SNAPSHOT_SCHEMA`] `FMNA/1` v1.11,
+//! - **Versioned schema ids** ([`SNAPSHOT_SCHEMA`] `FMNA/1` v1.12,
 //!   [`SCENE_STATE_SCHEMA`] `FMNA/2` v2.0; the self-golden suites hold `FMNS`):
 //!   additive-minor / breaking-major from day one — snapshots persist in
 //!   caches and repro bundles.
@@ -57,7 +57,7 @@ use crate::stage::{
 use crate::uniforms::{JointType, Uniforms};
 use crate::{ImageColorSpace, ImageResource, ImageSampler, ImageWrap, Placement, RenderPrimitive};
 
-/// The arena-snapshot document: magic `FMNA`, schema id 1, version 1.11.
+/// The arena-snapshot document: magic `FMNA`, schema id 1, version 1.12.
 ///
 /// Minor history: 1.1 appended the shape tag; 1.2 appended `z_index`; 1.3
 /// preserves the monotonic updater-id cursor, including identities removed
@@ -82,7 +82,10 @@ use crate::{ImageColorSpace, ImageResource, ImageSampler, ImageWrap, Placement, 
 /// links retain their original generation even when the source was deleted;
 /// they do not own it or serialize its Python attributes. Writers retain the
 /// previous 1.8/1.9/1.10 bytes when no entry carries padding provenance.
-pub const SNAPSHOT_SCHEMA: Schema = Schema::new(*b"FMNA", 1, 1, 11);
+/// **1.12 adds camera-sorted triangle meshes** with the same table layout as
+/// 1.11. Scenes without these meshes continue to use their previous version.
+pub const SNAPSHOT_SCHEMA: Schema = Schema::new(*b"FMNA", 1, 1, 12);
+const SNAPSHOT_SCHEMA_WITH_PADDING: Schema = Schema::new(*b"FMNA", 1, 1, 11);
 const SNAPSHOT_SCHEMA_WITH_SORTED_SURFACE: Schema = Schema::new(*b"FMNA", 1, 1, 10);
 const SNAPSHOT_SCHEMA_WITH_GLOW: Schema = Schema::new(*b"FMNA", 1, 1, 9);
 const SNAPSHOT_SCHEMA_WITHOUT_GLOW: Schema = Schema::new(*b"FMNA", 1, 1, 8);
@@ -94,7 +97,7 @@ const SNAPSHOT_SCHEMA_WITHOUT_GLOW: Schema = Schema::new(*b"FMNA", 1, 1, 8);
 /// [`SNAPSHOT_SCHEMA`] document as its final field.
 pub const SCENE_STATE_SCHEMA: Schema = Schema::new(*b"FMNA", 2, 2, 0);
 
-/// A content-only family checkpoint: magic `FMNA`, schema id 3, version 1.0.
+/// A content-only family checkpoint: magic `FMNA`, schema id 3, version 1.1.
 ///
 /// Members occur once in depth-first family order, beginning with the root.
 /// Each carries its original `(slot, generation)`, records, placement, child
@@ -103,7 +106,8 @@ pub const SCENE_STATE_SCHEMA: Schema = Schema::new(*b"FMNA", 2, 2, 0);
 /// attributes, pins, parent lists, or target/saved-state links are encoded.
 /// Decoding requires every member to exist in the restored target Stage; it
 /// never allocates mobjects or resurrects a deleted identity.
-pub const FAMILY_CHECKPOINT_SCHEMA: Schema = Schema::new(*b"FMNA", 3, 1, 0);
+pub const FAMILY_CHECKPOINT_SCHEMA: Schema = Schema::new(*b"FMNA", 3, 1, 1);
+const FAMILY_CHECKPOINT_WITHOUT_SORTED_MESH: Schema = Schema::new(*b"FMNA", 3, 1, 0);
 
 /// Errors from snapshot decode.
 #[derive(Debug, Clone, PartialEq)]
@@ -417,6 +421,9 @@ fn put_render_primitive(w: &mut Writer, primitive: RenderPrimitive) -> Result<()
         RenderPrimitive::TriangleMesh => {
             w.put_u8(2);
         }
+        RenderPrimitive::CameraSortedTriangleMesh => {
+            w.put_u8(6);
+        }
         RenderPrimitive::DotCloud => {
             w.put_u8(3);
         }
@@ -435,6 +442,7 @@ fn put_render_primitive(w: &mut Writer, primitive: RenderPrimitive) -> Result<()
 fn get_render_primitive(
     r: &mut Reader<'_>,
     allow_sorted_surface: bool,
+    allow_sorted_mesh: bool,
 ) -> Result<RenderPrimitive, PersistError> {
     match r.get_u8()? {
         0 => Ok(RenderPrimitive::Vector),
@@ -447,6 +455,7 @@ fn get_render_primitive(
             ),
         }),
         2 => Ok(RenderPrimitive::TriangleMesh),
+        6 if allow_sorted_mesh => Ok(RenderPrimitive::CameraSortedTriangleMesh),
         3 => Ok(RenderPrimitive::DotCloud),
         4 => Ok(RenderPrimitive::ImageQuad),
         5 if allow_sorted_surface => Ok(RenderPrimitive::CameraSortedSurfaceGrid {
@@ -1203,12 +1212,18 @@ impl Snapshot {
                 )
             })
         });
+        let has_sorted_mesh = self.slots.iter().any(|(_, entry)| {
+            entry.as_ref().is_some_and(|entry| {
+                entry.render_primitive == RenderPrimitive::CameraSortedTriangleMesh
+            })
+        });
         let has_padding_sources = self.slots.iter().any(|(_, entry)| {
             entry
                 .as_ref()
                 .is_some_and(|entry| entry.padding_source.is_some())
         });
-        let has_glow_table = has_padding_sources
+        let has_padding_table = has_padding_sources || has_sorted_mesh;
+        let has_glow_table = has_padding_table
             || has_sorted_surface
             || self.slots.iter().any(|(_, entry)| {
                 entry.as_ref().is_some_and(|entry| {
@@ -1216,8 +1231,10 @@ impl Snapshot {
                         || entry.render_primitive == RenderPrimitive::DotCloud
                 })
             });
-        let schema = if has_padding_sources {
+        let schema = if has_sorted_mesh {
             SNAPSHOT_SCHEMA
+        } else if has_padding_sources {
+            SNAPSHOT_SCHEMA_WITH_PADDING
         } else if has_sorted_surface {
             SNAPSHOT_SCHEMA_WITH_SORTED_SURFACE
         } else if has_glow_table {
@@ -1333,7 +1350,7 @@ impl Snapshot {
         // Minor 1.11 preserves the complete 1.10 payload and appends plain
         // provenance links. Like target/saved_state, a source can be stale;
         // recording its original generation must never alias a recycled slot.
-        if has_padding_sources {
+        if has_padding_table {
             for (_, entry) in &self.slots {
                 w.put_bool(entry.is_some());
                 if let Some(entry) = entry {
@@ -1645,8 +1662,9 @@ impl Snapshot {
                     (false, None) => {}
                     (true, Some(entry)) => {
                         let allow_sorted_surface = r.version().1 >= 10;
+                        let allow_sorted_mesh = r.version().1 >= 12;
                         entry.render_primitive =
-                            get_render_primitive(&mut r, allow_sorted_surface)?;
+                            get_render_primitive(&mut r, allow_sorted_surface, allow_sorted_mesh)?;
                     }
                     _ => {
                         return Err(PersistError::Malformed(
@@ -1894,7 +1912,8 @@ fn get_checkpoint_entry(
         }
     };
     let z_index = r.get_i32()?;
-    let render_primitive = get_render_primitive(r, true)?;
+    let allow_sorted_mesh = r.version().1 >= 1;
+    let render_primitive = get_render_primitive(r, true, allow_sorted_mesh)?;
     let image = if r.get_bool()? {
         let mut image = get_image_resource(r, budget)?;
         if r.get_bool()? {
@@ -2046,7 +2065,15 @@ impl FamilyCheckpoint {
             max_total: limits.max_total.min(Limits::DEFAULT.max_total),
             max_field: limits.max_field.min(Limits::DEFAULT.max_field),
         };
-        let mut writer = Writer::with_limits(FAMILY_CHECKPOINT_SCHEMA, limits);
+        let schema =
+            if self.entries.iter().any(|(_, entry)| {
+                entry.render_primitive == RenderPrimitive::CameraSortedTriangleMesh
+            }) {
+                FAMILY_CHECKPOINT_SCHEMA
+            } else {
+                FAMILY_CHECKPOINT_WITHOUT_SORTED_MESH
+            };
+        let mut writer = Writer::with_limits(schema, limits);
         writer.put_u32(count_u32(self.entries.len())?);
         for (member, entry) in &self.entries {
             put_mob(&mut writer, *member);

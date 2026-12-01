@@ -502,11 +502,13 @@ pub fn prepare_surface_grid_alignment(
 }
 
 impl Stage {
-    /// Enable or disable camera-following painter order for a live UV surface.
+    /// Enable or disable camera-following painter order for a live UV grid or triangle mesh.
     ///
     /// This changes only durable renderer metadata. Point records, live views,
     /// material, family membership and updater ownership are preserved. The
     /// renderer derives the ordering from the immutable camera for each frame.
+    /// For a multi-material model, enable sorting on each mesh child. Material
+    /// runs retain their painter order, and faces sort within each run.
     ///
     /// # Errors
     /// A stale handle or a non-surface primitive is refused without mutation.
@@ -516,17 +518,25 @@ impl Stage {
         enabled: bool,
     ) -> Result<(), StageError> {
         let entry = self.get_mut(mob).ok_or(StageError::StaleHandle)?;
-        let resolution =
-            entry
-                .render_primitive
-                .surface_resolution()
-                .ok_or(StageError::SurfaceGrid(
-                    "face ordering requires a UV-grid surface",
-                ))?;
-        entry.render_primitive = if enabled {
-            RenderPrimitive::CameraSortedSurfaceGrid { resolution }
-        } else {
-            RenderPrimitive::SurfaceGrid { resolution }
+        entry.render_primitive = match (entry.render_primitive, enabled) {
+            (RenderPrimitive::TriangleMesh | RenderPrimitive::CameraSortedTriangleMesh, true) => {
+                RenderPrimitive::CameraSortedTriangleMesh
+            }
+            (RenderPrimitive::TriangleMesh | RenderPrimitive::CameraSortedTriangleMesh, false) => {
+                RenderPrimitive::TriangleMesh
+            }
+            (primitive, enabled) => {
+                let resolution = primitive
+                    .surface_resolution()
+                    .ok_or(StageError::SurfaceGrid(
+                        "face ordering requires a UV grid or triangle mesh",
+                    ))?;
+                if enabled {
+                    RenderPrimitive::CameraSortedSurfaceGrid { resolution }
+                } else {
+                    RenderPrimitive::SurfaceGrid { resolution }
+                }
+            }
         };
         Ok(())
     }

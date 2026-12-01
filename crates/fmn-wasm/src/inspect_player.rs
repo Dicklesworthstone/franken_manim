@@ -43,7 +43,7 @@ fn page(
             RenderPrimitive::Vector => 1,
             RenderPrimitive::SurfaceGrid { .. } => 2,
             RenderPrimitive::CameraSortedSurfaceGrid { .. } => 3,
-            RenderPrimitive::TriangleMesh => 4,
+            RenderPrimitive::TriangleMesh | RenderPrimitive::CameraSortedTriangleMesh => 4,
             RenderPrimitive::DotCloud => 5,
             RenderPrimitive::ImageQuad => 6,
         };

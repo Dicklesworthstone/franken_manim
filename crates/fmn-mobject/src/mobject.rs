@@ -47,6 +47,8 @@ pub enum RenderPrimitive {
     },
     /// Explicit triangle soup: every three records form one triangle.
     TriangleMesh,
+    /// The same triangle soup sorted back-to-front for each captured camera.
+    CameraSortedTriangleMesh,
     /// Camera-facing dots, one per record.
     DotCloud,
     /// A six-record textured quad backed by an [`ImageResource`].
@@ -63,6 +65,12 @@ impl RenderPrimitive {
             }
             _ => None,
         }
+    }
+
+    /// Explicit triangle topology, independently of its face-order policy.
+    #[must_use]
+    pub const fn is_triangle_mesh(self) -> bool {
+        matches!(self, Self::TriangleMesh | Self::CameraSortedTriangleMesh)
     }
 
     /// Replace a surface's grid dimensions while retaining its face-order policy.

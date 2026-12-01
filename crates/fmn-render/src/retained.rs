@@ -1266,7 +1266,8 @@ fn prepare_camera_scene(
             }
             RenderPrimitive::SurfaceGrid { .. }
             | RenderPrimitive::CameraSortedSurfaceGrid { .. }
-            | RenderPrimitive::TriangleMesh => {
+            | RenderPrimitive::TriangleMesh
+            | RenderPrimitive::CameraSortedTriangleMesh => {
                 // Raster resources do not change a surface's topology.
                 let image = entry
                     .image_resource()
@@ -1348,6 +1349,9 @@ fn camera_world_resource(
         RenderPrimitive::CameraSortedSurfaceGrid { resolution } => CameraWorldGeometry::Mesh(
             surface_mesh(stage, mob, Some(resolution))?.always_sort_to_camera(),
         ),
+        RenderPrimitive::CameraSortedTriangleMesh => {
+            CameraWorldGeometry::Mesh(surface_mesh(stage, mob, None)?.always_sort_to_camera())
+        }
         RenderPrimitive::TriangleMesh => CameraWorldGeometry::Mesh(surface_mesh(stage, mob, None)?),
         RenderPrimitive::DotCloud => CameraWorldGeometry::Dots(dot_draws(stage, mob)?),
         RenderPrimitive::ImageQuad => {
@@ -1502,7 +1506,7 @@ fn surface_mesh(
     let normals = placement.normal_transform();
     let camera_sorted = matches!(
         entry.render_primitive(),
-        RenderPrimitive::CameraSortedSurfaceGrid { .. }
+        RenderPrimitive::CameraSortedSurfaceGrid { .. } | RenderPrimitive::CameraSortedTriangleMesh
     );
     let mut sorting_bounds: Option<(Vec3, Vec3)> = None;
     let validity = fmn_mobject::stage::surface_validity(&entry.buffer).map_err(|_| {
@@ -1578,7 +1582,7 @@ fn surface_mesh(
         };
         vertices.push(vertex);
     }
-    match resolution {
+    let mut mesh = match resolution {
         Some((nu, nv)) => {
             if nu.checked_mul(nv) != Some(records) {
                 return Err(RetainedFrameRendererError::InvalidPrimitive {
@@ -1596,21 +1600,8 @@ fn surface_mesh(
                     mob,
                     reason: "surface v resolution exceeds u32",
                 })?;
-            let mut mesh = SurfaceMesh::from_uv_grid(vertices, (nu, nv))
-                .map_err(RetainedFrameRendererError::ThreeD)?;
-            if let Some(validity) = validity {
-                mesh.retain_triangles(|triangle| {
-                    triangle
-                        .iter()
-                        .all(|&index| validity[index as usize] == 1.0)
-                });
-            }
-            if let Some((low, high)) = sorting_bounds {
-                mesh.set_camera_sort_center(std::array::from_fn(|axis| {
-                    low[axis] * 0.5 + high[axis] * 0.5
-                }));
-            }
-            Ok(mesh)
+            SurfaceMesh::from_uv_grid(vertices, (nu, nv))
+                .map_err(RetainedFrameRendererError::ThreeD)?
         }
         None => {
             if !records.is_multiple_of(3) {
@@ -1625,18 +1616,23 @@ fn surface_mesh(
                     reason: "triangle mesh vertex count exceeds u32",
                 }
             })?;
-            let mut mesh = SurfaceMesh::new(vertices, (0..count).collect())
-                .map_err(RetainedFrameRendererError::ThreeD)?;
-            if let Some(validity) = validity {
-                mesh.retain_triangles(|triangle| {
-                    triangle
-                        .iter()
-                        .all(|&index| validity[index as usize] == 1.0)
-                });
-            }
-            Ok(mesh)
+            SurfaceMesh::new(vertices, (0..count).collect())
+                .map_err(RetainedFrameRendererError::ThreeD)?
         }
+    };
+    if let Some(validity) = validity {
+        mesh.retain_triangles(|triangle| {
+            triangle
+                .iter()
+                .all(|&index| validity[index as usize] == 1.0)
+        });
     }
+    if let Some((low, high)) = sorting_bounds {
+        mesh.set_camera_sort_center(std::array::from_fn(|axis| {
+            low[axis] * 0.5 + high[axis] * 0.5
+        }));
+    }
+    Ok(mesh)
 }
 
 fn image_mesh(stage: &Stage, mob: Mob) -> Result<SurfaceMesh, RetainedFrameRendererError> {

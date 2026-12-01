@@ -666,6 +666,7 @@ fn _replace_raster_image(
                     | RenderPrimitive::SurfaceGrid { .. }
                     | RenderPrimitive::CameraSortedSurfaceGrid { .. }
                     | RenderPrimitive::TriangleMesh
+                    | RenderPrimitive::CameraSortedTriangleMesh
             )
         {
             return Err(PyValueError::new_err(

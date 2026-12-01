@@ -275,13 +275,13 @@ fn padding_extension_refuses_unknown_versions_and_malformed_tables_atomically() 
             doc: 11
         })
     ));
-    let future = frame(12, payload);
+    let supported = fmn_mobject::SNAPSHOT_SCHEMA.minor;
+    let future = frame(supported + 1, payload);
     assert!(matches!(
         Snapshot::from_bytes(&future, &destination),
         Err(PersistError::Serial(SerialError::NewerMinor {
-            reader: 11,
-            doc: 12
-        }))
+            reader, doc
+        })) if reader == supported && doc == supported + 1
     ));
     for kept in 0..PROVENANCE_TABLE_BYTES {
         let truncated = frame(11, &payload[..table_start + kept]);

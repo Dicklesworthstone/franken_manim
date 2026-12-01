@@ -87,7 +87,8 @@ impl RenderPrimitive {
             Self::Vector => ProgramKind::Vector,
             Self::SurfaceGrid { .. }
             | Self::CameraSortedSurfaceGrid { .. }
-            | Self::TriangleMesh => ProgramKind::Surface,
+            | Self::TriangleMesh
+            | Self::CameraSortedTriangleMesh => ProgramKind::Surface,
             Self::DotCloud => ProgramKind::DotCloud,
             Self::ImageQuad => ProgramKind::Image,
         }

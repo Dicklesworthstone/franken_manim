@@ -74,10 +74,10 @@ fn endpoints(
         (None, None) => Ok(None),
         (Some(a), Some(b))
             if (a_kind.surface_resolution().is_some() && b_kind.surface_resolution().is_some())
+                || (a_kind.is_triangle_mesh() && b_kind.is_triangle_mesh())
                 || matches!(
                     (a_kind, b_kind),
                     (RenderPrimitive::ImageQuad, RenderPrimitive::ImageQuad)
-                        | (RenderPrimitive::TriangleMesh, RenderPrimitive::TriangleMesh)
                 ) =>
         {
             Ok(Some((a, b)))
@@ -200,6 +200,7 @@ impl RasterTransition {
                 | RenderPrimitive::SurfaceGrid { .. }
                 | RenderPrimitive::CameraSortedSurfaceGrid { .. }
                 | RenderPrimitive::TriangleMesh
+                | RenderPrimitive::CameraSortedTriangleMesh
         ) || (primitive == RenderPrimitive::ImageQuad && end.dark_image().is_some())
         {
             return Err(PyValueError::new_err(

@@ -1465,9 +1465,14 @@ fn durable_family_checkpoint_checks_container_and_both_allocation_budgets() {
         FamilyCheckpoint::from_bytes(&corrupt, &stage),
         Err(PersistError::Serial(SerialError::ChecksumMismatch))
     ));
-    for offset in [8, 10] {
+    // Ordinary families retain their oldest compatible encoding. Exercise
+    // the first version newer than the reader, even when the writer used 1.0.
+    for (offset, version) in [
+        (8, FAMILY_CHECKPOINT_SCHEMA.major),
+        (10, FAMILY_CHECKPOINT_SCHEMA.minor),
+    ] {
         let mut future = bytes.clone();
-        future[offset] += 1;
+        future[offset..offset + 2].copy_from_slice(&(version + 1).to_le_bytes());
         let body_len = future.len() - 32;
         let digest = sha256(&future[..body_len]);
         future[body_len..].copy_from_slice(digest.as_bytes());
