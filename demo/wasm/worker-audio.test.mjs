@@ -2,6 +2,7 @@ import test, {afterEach} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {PictureWorkerRuntime} from './picture-worker-core.mjs';
+import {prepareSoundtrack} from './audio-playback.mjs';
 import {WorkerTimelineSession} from './worker-session.mjs';
 import {WORKER_PROTOCOL} from './worker-protocol.mjs';
 
@@ -14,22 +15,22 @@ function recording(marker = 1) {
   bytes.set(createHash('sha256').update(body).digest(), 25);
   return bytes;
 }
-const sample = (channel, index) => (channel ? -1 : 1) * (index % 1009) / 1024;
+const sample = (channel, index) => (index % 1009 - channel) / 1024;
 const flush = async () => { for (let n = 0; n < 12; n++) await new Promise(resolve => setImmediate(resolve)); };
 const sessions = [];
 afterEach(() => { for (const session of sessions.splice(0)) session.dispose(); });
-function rig({frames = 32_000_000, channels = 2, adapter, timeoutMs = 2000} = {}) {
+function rig({frames = 32_000_000, channels = 2, channelMask, sourceSample = sample, adapter, timeoutMs = 2000} = {}) {
   const workers = [], natives = [], errors = [], pictures = [], audios = [];
   let marker = 1;
   const session = new WorkerTimelineSession({width: 4, height: 2, streamAudio: true, timeoutMs,
     onFrame: frame => pictures.push(frame.index), onError: error => errors.push(error),
     createWorker() {
       const facts = {copies: [], freed: 0, playerFreed: 0}; natives.push(facts);
-      const pcm = {channels, sample_rate: 48000, sample_frames: frames,
+      const pcm = {channels, channel_mask: channelMask, sample_rate: 48000, sample_frames: frames,
         copy_channel_into(channel, start, out) {
           assert.equal(facts.freed, 0);
           facts.copies.push({channel, start, count: out.length});
-          for (let i = 0; i < out.length; i++) out[i] = sample(channel, start + i);
+          for (let i = 0; i < out.length; i++) out[i] = sourceSample(channel, start + i);
         }, free() { facts.freed++; }};
       const player = {frame_count: 800, fps: 29, duration_seconds: 800 / 29,
         engine_version: 'explicit-native-fixture', has_camera_track: true, has_soundtrack: true,
@@ -99,6 +100,46 @@ test('audio takes the next worker slot ahead of a ten-thousand-seek storm', asyn
   await worker.finish(); verify(await window, 250, 32);
   assert.deepEqual(worker.requests.map(row => row.kind), ['load', 'render', 'audio', 'render']);
   assert.equal(worker.held.length, 1); await worker.finish(); assert.equal(f.pictures.at(-1), 101);
+});
+
+test('5.1 worker windows preserve every speaker and enforce the transfer byte cap', async () => {
+  const f = rig({frames: 50000, channels: 6, channelMask: 0x3f}); await f.load();
+  const pcm = f.audios[0].pcm;
+  assert.equal(pcm.channel_mask, 0x3f);
+  const limit = Math.floor(512 * 1024 / (6 * 4));
+  await assert.rejects(pcm.read_window(11, limit + 1));
+  assert.equal(f.natives[0].copies.length, 0);
+  const channels = await pcm.read_window(11, limit);
+  assert.equal(channels.length, 6);
+  for (let c = 0; c < channels.length; c++) {
+    assert.equal(channels[c].length, limit);
+    assert.equal(channels[c][0], sample(c, 11));
+    assert.equal(channels[c][limit - 1], sample(c, 11 + limit - 1));
+  }
+  assert.equal(f.workers[0].replies.at(-1).bytes, limit * 6 * 4);
+});
+
+test('streaming side-surround reaches Web Audio as a stereo preview', async () => {
+  const buffers = [];
+  const context = {state: 'suspended', sampleRate: 48000, currentTime: 0, destination: {},
+    close() { this.state = 'closed'; },
+    createBuffer(channels, length, sampleRate) {
+      const data = Array.from({length: channels}, () => new Float32Array(length));
+      buffers.push(data);
+      return {length, sampleRate, duration: length / sampleRate, getChannelData: c => data[c]};
+    }};
+  const f = rig({frames: 50000, channels: 6, channelMask: 0x60f,
+    sourceSample: (channel, index) => index % 6 === channel ? 1 : 0,
+    adapter: player => prepareSoundtrack(player, () => context)});
+  await f.load();
+  assert.deepEqual(f.workers[0].requests.map(request => request.kind), ['load', 'audio']);
+  assert.equal(buffers.length, 1);
+  const gain = Math.fround(Math.SQRT1_2);
+  assert.deepEqual(buffers[0].map(row => Array.from(row.subarray(0, 6))),
+    [[1, 0, gain, 0, gain, 0], [0, 1, gain, 0, 0, gain]]);
+  assert.deepEqual(f.natives[0].copies.map(copy => copy.channel), [0, 1, 2, 3, 4, 5]);
+  assert.equal(f.session.current.audio.audio.channelMask, 0x60f);
+  f.session.dispose(); assert.equal(context.state, 'closed');
 });
 
 test('invalid intervals fail before another request or native allocation', async () => {

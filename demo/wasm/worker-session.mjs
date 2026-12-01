@@ -12,7 +12,7 @@ export function transferredSoundtrack(info, buffers) {
   channelBuffers(buffers, info);
   let channels = buffers.map(buffer => new Float32Array(buffer));
   return {
-    sample_rate: info.sampleRate, channels: info.channels, sample_frames: info.sampleFrames,
+    sample_rate: info.sampleRate, channels: info.channels, channel_mask: info.channelMask, sample_frames: info.sampleFrames,
     copy_channel_into(channel, start, destination) {
       if (!channels) throw new Error('Transferred soundtrack is freed.');
       integer(channel, 'audio channel', 0, info.channels - 1);
@@ -34,7 +34,7 @@ class WorkerSoundtrack {
   #pending = null;
   #freed = false;
   constructor(info, connection) {
-    this.sample_rate = info.sampleRate; this.channels = info.channels;
+    this.sample_rate = info.sampleRate; this.channels = info.channels; this.channel_mask = info.channelMask;
     this.sample_frames = info.sampleFrames; this.#connection = connection;
   }
   async read_window(start, count, signal) {

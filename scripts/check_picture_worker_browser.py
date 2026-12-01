@@ -125,8 +125,8 @@ def main():
     expression = """async sources => {
       const urls = [];
       const module = text => {const url=URL.createObjectURL(new Blob([text],{type:'text/javascript'}));urls.push(url);return url;};
-      const protocol = module(sources['worker-protocol.mjs']);
       const audioURL = module(sources['audio-playback.mjs']);
+      const protocol = module(sources['worker-protocol.mjs'].replace("'./audio-playback.mjs'",JSON.stringify(audioURL)));
       const decoder = module(sources.fixture);
       const core = module(sources['picture-worker-core.mjs'].replace("'./worker-protocol.mjs'",JSON.stringify(protocol)));
       const entry = module(sources['picture-worker.mjs'].replace("'./picture-worker-core.mjs'",JSON.stringify(core)).replace("'./pkg/fmn_wasm.js'",JSON.stringify(decoder)));

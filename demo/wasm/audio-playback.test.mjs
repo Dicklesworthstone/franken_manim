@@ -167,3 +167,39 @@ test('non-dividing frame rates retain exact sought indices before the device adv
     a.dispose();
   }
 });
+
+test('all recorded surround layouts preview labeled speaker impulses at the documented gains', () => {
+  const k = Math.SQRT1_2;
+  const gains = [[1, 1, 0], [2, 0, 1], [4, k, k], [8, 0, 0], [16, k, 0],
+    [32, 0, k], [256, 0.5, 0.5], [512, k, 0], [1024, 0, k]];
+  for (const mask of [0x7, 0xb, 0x33, 0x107, 0x37, 0x607, 0x3f, 0x60f, 0x70f, 0x63f]) {
+    const speakers = gains.filter(([bit]) => bit & mask);
+    const f = fixture({channels: speakers.length, frames: speakers.length + 1});
+    f.pcm.channel_mask = mask;
+    f.pcm.copy_channel_into = (channel, start, dst) => {
+      for (let i = 0; i < dst.length; i++) dst[i] = i + start === speakers.length || i + start === channel ? 1 : 0;
+    };
+    const playback = f.prepare();
+    assert.equal(playback.audio.channelMask, mask);
+    assert.equal(playback.audio.channels, speakers.length);
+    assert.equal(f.buffers[0].data.length, 2);
+    for (let c = 0; c < 2; c++) {
+      assert.deepEqual([...f.buffers[0].data[c]], [...speakers.map(s => Math.fround(s[c + 1])), 1]);
+    }
+    playback.dispose();
+  }
+});
+
+test('asynchronous surround preview uses signed f64 sums before clipping', async () => {
+  const f = fixture({channels: 6, frames: 2});
+  f.pcm.channel_mask = 0x60f;
+  // FL and center overload the left speaker before the (later) negative side
+  // contribution cancels. Clamping midway would publish the wrong first frame.
+  const raw = [[1, -1], [0, -1], [1, -1], [1, 1], [-1, 0], [0, 0]].map(x => Float32Array.from(x));
+  f.pcm.read_window = async () => raw;
+  const playback = await f.prepare();
+  assert.deepEqual([...f.buffers[0].data[0]], [1, -1]);
+  assert.deepEqual([...f.buffers[0].data[1]], [Math.fround(Math.SQRT1_2), -1]);
+  assert.deepEqual([...raw[4]], [-1, 0]);
+  playback.dispose();
+});

@@ -16,8 +16,8 @@ from check_picture_worker_browser import FIXTURE, fixture_recording
 BOOTSTRAP = r"""async sources => {
   const urls=[];
   const module=text=>{const u=URL.createObjectURL(new Blob([text],{type:'text/javascript'}));urls.push(u);return u;};
-  const protocol=module(sources['worker-protocol.mjs']);
   const audio=module(sources['audio-playback.mjs']), clock=module(sources['playback.mjs']);
+  const protocol=module(sources['worker-protocol.mjs'].replace("'./audio-playback.mjs'",JSON.stringify(audio)));
   const input=module(sources['bundle-input.mjs'].replace("'./worker-protocol.mjs'",JSON.stringify(protocol)));
   const decoder=module(sources.fixture);
   const core=module(sources['picture-worker-core.mjs'].replace("'./worker-protocol.mjs'",JSON.stringify(protocol)));

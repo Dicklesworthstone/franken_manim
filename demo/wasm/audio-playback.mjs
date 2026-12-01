@@ -28,6 +28,49 @@ function close(context) {
   }
 }
 
+// Native FMTL stores channels in ascending WAVE speaker-bit order. Mix in
+// that order at double precision, exclude LFE and clamp once at publication.
+const surroundMasks = new Set([0xb, 0x7, 0x33, 0x107, 0x37, 0x607, 0x3f, 0x60f, 0x70f, 0x63f]);
+const k = Math.SQRT1_2;
+const speakers = [[1, 1, 0], [2, 0, 1], [4, k, k], [8, 0, 0], [16, k, 0],
+  [32, 0, k], [256, 0.5, 0.5], [512, k, 0], [1024, 0, k]];
+
+export function speakerWeights(channels, mask) {
+  if (channels <= 2 && (mask == null || mask === 0)) return null;
+  if (!surroundMasks.has(mask)) throw new RangeError('Unsupported soundtrack speaker layout.');
+  const weights = speakers.filter(([bit]) => (mask & bit) !== 0);
+  if (weights.length !== channels) throw new RangeError('Soundtrack channel count and mask disagree.');
+  return weights;
+}
+
+// The transfer/cache always owns the original channels. Only the device
+// buffer is a stereo preview. Both eager and windowed players use this path.
+function copyPreview(buffer, offset, count, audio, weights, read) {
+  if (!weights) {
+    for (let c = 0; c < audio.channels; c++) {
+      const dst = buffer.getChannelData(c);
+      read(c, offset === 0 && count === dst.length ? dst : dst.subarray(offset, offset + count));
+    }
+    return;
+  }
+  const left = new Float64Array(count), right = new Float64Array(count);
+  const samples = new Float32Array(count);
+  for (let c = 0; c < weights.length; c++) {
+    const [, l, r] = weights[c];
+    if (l === 0 && r === 0) continue;
+    read(c, samples);
+    for (let i = 0; i < count; i++) {
+      left[i] += l * samples[i];
+      right[i] += r * samples[i];
+    }
+  }
+  const outL = buffer.getChannelData(0), outR = buffer.getChannelData(1);
+  for (let i = 0; i < count; i++) {
+    outL[offset + i] = Math.max(-1, Math.min(1, left[i]));
+    outR[offset + i] = Math.max(-1, Math.min(1, right[i]));
+  }
+}
+
 // Ownership of both the extracted Wasm PCM and the context is explicit. On any
 // preparation error the old session remains usable; the candidate is disposable.
 export function prepareSoundtrack(player, createContext, maxBytes = MAX_AUDIO_BYTES) {
@@ -37,17 +80,18 @@ export function prepareSoundtrack(player, createContext, maxBytes = MAX_AUDIO_BY
   if (!pcm) throw new Error('sound-bearing player did not supply its soundtrack');
   let context = null, retained = false;
   try {
-    const channels = integer(pcm.channels, 'audio channels', 1, 2);
+    const channels = integer(pcm.channels, 'audio channels', 1, 8);
+    const weights = speakerWeights(channels, pcm.channel_mask);
     const frames = integer(pcm.sample_frames, 'audio sample frames', 0);
     const rate = integer(pcm.sample_rate, 'audio sample rate', 1);
     if (frames * channels * 4 > maxBytes) throw new RangeError('soundtrack exceeds browser audio byte budget');
+    const audio = Object.freeze({sampleRate: rate, channels, sampleFrames: frames,
+      ...(weights ? {channelMask: pcm.channel_mask} : {})});
     context = createContext();
     if (!context || context.state === 'closed') throw new Error('Web Audio context is unavailable');
     const asynchronous = typeof pcm.read_window === 'function';
     if (frames && (asynchronous || frames * channels * 4 > MAX_EAGER_AUDIO_BYTES)) {
-      const playback = new WindowedSoundtrackPlayback(context, pcm, player.fps, player.frame_count, {
-        sampleRate: rate, channels, sampleFrames: frames,
-      });
+      const playback = new WindowedSoundtrackPlayback(context, pcm, player.fps, player.frame_count, audio, weights);
       retained = true;
       if (asynchronous) return playback.prepare().catch(error => {
         playback.dispose();
@@ -56,18 +100,14 @@ export function prepareSoundtrack(player, createContext, maxBytes = MAX_AUDIO_BY
       return playback;
     }
     // AudioBuffer rejects unsupported rates; never silently reinterpret PCM.
-    const buffer = frames === 0 ? null : context.createBuffer(channels, frames, rate);
+    const buffer = frames === 0 ? null : context.createBuffer(weights ? 2 : channels, frames, rate);
     if (buffer) {
-      for (let channel = 0; channel < channels; ++channel) {
-        const destination = buffer.getChannelData(channel);
-        for (let start = 0; start < frames; start += COPY_FRAMES) {
-          pcm.copy_channel_into(channel, start, destination.subarray(start, Math.min(frames, start + COPY_FRAMES)));
-        }
+      for (let start = 0; start < frames; start += COPY_FRAMES) {
+        copyPreview(buffer, start, Math.min(frames - start, COPY_FRAMES), audio, weights,
+          (channel, dst) => pcm.copy_channel_into(channel, start, dst));
       }
     }
-    return new SoundtrackPlayback(context, buffer, player.fps, player.frame_count, {
-      sampleRate: rate, channels, sampleFrames: frames,
-    });
+    return new SoundtrackPlayback(context, buffer, player.fps, player.frame_count, audio);
   } catch (error) {
     close(context);
     throw error;
@@ -217,6 +257,7 @@ class WindowedSoundtrackPlayback {
   #fps;
   #count;
   #windowFrames;
+  #weights;
   #deviceRate;
   #duration;
   #slots = new Set();
@@ -233,13 +274,14 @@ class WindowedSoundtrackPlayback {
   #generation = 0;
   #disposed = false;
 
-  constructor(context, pcm, fps, frameCount, audio) {
+  constructor(context, pcm, fps, frameCount, audio, weights) {
     this.#fps = integer(fps, 'picture fps', 1);
     this.#count = integer(frameCount, 'picture frame count', 1);
     const sampleRate = integer(audio.sampleRate, 'audio sample rate', 1);
-    const channels = integer(audio.channels, 'audio channels', 1, 2);
+    const channels = audio.channels;
+    this.#weights = weights;
     const sampleFrames = integer(audio.sampleFrames, 'audio sample frames', 1);
-    this.audio = Object.freeze({ sampleRate, channels, sampleFrames });
+    this.audio = audio;
     this.#context = context;
     this.#pcm = pcm;
     this.#asynchronous = typeof pcm.read_window === 'function';
@@ -247,7 +289,7 @@ class WindowedSoundtrackPlayback {
     let a = sampleRate, b = this.#deviceRate;
     while (b) [a, b] = [b, a % b];
     const quantum = sampleRate / a;
-    const ceiling = COPY_FRAMES - 2 * AUDIO_HALO_FRAMES;
+    const ceiling = Math.min(COPY_FRAMES, Math.floor(2 * COPY_FRAMES / channels)) - 2 * AUDIO_HALO_FRAMES;
     if (quantum > ceiling) throw new RangeError('source/device sample-rate ratio exceeds bounded playback window');
     // Whole source/device clock cycles keep every node on the same resampler
     // phase, including a fractional seek or resume. A node never starts midway
@@ -309,11 +351,12 @@ class WindowedSoundtrackPlayback {
         channels.some(channel => !(channel instanceof Float32Array) || channel.length !== readEnd - readStart))) {
       throw new Error('invalid asynchronous PCM window');
     }
-    const buffer = this.#context.createBuffer(this.audio.channels, readEnd - readStart, this.audio.sampleRate);
-    for (let channel = 0; channel < this.audio.channels; ++channel) {
-      if (this.#asynchronous) buffer.getChannelData(channel).set(channels[channel]);
-      else this.#pcm.copy_channel_into(channel, readStart, buffer.getChannelData(channel));
-    }
+    const count = readEnd - readStart;
+    const buffer = this.#context.createBuffer(this.#weights ? 2 : this.audio.channels, count, this.audio.sampleRate);
+    copyPreview(buffer, 0, count, this.audio, this.#weights, (channel, dst) => {
+      if (this.#asynchronous) dst.set(channels[channel]);
+      else this.#pcm.copy_channel_into(channel, readStart, dst);
+    });
     return { start, end, readStart, buffer };
   }
   #updateFrame() {

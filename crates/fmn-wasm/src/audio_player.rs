@@ -62,7 +62,7 @@ enum CopyError {
 impl std::fmt::Display for CopyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
-            Self::Channel => "soundtrack channel is outside the mono/stereo layout",
+            Self::Channel => "soundtrack channel is outside the stored speaker layout",
             Self::Range => "soundtrack copy range is outside the stored sample frames",
         })
     }
@@ -95,11 +95,17 @@ impl FmnSoundtrack {
     pub fn sample_rate(&self) -> u32 {
         self.pcm.sample_rate()
     }
-    /// One for mono, two for left/right stereo.
+    /// Number of source channels in ascending speaker-bit order.
     #[wasm_bindgen(getter)]
     pub fn channels(&self) -> u32 {
         u32::from(self.pcm.channels())
     }
+    /// Explicit surround speaker mask, absent for conventional mono/stereo.
+    #[wasm_bindgen(getter)]
+    pub fn channel_mask(&self) -> Option<u32> {
+        self.pcm.channel_mask()
+    }
+
     /// Complete sample frames; the codec's 256 MiB ceiling keeps this below u32.
     #[wasm_bindgen(getter)]
     pub fn sample_frames(&self) -> u32 {
@@ -184,6 +190,27 @@ mod tests {
         track(1).copy_channel(0, 1, &mut mono).unwrap();
         assert_eq!(mono, [-0.25, 0.5, -1.0]);
     }
+    #[test]
+    fn surround_masks_and_channel_order_survive_host_transfer() {
+        assert_eq!(track(2).channel_mask(), None);
+        for mask in [0x3f, 0x60f] {
+            let audio = FmnSoundtrack {
+                pcm: BundleSoundtrack::new_with_layout(
+                    48_000,
+                    6,
+                    Some(mask),
+                    vec![0.0, 0.125, 0.25, 0.375, 0.5, 0.625],
+                )
+                .unwrap(),
+            };
+            assert_eq!(audio.channel_mask(), Some(mask));
+            assert_eq!(audio.channels(), 6);
+            let mut side = [0.0];
+            audio.copy_channel(5, 0, &mut side).unwrap();
+            assert_eq!(side, [0.625]);
+        }
+    }
+
     #[test]
     fn invalid_channel_or_window_never_touches_the_destination() {
         let audio = track(2);

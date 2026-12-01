@@ -172,8 +172,8 @@ def main():
                     loader = """async sources => {
                       const urls=[];
                       const mod=text=>{const url=URL.createObjectURL(new Blob([text],{type:'text/javascript'}));urls.push(url);return url;};
-                      const protocol=mod(sources['worker-protocol.mjs']);
                       const audioURL=mod(sources['audio-playback.mjs']);
+                      const protocol=mod(sources['worker-protocol.mjs'].replace("'./audio-playback.mjs'",JSON.stringify(audioURL)));
                       const decoder=mod(sources.fixture);
                       const core=mod(sources['picture-worker-core.mjs'].replace("'./worker-protocol.mjs'",JSON.stringify(protocol)));
                       const entry=mod(sources['picture-worker.mjs'].replace("'./picture-worker-core.mjs'",JSON.stringify(core)).replace("'./pkg/fmn_wasm.js'",JSON.stringify(decoder)));

@@ -28,8 +28,8 @@ const expectedPixels = (frame, length = 32) => Uint8Array.from({length}, (_,i) =
 function native(options = {}) {
   const {sound = false, frames = 16, channels = 2, rate = 8, frameCount = 12, fps = 4} = options;
   const facts = {frees: 0, pcmFrees: 0, copies: [], renders: [], inputs: []};
-  const samples = Array.from({length: channels}, (_,c) => Float32Array.from({length: frames}, (_,i) => (c ? -1 : 1) * (i % 127) / 128));
-  const pcm = {channels, sample_frames: frames, sample_rate: rate,
+  const samples = Array.from({length: channels}, (_,c) => Float32Array.from({length: frames}, (_,i) => (i % 127 - c) / 128));
+  const pcm = {channels, channel_mask: options.channelMask, sample_frames: frames, sample_rate: rate,
     free() { facts.pcmFrees++; }, copy_channel_into(c, start, out) {
       facts.copies.push([c,start,out.length]);
       if (options.copyFailure) throw new Error('native copy failure');
@@ -156,6 +156,30 @@ test('invalid PCM windows do not mutate caller destinations',()=>{
   const pcm=transferredSoundtrack(audioInfo({sampleRate:8,channels:1,sampleFrames:2}),[new Float32Array([.25,.5]).buffer]);
   for(const [c,start,len] of [[1,0,1],[0,-1,1],[0,2,1],[0,0,3]]){const dst=new Float32Array(len).fill(99);assert.throws(()=>pcm.copy_channel_into(c,start,dst));assert(dst.every(n=>n===99));}
   pcm.free();pcm.free();
+});
+
+test('eager worker transfer preserves the speaker layout and all six original channels', async () => {
+  const f = rig({sound: true, channels: 6, channelMask: 0x60f});
+  await f.load();
+  const pcm = f.audio[0].pcm;
+  assert.equal(pcm.channel_mask, 0x60f);
+  assert.equal(pcm.channels, 6);
+  for (let c = 0; c < 6; c++) {
+    const out = new Float32Array(16);
+    pcm.copy_channel_into(c, 0, out);
+    assert.deepEqual(out, f.natives[0].samples[c]);
+  }
+  assert.equal(f.natives[0].facts.pcmFrees, 1);
+});
+
+test('worker metadata validates channel count, native speaker masks and decoded byte size', () => {
+  const metadata = {sampleRate: 48000, channels: 6, sampleFrames: 4, channelMask: 0x3f};
+  assert.deepEqual(audioInfo(metadata, 96), metadata);
+  assert.throws(() => audioInfo(metadata, 95));
+  for (const invalid of [{channels: 9}, {channels: 2}, {channelMask: 0}, {channelMask: 0x1f},
+    {channels: 5, channelMask: 0x1f}, {channelMask: 0x8000001f}, {channelMask: -1}]) {
+    assert.throws(() => audioInfo({...metadata, ...invalid}));
+  }
 });
 test('failure of native decode, first render or audio preparation preserves the previous movie',async()=>{
   for(const stage of ['decode','picture','audio']){

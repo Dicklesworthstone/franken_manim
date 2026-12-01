@@ -92,6 +92,27 @@ test('long-track preparation owns native PCM but copies only one device window w
   a.dispose(); a.dispose(); assert.equal(f.pcm.freed, 1); assert.equal(f.context.closed, 1);
 });
 
+test('long native 5.1 playback mixes rear speakers within a bounded device window', () => {
+  const f = fixture({channels: 6});
+  f.pcm.channel_mask = 0x3f;
+  f.pcm.copy_channel_into = (speaker, start, out) => {
+    for (let i = 0; i < out.length; i++) out[i] = (start + i) % 6 === speaker ? 1 : 0;
+  };
+  const audio = f.prepare();
+  try {
+    assert.equal(f.buffers.length, 1);
+    const {data, length} = f.buffers[0];
+    assert(length * 6 * 4 <= 512 * 1024);
+    assert(length < f.pcm.sample_frames);
+    const gain = Math.fround(Math.SQRT1_2);
+    assert.deepEqual(data.map(row => Array.from(row.subarray(0, 6))),
+      [[1, 0, gain, 0, gain, 0], [0, 1, gain, 0, 0, gain]]);
+    assert.equal(audio.audio.channels, 6);
+    assert.equal(audio.audio.channelMask, 0x3f);
+  } finally { audio.dispose(); }
+  assert.equal(f.pcm.freed, 1);
+});
+
 test('a full retained-PCM budget needs only a half-second device allocation', () => {
   const f = fixture({ frames: 256 * 1024 * 1024 / 8, rate: 48000 });
   const a = f.prepare();

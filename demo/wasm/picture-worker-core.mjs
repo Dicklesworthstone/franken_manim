@@ -51,7 +51,7 @@ export class PictureWorkerRuntime {
         if (hasSoundtrack) {
           pcm = candidate.take_soundtrack();
           if (!pcm) throw new Error('Native player did not supply its soundtrack.');
-          audio = audioInfo({sampleRate: pcm.sample_rate, channels: pcm.channels,
+          audio = audioInfo({sampleRate: pcm.sample_rate, channels: pcm.channels, channelMask: pcm.channel_mask,
             sampleFrames: pcm.sample_frames}, message.maxAudioBytes);
         }
         const names = candidate.labels();

@@ -1,4 +1,6 @@
 // The browser worker transports validated native output, never scene code.
+import {speakerWeights} from './audio-playback.mjs';
+
 export const WORKER_PROTOCOL = 'fmn.picture-worker.v2';
 export const MAX_BUNDLE_BYTES = 256 * 1024 * 1024;
 export const MAX_PCM_BYTES = 256 * 1024 * 1024;
@@ -19,10 +21,12 @@ export function viewport(width, height) {
 export function audioInfo(value, limit = MAX_PCM_BYTES) {
   integer(limit, 'PCM byte limit', 1, MAX_PCM_BYTES);
   const sampleRate = integer(value?.sampleRate, 'sample rate', 1);
-  const channels = integer(value?.channels, 'channel count', 1, 2);
+  const channels = integer(value?.channels, 'channel count', 1, 8);
   const sampleFrames = integer(value?.sampleFrames, 'sample count');
   if (sampleFrames * channels * 4 > limit) throw new RangeError('Soundtrack exceeds the PCM byte budget.');
-  return Object.freeze({sampleRate, channels, sampleFrames});
+  const mask = value.channelMask ?? 0;
+  speakerWeights(channels, mask);
+  return Object.freeze({sampleRate, channels, sampleFrames, ...(mask ? {channelMask: mask} : {})});
 }
 export function metadata(value) {
   const frameCount = integer(value?.frameCount, 'frame count', 1);
@@ -84,7 +88,7 @@ export function sameSource(left, right) {
 // recording length. Both endpoints check the interval before native allocation.
 export function audioWindow(start, count, info) {
   integer(start, 'audio window start', 0, info.sampleFrames);
-  integer(count, 'audio window length', 1, COPY_FRAMES);
+  integer(count, 'audio window length', 1, Math.min(COPY_FRAMES, Math.floor(COPY_FRAMES * 2 / info.channels)));
   if (count > info.sampleFrames - start) throw new RangeError('Audio window exceeds the soundtrack.');
 }
 export function windowChannels(buffers, start, count, info) {
