@@ -253,6 +253,11 @@ fn native_jpeg_png_and_unknown_or_damaged_bytes_never_discover_ffmpeg() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert!(matches!(
         loader.decode(b"GIF89a\x02\x00\x02\x00"),
+        Err(ImageLoadError::Decode(ImageDecodeError::NativeGif(_))),
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        loader.decode(b"BM fixture"),
         Err(ImageLoadError::FfmpegUnavailable(_)),
     ));
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -265,7 +270,6 @@ fn native_only_and_certified_policy_refuse_exotic_inputs_before_any_tool_lookup(
     let mut certified = ImageLoader::new(options).unwrap();
     let mut native = ImageLoader::new(ImageLoadOptions::default()).unwrap();
     for (bytes, format) in [
-        (b"GIF89a\x02\x00\x02\x00".as_slice(), ImageInputFormat::Gif),
         (b"BM fixture".as_slice(), ImageInputFormat::Bmp),
         (
             b"RIFF\x04\x00\x00\x00WEBP".as_slice(),
@@ -281,7 +285,7 @@ fn native_only_and_certified_policy_refuse_exotic_inputs_before_any_tool_lookup(
             Err(ImageLoadError::CertifiedTranscode { format: actual }) if actual == format,
         ));
         let error = native.decode(bytes).unwrap_err();
-        assert!(error.to_string().contains("PNG or JPEG"));
+        assert!(error.to_string().contains("PNG, JPEG or GIF"));
         assert!(matches!(
             error,
             ImageLoadError::Decode(ImageDecodeError::TranscoderRequired { format: actual })
@@ -410,6 +414,53 @@ fn preparation_budgets_fail_before_external_capability_use() {
 }
 
 #[test]
+fn certified_gif_assets_render_the_first_frame_and_keep_native_receipts() {
+    use fmn_render::texture::{Texture, TextureLimits, TextureSource};
+    // Pillow encoded two frames. Only the first contains these colors.
+    let bytes: &[u8] = &[
+        0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x02, 0x00, 0x02, 0x00, 0x81, 0x00, 0x00, 0x00, 0x00,
+        0xff, 0x00, 0xff, 0x00, 0xff, 0x00, 0x00, 0xff, 0xff, 0x00, 0x21, 0xff, 0x0b, 0x4e, 0x45,
+        0x54, 0x53, 0x43, 0x41, 0x50, 0x45, 0x32, 0x2e, 0x30, 0x03, 0x01, 0x00, 0x00, 0x00, 0x21,
+        0xf9, 0x04, 0x00, 0x0a, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02,
+        0x00, 0x00, 0x08, 0x07, 0x00, 0x05, 0x04, 0x00, 0x30, 0x20, 0x20, 0x00, 0x21, 0xf9, 0x04,
+        0x01, 0x0a, 0x00, 0x01, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x81,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x06, 0x00,
+        0x01, 0x08, 0x04, 0x10, 0x10, 0x00, 0x3b,
+    ];
+    let expected = [
+        255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+    ];
+    let (mut options, calls) = probing_options();
+    options.determinism = DeterminismMode::Certified;
+    let mut loader = ImageLoader::new(options).unwrap();
+    let prepared = loader.decode(bytes).unwrap();
+    let receipt = prepared.report().decode();
+    assert_eq!(receipt.format, ImageInputFormat::Gif);
+    assert!(receipt.invocation.is_none());
+    assert_eq!(
+        receipt.source_digest.to_hex(),
+        "b1cd5a643623e18baac5ef0e593a7ed3ee4286d77328ad02929cfba33a5163a5"
+    );
+    let direct = ImageMobject::from_bytes(bytes).unwrap();
+    assert_eq!(direct.pixels(), expected);
+    assert_eq!(prepared.mobject(), direct);
+    let texture = Texture::decode("arbitrary.asset", bytes, TextureLimits::default()).unwrap();
+    assert_eq!(texture.source(), TextureSource::Gif);
+    assert_eq!(texture.digest(), receipt.source_digest);
+    assert_eq!((texture.width(), texture.height()), (2, 2));
+    let fs = Arc::new(VirtualFs::new());
+    assert_eq!(
+        render_image(fs.clone(), prepared.mobject(), "/gif.png"),
+        render_image(
+            fs,
+            ImageMobject::from_rgba8(2, 2, expected.to_vec()).unwrap(),
+            "/rgba.png"
+        )
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 fn governed_raster_preparation_renders_first_frames_and_keeps_exact_decoder_receipts() {
     let executable: PathBuf = match std::env::var_os("FMN_IMAGE_FFMPEG") {
         Some(path) => path.into(),
@@ -429,13 +480,8 @@ fn governed_raster_preparation_renders_first_frames_and_keeps_exact_decoder_rece
             self.inner.locate_ffmpeg(path)
         }
     }
-    // Independently encoded 2x2 fixtures. The GIF has a second, black frame
-    // which must not become the prepared image or an extra scene capture.
-    const FIXTURES: [(ImageInputFormat, &str); 4] = [
-        (
-            ImageInputFormat::Gif,
-            "474946383961020002008100000000ff00ff00ff0000ffff0021ff0b4e45545343415045322e30030100000021f904000a0000002c0000000002000200000807000504003020200021f904010a0001002c0000000002000200810000000000000000000000000806000108041010003b",
-        ),
+    // Independent 2x2 fixtures encoded by Pillow.
+    const FIXTURES: [(ImageInputFormat, &str); 3] = [
         (
             ImageInputFormat::Bmp,
             "424d460000000000000036000000280000000200000002000000010020000000000010000000c40e0000c40e00000000000000000000ff0000ff00ffffff0000ffff00ff00ff",
@@ -489,12 +535,6 @@ fn governed_raster_preparation_renders_first_frames_and_keeps_exact_decoder_rece
         assert_eq!(report.source_bytes(), bytes.len() as u64);
         assert_eq!(report.source_path(), Some(Path::new(&path)));
         assert_eq!(report.decode().format, format);
-        if format == ImageInputFormat::Gif {
-            assert_eq!(
-                report.decode().source_digest.to_hex(),
-                "b1cd5a643623e18baac5ef0e593a7ed3ee4286d77328ad02929cfba33a5163a5",
-            );
-        }
         let invocation = report.decode().invocation.as_ref().unwrap();
         assert_eq!(invocation.provenance.encoder.as_deref(), Some("png"));
         assert_eq!(invocation.provenance.tool_sha256_hex.len(), 64);

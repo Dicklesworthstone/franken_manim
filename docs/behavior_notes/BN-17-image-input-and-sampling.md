@@ -12,14 +12,14 @@ coordinate. FrankenManim rejects a point outside either axis. Points inside
 the image use the familiar axis-aligned family box and top-row-first pixel
 orientation.
 
-Image acquisition is also explicit. Local PNG and JPEG paths are decoded by
+Image acquisition is also explicit. Local PNG, JPEG and GIF paths are decoded by
 the bounded native codec into Marionette's durable image resource. A URL does
 not trigger an ambient download; a host that wants network assets must provide
-the declared `AssetFetcher` capability. The portal additionally accepts GIF,
+the declared `AssetFetcher` capability. The portal additionally accepts
 BMP, WebP and TIFF through Reel's governed image decoder when an explicit
 `ffmpeg_bin` capability is supplied. Input bytes select the recognized format;
 animated input contributes its first frame. Unknown formats and malformed
-native PNG/JPEG inputs refuse without a fallback. This remains a bounded
+native PNG/JPEG/GIF inputs refuse without a fallback. This remains a bounded
 format catalog rather than full image-format parity.
 
 ## OBJ diffuse-map placement and native clamp policy
@@ -62,9 +62,9 @@ for supported syntax and migration examples.
   never a stable image-coordinate contract.
 - Download remote assets through the host application, record them in the
   input closure, and pass a local path to `ImageMobject`.
-- For GIF/BMP/WebP/TIFF, pass `ffmpeg_bin` to the image/texture constructor or
-  setter, or convert to native PNG/JPEG before construction. There is no
-  implicit tool lookup for native PNG/JPEG and no silent format substitution.
+- For BMP/WebP/TIFF, pass `ffmpeg_bin` to the image/texture constructor or
+  setter, or convert to native PNG/JPEG/GIF before construction. There is no
+  implicit tool lookup for native PNG/JPEG/GIF and no silent format substitution.
 - Certified generations refuse ffmpeg-derived live images, including copies,
   interpolated materials and restored checkpoints. Explicit baked RGBA inputs
   and durable embedded pixels have their own recorded pixel identities.
@@ -73,7 +73,7 @@ for supported syntax and migration examples.
 
 ## Evidence
 
-- `crates/fmn-library/src/image.rs`: budgeted PNG/JPEG decode, exact image
+- `crates/fmn-library/src/image.rs`: budgeted PNG/JPEG/GIF decode, exact image
   record schema, aspect sizing, durable resource construction, and sampling.
 - `crates/fmn-render/src/retained.rs`: ImageQuad lowering, resource interning,
   texture sampling, and camera-bound rendering.

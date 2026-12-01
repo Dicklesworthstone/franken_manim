@@ -226,10 +226,10 @@ fn image_input_items(inputs: Option<Bound<'_, PyAny>>) -> PyResult<Vec<ClosureIt
         let decoder = field("decoder")?;
         if !matches!(
             (format.as_str(), decoder.as_str()),
-            ("png" | "jpeg", "native") | ("rgba8", "embedded-rgba8")
+            ("png" | "jpeg" | "gif", "native") | ("rgba8", "embedded-rgba8")
         ) {
             return Err(CapabilityError::new_err(
-                "certified image inputs require native PNG/JPEG or explicitly baked RGBA pixels",
+                "certified image inputs require native PNG/JPEG/GIF or explicitly baked RGBA pixels",
             ));
         }
         for (field_name, kind) in [

@@ -1,7 +1,7 @@
 """In-memory images and live pixels over immutable native raster resources.
 
 Array conversion is an explicit input boundary, not an image codec or renderer.
-PNG/JPEG decode natively; GIF/BMP/WebP/TIFF require explicit ``ffmpeg_bin``.
+PNG/JPEG/GIF decode natively; BMP/WebP/TIFF require explicit ``ffmpeg_bin``.
 Texture storage, revisions, copies and snapshots stay native.
 Input arrays and returned arrays never become writable aliases of live pixels.
 """
@@ -162,7 +162,7 @@ def install_image_authoring(native):
     def from_bytes(cls, encoded, height=4.0, **kwargs):
         """Construct from encoded bytes; exotic formats require ffmpeg_bin.
 
-        PNG/JPEG always decode natively. GIF/BMP/WebP/TIFF use the bounded
+        PNG/JPEG/GIF always decode natively. BMP/WebP/TIFF use the bounded
         native media boundary only when an executable is explicitly supplied.
         Animated inputs contribute their first frame.
         """

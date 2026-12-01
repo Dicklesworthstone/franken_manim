@@ -39,7 +39,7 @@ use the raster's aspect ratio and the requested height. `pixel_width` and
 `pixel_height` read the native resource and are read-only, including after
 `become`, `restore` and pickle restoration; assigning them does not resize pixels.
 
-`ImageMobject.from_bytes(encoded)` accepts PNG/JPEG bytes without filesystem
+`ImageMobject.from_bytes(encoded)` accepts PNG/JPEG/GIF bytes without filesystem
 access. The ordinary constructor and `set_image(source)` accept those bytes,
 arrays or existing local image paths. Decode and array validation finish before
 pixel publication. The input boundary rejects empty or over-16,777,216-pixel
@@ -49,7 +49,7 @@ unshaped pixel arrays.
 
 ### Other encoded image formats
 
-GIF, BMP, WebP and TIFF inputs use the optional, governed ffmpeg decoder when
+BMP, WebP and TIFF inputs use the optional, governed ffmpeg decoder when
 you supply its executable explicitly. The bytes select a recognized image
 container; a filename extension never selects a decoder. An animated image
 contributes its first frame.
@@ -57,13 +57,13 @@ contributes its first frame.
 ```python
 image = ImageMobject("diagram.webp", ffmpeg_bin="/usr/bin/ffmpeg")
 image.set_image("replacement.tiff", ffmpeg_bin="/usr/bin/ffmpeg")
-from_memory = ImageMobject.from_bytes(gif_bytes, ffmpeg_bin="/usr/bin/ffmpeg")
+from_memory = ImageMobject.from_bytes(gif_bytes)
 
 scene.play(image.animate.set_image("next.bmp", ffmpeg_bin="/usr/bin/ffmpeg"))
 ```
 
 The same keyword is accepted by `TexturedSurface`, `TexturedGeometry`,
-`set_textures` and `RasterTransition`. PNG/JPEG always use native decoding,
+`set_textures` and `RasterTransition`. PNG/JPEG/GIF always use native decoding,
 including when the supplied executable is missing. A corrupt native image
 does not fall through to ffmpeg. Unsupported byte signatures and missing
 capabilities raise before the current image material is replaced.
@@ -92,7 +92,7 @@ origins. Receipt history uses metadata-only job identities, so replacing live
 pixels does not keep the retired pixel allocations alive. Explicit RGBA inputs
 with equal dimensions, transfer encoding and pixels share one content receipt.
 
-Certified rendering accepts native PNG/JPEG and explicit RGBA inputs. It
+Certified rendering accepts native PNG/JPEG/GIF and explicit RGBA inputs. It
 refuses an externally decoded live image before frame publication, even when
 the image was constructed before the render or restored from a checkpoint.
 During a certified generation, external image decoding refuses before looking

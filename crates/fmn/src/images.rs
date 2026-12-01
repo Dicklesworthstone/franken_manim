@@ -1,8 +1,8 @@
 //! Bounded raster preparation for native Rust scenes.
 //!
 //! Prepare assets before scene construction, retain their receipts, and add
-//! [`PreparedImage::mobject`] to a [`crate::Stage`]. PNG and JPEG use the native
-//! codecs. GIF, BMP, WebP and TIFF require an explicitly supplied
+//! [`PreparedImage::mobject`] to a [`crate::Stage`]. PNG, JPEG and GIF use the native
+//! codecs. BMP, WebP and TIFF require an explicitly supplied
 //! [`FfmpegCapability`]; enabling a Cargo feature alone never authorizes a
 //! process here. Animated inputs select their first frame.
 //!
@@ -34,10 +34,10 @@ pub use fmn_output::{ImageDecodeError, ImageDecodeLimits, ImageDecodeReport, Ima
 pub struct ImageLoadOptions {
     /// Input bytes, decoded pixels and PNG chunk limits.
     pub limits: ImageDecodeLimits,
-    /// Certified mode admits native PNG/JPEG only, even with a capability.
+    /// Certified mode admits native PNG/JPEG/GIF only, even with a capability.
     pub determinism: DeterminismMode,
-    /// Optional, explicit authority to decode GIF/BMP/WebP/TIFF via ffmpeg.
-    /// PNG/JPEG and unrecognized inputs never consult this capability.
+    /// Optional, explicit authority to decode BMP/WebP/TIFF via ffmpeg.
+    /// PNG/JPEG/GIF and unrecognized inputs never consult this capability.
     pub ffmpeg: Option<FfmpegCapability>,
     /// Executable request passed to the capability's locator on first use.
     pub ffmpeg_bin: PathBuf,
@@ -82,12 +82,12 @@ impl fmt::Display for ImageLoadError {
             Self::Decode(error) => write!(f, "image preparation: {error}"),
             Self::CertifiedTranscode { format } => write!(
                 f,
-                "{} requires ffmpeg decoding, which is outside certified image preparation; supply a native PNG or JPEG input",
+                "{} requires ffmpeg decoding, which is outside certified image preparation; supply a native PNG, JPEG or GIF input",
                 format.name(),
             ),
             Self::FfmpegUnavailable(error) => write!(
                 f,
-                "image ffmpeg capability: {error}; supply PNG or JPEG for native decoding",
+                "image ffmpeg capability: {error}; supply PNG, JPEG or GIF for native decoding",
             ),
             Self::Image(error) => write!(f, "prepared image resource: {error}"),
         }

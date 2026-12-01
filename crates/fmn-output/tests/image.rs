@@ -48,7 +48,6 @@ fn native_images_keep_orientation_alpha_and_identity_without_ffmpeg() {
 fn native_only_formats_name_the_capability_and_unknown_inputs_never_probe() {
     let mut decoder = ImageDecoder::new(ImageDecodeLimits::default(), None).unwrap();
     for (bytes, format) in [
-        (b"GIF89a\x02\x00\x02\x00".as_slice(), ImageInputFormat::Gif),
         (b"BM fixture".as_slice(), ImageInputFormat::Bmp),
         (
             b"RIFF\x04\x00\x00\x00WEBP".as_slice(),
@@ -60,7 +59,7 @@ fn native_only_formats_name_the_capability_and_unknown_inputs_never_probe() {
         ),
     ] {
         let error = decoder.decode(bytes).unwrap_err();
-        assert!(error.to_string().contains("PNG or JPEG"));
+        assert!(error.to_string().contains("PNG, JPEG or GIF"));
         assert!(
             matches!(error, ImageDecodeError::TranscoderRequired { format: actual } if actual == format)
         );
@@ -103,6 +102,10 @@ fn damaged_native_images_and_decode_budgets_never_fall_through() {
     assert!(matches!(
         decoder.decode(b"\xff\xd8\xff"),
         Err(ImageDecodeError::NativeJpeg(_))
+    ));
+    assert!(matches!(
+        decoder.decode(b"GIF89a\x02\x00\x02\x00"),
+        Err(ImageDecodeError::NativeGif(_))
     ));
     let mut decoder = ImageDecoder::new(
         ImageDecodeLimits {
@@ -170,7 +173,7 @@ fn invalid_process_policy_is_refused_before_discovery_and_native_stays_independe
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "exact-process"))]
 #[test]
-fn real_raster_formats_keep_pixels_and_animation_selects_only_the_first_frame() {
+fn real_external_raster_formats_keep_pixels_and_decoder_receipts() {
     let executable: std::path::PathBuf = match std::env::var_os("FMN_IMAGE_FFMPEG") {
         Some(path) => path.into(),
         None if std::env::var_os("FMN_REQUIRE_FFMPEG").is_some() => "ffmpeg".into(),
@@ -179,16 +182,11 @@ fn real_raster_formats_keep_pixels_and_animation_selects_only_the_first_frame() 
             return;
         }
     };
-    // Independent 2x2 fixtures encoded by Pillow. The GIF has a second, black
-    // frame: decoding it as a sequence would change the expected raster.
-    const FIXTURES: [(ImageInputFormat, &str); 4] = [
+    // Independent 2x2 fixtures encoded by Pillow.
+    const FIXTURES: [(ImageInputFormat, &str); 3] = [
         (
             ImageInputFormat::Bmp,
             "424d460000000000000036000000280000000200000002000000010020000000000010000000c40e0000c40e00000000000000000000ff0000ff00ffffff0000ffff00ff00ff",
-        ),
-        (
-            ImageInputFormat::Gif,
-            "474946383961020002008100000000ff00ff00ff0000ffff0021ff0b4e45545343415045322e30030100000021f904000a0000002c0000000002000200000807000504003020200021f904010a0001002c0000000002000200810000000000000000000000000806000108041010003b",
         ),
         (
             ImageInputFormat::WebP,

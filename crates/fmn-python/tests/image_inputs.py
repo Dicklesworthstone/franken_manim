@@ -118,6 +118,31 @@ class ImageInputTests(unittest.TestCase):
         detached["image_inputs"][0]["source_sha256"] = "edited copy"
         self.assertNotEqual(fact["source_sha256"], "edited copy")
 
+    def test_animated_gif_publishes_native_first_frame_in_certified_scene(self):
+        # A 2x2 animation with a colored first frame and black second frame.
+        encoded = bytes.fromhex(
+            "474946383961020002008100000000ff00ff00ff0000ffff0021ff0b4e45545343415045322e30"
+            "030100000021f904000a0000002c0000000002000200000807000504003020200021f904010a00"
+            "01002c0000000002000200810000000000000000000000000806000108041010003b"
+        )
+        expected = np.array([[[255, 0, 0, 255], [0, 255, 0, 255]],
+                             [[0, 0, 255, 255], [255, 255, 0, 255]]], dtype=np.uint8)
+        scene = m.Scene()
+        destination = self.root / "first-frame.png"
+        scene._begin_native_output(str(destination), "png", 96, 64, 8, 1, 0, True)
+        try:
+            image = m.ImageMobject.from_bytes(encoded, ffmpeg_bin=self.root / "absent")
+            np.testing.assert_array_equal(image.get_pixel_array(), expected)
+            scene.add(image)
+            scene._finish_render()
+        finally:
+            scene._abort_render()
+        self.assertTrue(destination.is_file())
+        fact, = scene._render_image_inputs
+        self.assertEqual((fact["container"], fact["decoder"]), ("gif", "native"))
+        self.assertEqual(fact["source_sha256"], hashlib.sha256(encoded).hexdigest())
+        self.assertEqual(fact["rgba_sha256"], hashlib.sha256(expected.tobytes()).hexdigest())
+
     def test_hidden_image_provenance_survives_visible_render_projection(self):
         scene = m.Scene()
         with scene.render_session(self.root / "hidden.png", format="png",
@@ -148,7 +173,7 @@ class ImageInputTests(unittest.TestCase):
         self.assertFalse(destination.exists(), "a hidden forbidden input bypassed admission")
 
     def test_unknown_and_corrupt_native_inputs_never_fall_through(self):
-        for encoded in (b"<svg></svg>", b"\x89PNG\r\n\x1a\ninvalid", b"\xff\xd8\xffinvalid"):
+        for encoded in (b"<svg></svg>", b"\x89PNG\r\n\x1a\ninvalid", b"\xff\xd8\xffinvalid", b"GIF89atruncated"):
             with self.subTest(encoded=encoded), self.assertRaises(ValueError):
                 m.ImageMobject.from_bytes(encoded, ffmpeg_bin=self.root / "missing-ffmpeg")
         with self.assertRaisesRegex(m._CapabilityError, "BMP|bmp"):
@@ -313,6 +338,7 @@ if globals().get("_FMN_IMAGE_NATIVE_GAUNTLET", False):
     # and requires it when FMN_REQUIRE_FFMPEG is set.
     suite = unittest.TestSuite(ImageInputTests(name) for name in (
         "test_native_png_ignores_missing_tool_and_reports_exact_bytes",
+        "test_animated_gif_publishes_native_first_frame_in_certified_scene",
         "test_unknown_and_corrupt_native_inputs_never_fall_through",
         "test_certified_decode_refuses_before_resolving_configured_tool",
     ))

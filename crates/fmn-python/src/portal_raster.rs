@@ -371,7 +371,7 @@ impl ImageInputs {
                 if self.certified && input.invocation().is_some() {
                     return Err(fmn_scene::IntegrationError::new(
                         "image-input",
-                        "certified rendering refuses ffmpeg-decoded images; supply native PNG/JPEG or explicit baked RGBA pixels",
+                        "certified rendering refuses ffmpeg-decoded images; supply native PNG/JPEG/GIF or explicit baked RGBA pixels",
                     ));
                 }
                 if !self.known.contains(&input.key()) {
@@ -537,7 +537,7 @@ impl RasterImage {
             .map_err(decode_error)?;
             let decoded = decoder.decode(bytes).map_err(|error| match error {
                 ImageDecodeError::TranscoderRequired { format } if certified => CapabilityError::new_err(format!(
-                    "certified rendering refuses external {} image decoding; supply native PNG/JPEG or explicit baked RGBA pixels",
+                    "certified rendering refuses external {} image decoding; supply native PNG/JPEG/GIF or explicit baked RGBA pixels",
                     format.name(),
                 )),
                 error => decode_error(error),
@@ -665,7 +665,7 @@ fn _replace_raster_image(
                 RenderPrimitive::ImageQuad
                     | RenderPrimitive::SurfaceGrid { .. }
                     | RenderPrimitive::CameraSortedSurfaceGrid { .. }
-                    | RenderPrimitive::TriangleMesh
+                    | RenderPrimitive::TriangleMesh | RenderPrimitive::CameraSortedTriangleMesh
             )
         {
             return Err(PyValueError::new_err(

@@ -3,7 +3,7 @@
 //! The policy is intentionally executable rather than prose around a platform
 //! sampler:
 //!
-//! - PNG and JPEG decode only through `fmn-codec`;
+//! - PNG, JPEG and GIF decode only through `fmn-codec`;
 //! - row zero and `v = 0` are the **top** row (D-23: no hidden v-flip);
 //! - RGB is decoded to linear light before filtering;
 //! - bilinear filtering happens on premultiplied linear RGBA, preventing
@@ -142,6 +142,8 @@ pub enum TextureSource {
     PngGamma(u32),
     /// PNG with neither transfer chunk; project policy assumes sRGB.
     PngAssumedSrgb,
+    /// GIF first raster on its logical screen, assumed sRGB.
+    Gif,
     /// JPEG; decoded RGB is assumed sRGB.
     Jpeg {
         /// Whether SOF2 progressive coding was used.
@@ -179,6 +181,8 @@ impl Default for TextureLimits {
 pub enum TextureError {
     /// Native PNG refusal.
     Png(PngError),
+    /// Native GIF refusal.
+    Gif(fmn_codec::GifDecodeError),
     /// Native JPEG refusal.
     Jpeg(JpegError),
     /// Dimensions and RGBA payload length disagree.
@@ -195,7 +199,7 @@ pub enum TextureError {
         /// Linear-premultiplied texels requested.
         pixels: u64,
     },
-    /// The format is outside the native PNG/JPEG set.
+    /// The format is outside the native PNG/JPEG/GIF set.
     RequiresFfmpeg {
         /// Lowercase extension or `unknown`.
         format: String,
@@ -218,6 +222,7 @@ pub enum TextureError {
 impl std::fmt::Display for TextureError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Gif(error) => write!(f, "gif texture decode failed: {error}"),
             Self::Png(error) => write!(f, "png texture decode failed: {error}"),
             Self::Jpeg(error) => write!(f, "jpeg texture decode failed: {error}"),
             Self::RgbaLength { expected, got } => {
@@ -235,7 +240,7 @@ impl std::fmt::Display for TextureError {
             Self::RequiresFfmpeg { format } => write!(
                 f,
                 "{format} texture requires the optional ffmpeg image-transcode capability; \
-                 convert to PNG/JPEG or enable ffmpeg"
+                 convert to PNG/JPEG/GIF or enable ffmpeg"
             ),
             Self::TexelCount { expected, got } => write!(
                 f,
@@ -409,7 +414,7 @@ pub struct Texture {
 }
 
 impl Texture {
-    /// Decode PNG/JPEG by magic. Other formats name the ffmpeg capability.
+    /// Decode PNG/JPEG/GIF by magic. Other formats name the ffmpeg capability.
     pub fn decode(name: &str, bytes: &[u8], limits: TextureLimits) -> Result<Self, TextureError> {
         if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             let decoded = decode_png(
@@ -435,6 +440,18 @@ impl Texture {
                 &decoded.rgba,
                 encoding,
                 source,
+                sha256(bytes),
+            );
+        }
+        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            let decoded = fmn_codec::decode_gif(bytes, 64 * 1024 * 1024, limits.max_pixels)
+                .map_err(TextureError::Gif)?;
+            return Self::from_parts(
+                decoded.width,
+                decoded.height,
+                &decoded.rgba,
+                TextureEncoding::Srgb,
+                TextureSource::Gif,
                 sha256(bytes),
             );
         }

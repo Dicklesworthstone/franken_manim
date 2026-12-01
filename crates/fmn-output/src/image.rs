@@ -1,6 +1,6 @@
 //! Native-first raster decoding over the one governed media boundary.
 //!
-//! PNG and JPEG always use the owned decoders. Explicitly recognized GIF,
+//! PNG, JPEG and GIF always use the owned decoders. Explicitly recognized
 //! BMP, WebP and TIFF inputs may use an injected or opt-in ffmpeg capability.
 //! An image is one raster: animated inputs contribute their first frame.
 //! External decoding is reported, never represented as certified native work.
@@ -133,6 +133,7 @@ pub enum ImageDecodeError {
     Capability(String),
     NativePng(PngError),
     NativeJpeg(JpegError),
+    NativeGif(fmn_codec::GifDecodeError),
     InvalidRaster(&'static str),
     Boundary(BoundaryError),
 }
@@ -143,10 +144,11 @@ impl std::fmt::Display for ImageDecodeError {
             Self::InvalidLimits => f.write_str("image decode limits must be nonzero and fit native pixel/address-space bounds"),
             Self::InvalidJobLimits(detail) => write!(f, "image ffmpeg policy: {detail}"),
             Self::InputOversized { bytes, max } => write!(f, "image input of {bytes} bytes exceeds the {max}-byte budget"),
-            Self::UnsupportedInput => f.write_str("unrecognized raster image; use PNG/JPEG natively, or GIF/BMP/WebP/TIFF with the optional governed ffmpeg decoder; URLs and playlists are not image assets"),
-            Self::TranscoderRequired { format } => write!(f, "{} image requires the optional governed ffmpeg decoder; supply PNG or JPEG for native-only or certified rendering", format.name()),
-            Self::Capability(detail) => write!(f, "image decode capability unavailable: {detail}; supply PNG or JPEG to avoid ffmpeg"),
+            Self::UnsupportedInput => f.write_str("unrecognized raster image; use PNG/JPEG/GIF natively, or BMP/WebP/TIFF with the optional governed ffmpeg decoder; URLs and playlists are not image assets"),
+            Self::TranscoderRequired { format } => write!(f, "{} image requires the optional governed ffmpeg decoder; supply PNG, JPEG or GIF for native-only or certified rendering", format.name()),
+            Self::Capability(detail) => write!(f, "image decode capability unavailable: {detail}; supply PNG, JPEG or GIF to avoid ffmpeg"),
             Self::NativePng(error) => write!(f, "native PNG decode: {error}"),
+            Self::NativeGif(error) => write!(f, "native GIF decode: {error}"),
             Self::NativeJpeg(error) => write!(f, "native JPEG decode: {error}"),
             Self::InvalidRaster(detail) => write!(f, "decoded image: {detail}"),
             Self::Boundary(error) => write!(f, "image media boundary: {error}"),
@@ -159,6 +161,7 @@ impl std::error::Error for ImageDecodeError {
         match self {
             Self::NativePng(error) => Some(error),
             Self::NativeJpeg(error) => Some(error),
+            Self::NativeGif(error) => Some(error),
             Self::Boundary(error) => Some(error),
             _ => None,
         }
@@ -244,7 +247,7 @@ pub(crate) fn decoded_image(
     })
 }
 
-/// Lazy, reusable decoder. `None` means native-only; PNG/JPEG never resolve
+/// Lazy, reusable decoder. `None` means native-only; PNG/JPEG/GIF never resolve
 /// an executable or invoke a process, even when one is configured.
 pub struct ImageDecoder {
     limits: ImageDecodeLimits,
@@ -351,6 +354,25 @@ impl ImageDecoder {
                 let image = decode_png(bytes, &self.limits.png_limits())
                     .map_err(ImageDecodeError::NativePng)?;
                 return decoded_image(bytes, image.into(), format, None);
+            }
+            ImageInputFormat::Gif => {
+                let image = fmn_codec::decode_gif(
+                    bytes,
+                    self.limits.max_input_bytes,
+                    self.limits.max_pixels,
+                )
+                .map_err(ImageDecodeError::NativeGif)?;
+                return decoded_image(
+                    bytes,
+                    RasterImage {
+                        width: image.width,
+                        height: image.height,
+                        rgba: image.rgba,
+                        intent: ColorIntent::AssumedSrgb,
+                    },
+                    format,
+                    None,
+                );
             }
             ImageInputFormat::Jpeg => {
                 let image = decode_jpeg(

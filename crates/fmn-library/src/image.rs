@@ -4,7 +4,7 @@
 //! The Reference's surface: a file becomes a mobject whose two triangles
 //! carry the image as a texture, sized `height` scene units tall and
 //! `height · (pw/ph)` wide, with `point_to_rgb` sampling back into the
-//! raster. Here the input is bytes (PNG or JPEG, sniffed by magic number)
+//! raster. Here the input is bytes (PNG, JPEG or GIF, sniffed by magic number)
 //! rather than a path — the library tier has no filesystem — and decoding
 //! is fmn-codec's owned, budget-checked path (W8).
 //!
@@ -35,12 +35,14 @@ pub const DEFAULT_IMAGE_HEIGHT: f64 = 4.0;
 /// Why byte input could not become an [`ImageMobject`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ImageError {
-    /// Neither a PNG signature nor a JPEG SOI marker led the input.
+    /// The input did not start with a supported raster signature.
     UnknownFormat,
     /// Image quads accept one raster, not a light/dark surface material.
     PairedResource,
     /// The PNG decoder refused the input.
     Png(PngError),
+    /// The GIF decoder refused the first raster.
+    Gif(fmn_codec::GifDecodeError),
     /// The JPEG decoder refused the input.
     Jpeg(JpegError),
     /// An already-decoded raster violated the durable RGBA8 layout.
@@ -52,11 +54,11 @@ impl std::fmt::Display for ImageError {
         match self {
             Self::UnknownFormat => write!(
                 f,
-                "not a recognized image: input leads with neither the PNG \
-                 signature nor a JPEG SOI marker; GIF/BMP/WebP/TIFF require \
-                 the optional governed ffmpeg image decoder, or convert the asset to PNG/JPEG"
+                "unrecognized raster image; supply native PNG/JPEG/GIF or use the \
+                 optional governed ffmpeg image decoder for BMP/WebP/TIFF"
             ),
             Self::PairedResource => f.write_str("image quads require an unpaired image resource"),
+            Self::Gif(e) => write!(f, "GIF decode refused the input: {e}"),
             Self::Png(e) => write!(f, "PNG decode refused the input: {e}"),
             Self::Jpeg(e) => write!(f, "JPEG decode refused the input: {e}"),
             Self::Resource(e) => write!(f, "decoded image layout is invalid: {e}"),
@@ -68,6 +70,7 @@ impl std::error::Error for ImageError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Png(error) => Some(error),
+            Self::Gif(error) => Some(error),
             Self::Jpeg(error) => Some(error),
             Self::Resource(error) => Some(error),
             Self::UnknownFormat | Self::PairedResource => None,
@@ -89,13 +92,13 @@ pub struct ImageMobject {
 }
 
 impl ImageMobject {
-    /// Decode PNG or JPEG bytes (sniffed by magic number) under the
+    /// Decode PNG, JPEG or GIF bytes (sniffed by magic number) under the
     /// default decode budgets.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ImageError> {
         Self::from_bytes_with_limits(bytes, &PngLimits::default(), &JpegLimits::default())
     }
 
-    /// Decode PNG or JPEG bytes (sniffed by magic number) under explicit
+    /// Decode PNG, JPEG or GIF bytes (sniffed by magic number) under explicit
     /// budgets — the one untrusted-input entry, so every front door refuses
     /// an unrecognized format with the same [`ImageError::UnknownFormat`].
     pub fn from_bytes_with_limits(
@@ -105,6 +108,16 @@ impl ImageMobject {
     ) -> Result<Self, ImageError> {
         if bytes.starts_with(PNG_MAGIC) {
             Self::from_png_with_limits(bytes, png_limits)
+        } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+            // Existing callers can set distinct PNG and JPEG pixel ceilings.
+            // Respect both when admitting a GIF through this generic entry.
+            let image = fmn_codec::decode_gif(
+                bytes,
+                64 * 1024 * 1024,
+                png_limits.max_pixels.min(jpeg_limits.max_pixels),
+            )
+            .map_err(ImageError::Gif)?;
+            Self::from_rgba8(image.width, image.height, image.rgba)
         } else if bytes.starts_with(JPEG_MAGIC) {
             Self::from_jpeg_with_limits(bytes, jpeg_limits)
         } else {
