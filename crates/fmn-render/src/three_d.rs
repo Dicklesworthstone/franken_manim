@@ -855,6 +855,30 @@ impl SurfaceMesh {
         })
     }
 
+    /// Apply a complete order validated by the retained surface owner before
+    /// pruning holes. The grid shape, vertices and their attributes stay intact.
+    pub(crate) fn apply_face_order(&mut self, order: &[u32]) -> Result<(), ThreeDError> {
+        let triangles = self.indices.as_chunks::<3>().0;
+        if triangles.len() != order.len() {
+            return Err(ThreeDError::ResolutionMismatch);
+        }
+        let mut indices = Vec::new();
+        indices
+            .try_reserve_exact(self.indices.len())
+            .map_err(|_| ThreeDError::AllocationFailed {
+                indices: self.indices.len() as u64,
+            })?;
+        for &face in order {
+            indices.extend_from_slice(
+                triangles
+                    .get(face as usize)
+                    .ok_or(ThreeDError::IndexOutOfBounds)?,
+            );
+        }
+        self.indices = indices;
+        Ok(())
+    }
+
     /// Remove triangles without changing their order, vertex records or UV
     /// parameterization. This operates after the ordinary mesh admission, so
     /// sparse grids retain the same dimension and index-capacity checks.

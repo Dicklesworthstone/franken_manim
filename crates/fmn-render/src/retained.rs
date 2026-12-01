@@ -1095,6 +1095,7 @@ struct CameraSceneEntry {
     volatile: bool,
     storage: StorageIdentity,
     record_revision: u64,
+    face_order: Option<Arc<[u32]>>,
     records: usize,
     primitive: RenderPrimitive,
     placement_revision: u64,
@@ -1108,6 +1109,14 @@ impl CameraSceneEntry {
         !self.volatile
             && self.storage.matches(&entry.buffer)
             && self.record_revision == entry.buffer.revision()
+            && match (
+                self.face_order.as_deref(),
+                entry.buffer.surface_face_order_for(entry.render_primitive()),
+            ) {
+                (Some(cached), Some(current)) => std::ptr::eq(cached, current),
+                (None, None) => true,
+                _ => false,
+            }
             && self.records == entry.buffer.len()
             && self.primitive == entry.render_primitive()
             && self.placement_revision == entry.placement_revision()
@@ -1177,6 +1186,7 @@ fn camera_scene_entries(
             volatile,
             storage: entry.buffer.storage_identity(),
             record_revision: entry.buffer.revision(),
+            face_order: entry.buffer.shared_surface_face_order(entry.render_primitive()),
             records: entry.buffer.len(),
             primitive: entry.render_primitive(),
             placement_revision: entry.placement_revision(),
@@ -1620,6 +1630,10 @@ fn surface_mesh(
                 .map_err(RetainedFrameRendererError::ThreeD)?
         }
     };
+    if let Some(order) = entry.buffer.surface_face_order_for(entry.render_primitive()) {
+        mesh.apply_face_order(order)
+            .map_err(RetainedFrameRendererError::ThreeD)?;
+    }
     if let Some(validity) = validity {
         mesh.retain_triangles(|triangle| {
             triangle
