@@ -11,6 +11,7 @@
 //! | Statement | Support |
 //! |---|---|
 //! | `v x y z [w]` | yes; the homogeneous `w` is accepted and ignored |
+//! | `v x y z r g b` | per-vertex straight sRGB in 0..=1, used by the model importers |
 //! | `vn i j k` | yes; stored raw, normalized at mobject conversion |
 //! | `vt u [v [w]]` | yes; `v` defaults to 0, `w` ignored |
 //! | `f c₁ c₂ …` | yes; corner forms `v`, `v/vt`, `v//vn`, `v/vt/vn`; 1-based and negative (relative) indices; planar simple convex/concave polygons |
@@ -201,6 +202,14 @@ impl std::fmt::Display for ObjError {
             }
             Self::BadFloat {
                 line,
+                statement: "v RGB",
+                token,
+            } => write!(
+                f,
+                "line {line}: vertex color {token:?} must be a finite channel in 0..=1"
+            ),
+            Self::BadFloat {
+                line,
                 statement,
                 token,
             } => write!(
@@ -316,8 +325,40 @@ pub struct ObjMesh {
     pub triangles: Vec<[ObjCorner; 3]>,
 }
 
-/// A source face's one-based line and its emitted triangle interval.
-type ObjFaceRange = (usize, Range<usize>);
+/// Optional color sidecar for model construction. Geometry-only callers keep the
+/// original ObjMesh representation. Uncolored meshes allocate no color storage.
+#[derive(Debug, Default, Clone, PartialEq)]
+pub(crate) struct ObjVertexColors(Vec<Option<[f32; 3]>>);
+
+impl ObjVertexColors {
+    fn set(&mut self, index: usize, rgb: Vec3, line: usize) -> Result<(), ObjError> {
+        let count = index + 1;
+        self.0
+            .try_reserve(count - self.0.len())
+            .map_err(|_| ObjError::AllocationFailed {
+                line,
+                resource: "vertex color",
+                requested: count,
+            })?;
+        self.0.resize(count, None);
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            self.0[index] = Some(rgb.map(|channel| channel as f32));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn color(&self, index: usize, fallback: Srgb) -> Srgb {
+        match self.0.get(index).copied().flatten() {
+            Some([r, g, b]) => Srgb {
+                r: f64::from(r),
+                g: f64::from(g),
+                b: f64::from(b),
+            },
+            None => fallback,
+        }
+    }
+}
 
 impl ObjMesh {
     /// Parse OBJ bytes under the default budgets.
@@ -327,25 +368,15 @@ impl ObjMesh {
 
     /// Parse OBJ bytes under explicit budgets (the untrusted-input path).
     pub fn parse_with_limits(bytes: &[u8], limits: &ObjLimits) -> Result<Self, ObjError> {
-        Self::parse_with_face_sink(bytes, limits, |_, _| {})
+        Self::parse_with_face_sink(bytes, limits, None, |_, _| {})
     }
 
-    /// Material bindings consume the geometry parser's actual face intervals,
-    /// never a second guess at how many triangles a source polygon emitted.
-    pub(crate) fn parse_with_face_ranges(
+    /// Model assembly consumes the parser's actual vertex ordinals and face
+    /// intervals, preserving negative indices, seams and polygon triangulation.
+    pub(crate) fn parse_with_face_sink(
         bytes: &[u8],
         limits: &ObjLimits,
-    ) -> Result<(Self, Vec<ObjFaceRange>), ObjError> {
-        let mut faces = Vec::new();
-        let mesh = Self::parse_with_face_sink(bytes, limits, |line, triangles| {
-            faces.push((line, triangles));
-        })?;
-        Ok((mesh, faces))
-    }
-
-    fn parse_with_face_sink(
-        bytes: &[u8],
-        limits: &ObjLimits,
+        mut colors: Option<&mut ObjVertexColors>,
         mut on_face: impl FnMut(usize, Range<usize>),
     ) -> Result<Self, ObjError> {
         let text = std::str::from_utf8(bytes).map_err(|e| ObjError::NotUtf8 {
@@ -371,7 +402,8 @@ impl ObjMesh {
             // optional coordinates never require collecting an unbounded line.
             let args: Vec<&str> = match statement {
                 "f" => tokens.take(MAX_EARCLIP_VERTICES + 1).collect(),
-                "v" | "vn" => tokens.take(3).collect(),
+                "v" => tokens.take(7).collect(),
+                "vn" => tokens.take(3).collect(),
                 "vt" => tokens.take(2).collect(),
                 "s" => tokens.take(2).collect(),
                 _ => Vec::new(),
@@ -385,6 +417,23 @@ impl ObjMesh {
                         });
                     }
                     let xyz = parse_floats(&args, line, "v")?;
+                    // Exactly six values identify the common XYZRGB extension.
+                    // A fourth coordinate alone remains the legacy homogeneous w.
+                    if args.len() == 6 {
+                        let rgb = parse_floats(&args[3..], line, "v RGB")?;
+                        for (channel, token) in rgb.iter().zip(&args[3..]) {
+                            if !(0.0..=1.0).contains(channel) {
+                                return Err(ObjError::BadFloat {
+                                    line,
+                                    statement: "v RGB",
+                                    token: (*token).to_owned(),
+                                });
+                            }
+                        }
+                        if let Some(colors) = colors.as_deref_mut() {
+                            colors.set(mesh.vertices.len(), rgb, line)?;
+                        }
+                    }
                     mesh.vertices.push(xyz);
                 }
                 "vn" => {
@@ -1012,6 +1061,7 @@ impl ObjPlacement {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ThreeDModel {
     mesh: ObjMesh,
+    vertex_colors: ObjVertexColors,
     height: f64,
     color: Srgb,
     opacity: f64,
@@ -1021,17 +1071,20 @@ pub struct ThreeDModel {
 }
 
 impl ThreeDModel {
-    /// Parse an OBJ model (Reference `ThreeDModel(obj_file)`): Surface-grey,
-    /// `height = 3`, shaded `(0.3, 0.2, 0.4)`, depth-tested, centered.
+    /// Parse a centered, depth-tested OBJ model at height 3 with shading
+    /// `(0.3, 0.2, 0.4)`. Uncolored vertices use the Surface-grey default.
     pub fn from_obj(bytes: &[u8]) -> Result<Self, ObjError> {
         Self::from_obj_with_limits(bytes, &ObjLimits::default())
     }
 
     /// Parse under explicit budgets (the untrusted-input path).
     pub fn from_obj_with_limits(bytes: &[u8], limits: &ObjLimits) -> Result<Self, ObjError> {
-        let mesh = ObjMesh::parse_with_limits(bytes, limits)?;
+        let mut vertex_colors = ObjVertexColors::default();
+        let mesh =
+            ObjMesh::parse_with_face_sink(bytes, limits, Some(&mut vertex_colors), |_, _| {})?;
         Ok(Self {
             mesh,
+            vertex_colors,
             height: DEFAULT_MODEL_HEIGHT,
             color: GREY,
             opacity: 1.0,
@@ -1048,10 +1101,11 @@ impl ThreeDModel {
         self
     }
 
-    /// The flat color (`color=`; Surface's GREY default).
+    /// Override every vertex with one flat color and opacity.
     #[must_use]
     pub fn with_color(mut self, color: Srgb, opacity: f64) -> Self {
         self.color = color;
+        self.vertex_colors = ObjVertexColors::default();
         self.opacity = opacity;
         self
     }
@@ -1100,7 +1154,6 @@ impl From<ThreeDModel> for Mobject {
         // count is far below any sizing ceiling.
         let mut buffer = RecordBuffer::new(schema, model.mesh.triangles.len() * 3)
             .expect("obj-model record sizing bounded by the loaded mesh");
-        let rgba = [model.color.r, model.color.g, model.color.b, model.opacity];
         for (triangle, corners) in model.mesh.triangles.iter().enumerate() {
             let normals = model.mesh.triangle_normals(triangle);
             for (k, corner) in corners.iter().enumerate() {
@@ -1130,15 +1183,16 @@ impl From<ThreeDModel> for Mobject {
                         d_normal_point[2] as f32,
                     ],
                 );
+                let color = model.vertex_colors.color(corner.vertex, model.color);
                 #[allow(clippy::cast_possible_truncation)]
                 buffer.write(
                     record,
                     "rgba",
                     &[
-                        rgba[0] as f32,
-                        rgba[1] as f32,
-                        rgba[2] as f32,
-                        rgba[3] as f32,
+                        color.r as f32,
+                        color.g as f32,
+                        color.b as f32,
+                        model.opacity as f32,
                     ],
                 );
             }

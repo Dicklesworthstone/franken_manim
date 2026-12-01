@@ -14,7 +14,7 @@ use fmn_mobject::record::{RecordBuffer, RecordSchema};
 use fmn_mobject::uniforms::Uniforms;
 use fmn_mobject::{ImageResource, ImageSampler, ImageWrap, Mobject, RenderPrimitive};
 
-use super::obj_model::{MODEL_SHADING, ObjLimits, ObjMesh};
+use super::obj_model::{MODEL_SHADING, ObjLimits, ObjMesh, ObjVertexColors};
 
 /// Import admission limits, applied before geometry or material allocation.
 #[derive(Debug, Clone, Copy)]
@@ -135,6 +135,7 @@ pub struct ObjMaterialRun {
 #[derive(Debug, Clone)]
 pub struct ObjDocument {
     mesh: ObjMesh,
+    vertex_colors: ObjVertexColors,
     libraries: Vec<String>,
     runs: Vec<ObjMaterialRun>,
 }
@@ -148,8 +149,15 @@ impl ObjDocument {
     /// Parse using explicit host admission limits.
     pub fn parse_with_limits(bytes: &[u8], limits: &ObjAssetLimits) -> Result<Self, ObjAssetError> {
         let source = text(bytes, limits)?;
-        let (mesh, faces) = ObjMesh::parse_with_face_ranges(bytes, &limits.geometry)
-            .map_err(|cause| error(0, cause.to_string()))?;
+        let mut vertex_colors = ObjVertexColors::default();
+        let mut faces = Vec::new();
+        let mesh = ObjMesh::parse_with_face_sink(
+            bytes,
+            &limits.geometry,
+            Some(&mut vertex_colors),
+            |line, triangles| faces.push((line, triangles)),
+        )
+        .map_err(|cause| error(0, cause.to_string()))?;
         let mut faces = faces.into_iter();
         let mut libraries = Vec::new();
         let mut runs: Vec<ObjMaterialRun> = Vec::new();
@@ -211,6 +219,7 @@ impl ObjDocument {
         }
         Ok(Self {
             mesh,
+            vertex_colors,
             libraries,
             runs,
         })
@@ -247,7 +256,8 @@ impl ObjDocument {
     ///
     /// `materials` supplies appearance descriptions; `images` supplies decoded
     /// map_Kd/map_Ka resources by material name. A declared map is mandatory and
-    /// every textured face must have UVs. Plain runs use Kd/d; mapped runs use
+    /// every textured face must have UVs. Plain runs use authored vertex RGB or
+    /// the material diffuse color, with material opacity. Mapped runs use
     /// the image/d with the existing Reference lighting (not an MTL PBR shader).
     /// All children share one model normalization, never one per material.
     pub fn to_mobject(
@@ -343,6 +353,7 @@ impl ObjDocument {
                         buffer.write(record, "im_coords", &options.image_coords(uv)?);
                         buffer.write(record, "opacity", &narrow([opacity])?);
                     } else {
+                        let color = self.vertex_colors.color(corner.vertex, color);
                         buffer.write(
                             record,
                             "rgba",

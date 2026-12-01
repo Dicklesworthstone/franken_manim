@@ -36,6 +36,75 @@ fn material() -> ObjMaterial {
 }
 
 #[test]
+fn vertex_rgb_follows_position_indices_across_material_runs_and_recoloring() {
+    let source = b"v 0 0 0 1 0 0\nv 1 0 0 0 1 0\nv 0 1 0 0 0 1\nv 1 1 0 1\n\
+        f -4 -3 -2\nusemtl tint\nf 3 2 4\n";
+    let imported = fmn_library::ThreeDModel::from_obj(source).unwrap();
+    let plain: Mobject = imported.clone().into();
+    let rgb = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]];
+    for (i, color) in rgb.iter().enumerate() {
+        assert_eq!(
+            plain.buffer.read(i, "rgba").unwrap(),
+            [color[0], color[1], color[2], 1.]
+        );
+    }
+    let grey = fmn_core::constants::GREY;
+    assert_eq!(
+        plain.buffer.read(5, "rgba").unwrap(),
+        [grey.r as f32, grey.g as f32, grey.b as f32, 1.]
+    );
+
+    let tint = material();
+    let recolored: Mobject = imported.with_color(tint.diffuse, tint.opacity).into();
+    let flat = [0.2, 0.5, 0.7, 0.6];
+    assert!((0..6).all(|i| recolored.buffer.read(i, "rgba").unwrap() == flat));
+
+    let document = ObjDocument::parse(source).unwrap();
+    let group = document
+        .to_mobject(
+            3.,
+            &BTreeMap::from([("tint".into(), tint)]),
+            &BTreeMap::new(),
+        )
+        .unwrap();
+    let [first, second] = group.submobjects.as_slice() else {
+        panic!("expected two material runs")
+    };
+    for i in 0..3 {
+        assert_eq!(first.buffer.read(i, "rgba"), plain.buffer.read(i, "rgba"));
+        assert_eq!(
+            second.buffer.read(i, "point"),
+            plain.buffer.read(i + 3, "point")
+        );
+    }
+    assert_eq!(second.buffer.read(0, "rgba").unwrap(), [0., 0., 1., 0.6]);
+    assert_eq!(second.buffer.read(1, "rgba").unwrap(), [0., 1., 0., 0.6]);
+    assert_eq!(second.buffer.read(2, "rgba").unwrap(), flat);
+}
+
+#[test]
+fn invalid_normalized_vertex_colors_report_the_source_line() {
+    for bad in ["NaN", "inf", "2", "-0.01", "cyan"] {
+        let source = format!("v 0 0 0\nv 1 0 0 0 {bad} 1\nv 0 1 0\nf 1 2 3\n");
+        let error = fmn_library::ThreeDModel::from_obj(source.as_bytes()).unwrap_err();
+        assert!(matches!(
+            error,
+            fmn_library::ObjError::BadFloat {
+                line: 2,
+                statement: "v RGB",
+                ..
+            }
+        ));
+        assert!(
+            ObjDocument::parse(source.as_bytes())
+                .unwrap_err()
+                .to_string()
+                .contains(&error.to_string())
+        );
+    }
+}
+
+#[test]
 fn geometry_authority_and_contiguous_painter_order_are_preserved() {
     let source = format!(
         "mtllib one.mtl two.mtl\n{GEOMETRY}usemtl A\nf 1/1/1 2/2/1 3/3/1\nusemtl B\nf 2/1 4/2 3/3\nusemtl A\nf -4/-4 -3/-3 -2/-2\n"
@@ -793,6 +862,47 @@ fn render_model(stage: &Stage, threads: usize) -> Vec<u8> {
     let (camera, mut renderer) = map_camera_renderer(threads);
     renderer.render_with_camera(stage, &camera).unwrap();
     renderer.frame().plane(0).to_vec()
+}
+
+#[test]
+fn imported_vertex_colors_render_the_interpolated_triangle_through_both_loaders() {
+    let source = b"v -1 -1 0 1 0 0\nv 1 -1 0 0 1 0\nv 0 1 0 0 0 1\nf 1 2 3\n";
+    let mut oracle: Mobject =
+        fmn_library::ThreeDModel::from_obj(b"v -1 -1 0\nv 1 -1 0\nv 0 1 0\nf 1 2 3\n")
+            .unwrap()
+            .into();
+    for i in 0..3 {
+        let mut rgba = [0., 0., 0., 1.];
+        rgba[i] = 1.;
+        oracle.buffer.write(i, "rgba", &rgba);
+    }
+    let stage = |model| {
+        let mut stage = Stage::new();
+        let root = stage.add(model);
+        stage.add_to_scene(root).unwrap();
+        stage
+    };
+    let expected = render_model(&stage(oracle), 1);
+    // The retained framebuffer stores nonnegative linear RGBA as little-endian
+    // binary16. Their bit patterns preserve order, including the zero background.
+    for primary in 0..3 {
+        assert!(expected.chunks_exact(8).any(|pixel| {
+            let channels = [0, 2, 4].map(|i| u16::from_le_bytes([pixel[i], pixel[i + 1]]));
+            channels.iter().all(|&c| c != 0)
+                && (0..3).all(|i| i == primary || channels[primary] > channels[i])
+        }));
+    }
+    let simple: Mobject = fmn_library::ThreeDModel::from_obj(source).unwrap().into();
+    let document = ObjDocument::parse(source)
+        .unwrap()
+        .to_mobject(3., &BTreeMap::new(), &BTreeMap::new())
+        .unwrap();
+    for model in [simple, document] {
+        let actual = stage(model);
+        for threads in [1, 4] {
+            assert_eq!(render_model(&actual, threads), expected);
+        }
+    }
 }
 
 #[test]
