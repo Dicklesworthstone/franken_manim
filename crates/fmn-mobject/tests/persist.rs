@@ -439,6 +439,79 @@ fn image_content_digest_mismatch_is_a_typed_corruption_refusal() {
 }
 
 #[test]
+fn authored_triangle_permutations_round_trip_and_reject_corrupt_members() {
+    let order: [u32; 4] = [2, 0, 3, 1];
+    let identity: [u32; 4] = [0, 1, 2, 3];
+    for (primitive, rows) in [
+        (RenderPrimitive::SurfaceGrid { resolution: (3, 2) }, 6),
+        (RenderPrimitive::TriangleMesh, 12),
+    ] {
+        let buffer = RecordBuffer::new(RecordSchema::vmobject(), rows).unwrap();
+        let mut stage = Stage::new();
+        let root = stage.add(Mobject::group(vec![
+            Mobject::new(),
+            Mobject::from_buffer(buffer).with_render_primitive(primitive),
+        ]));
+        let member = stage.get(root).unwrap().submobjects()[1];
+        let legacy_snapshot = stage.snapshot_bytes().unwrap();
+        let legacy_checkpoint = stage.checkpoint_family(root).unwrap().to_bytes().unwrap();
+
+        stage.set_surface_face_order(member, &order).unwrap();
+        let snapshot = stage.snapshot_bytes().unwrap();
+        let checkpoint = stage.checkpoint_family(root).unwrap().to_bytes().unwrap();
+        let minor = |bytes: &[u8]| u16::from_le_bytes(bytes[10..12].try_into().unwrap());
+        assert_eq!((minor(&snapshot), minor(&checkpoint)), (13, 2));
+
+        stage.set_surface_face_order(member, &identity).unwrap();
+        assert_eq!(stage.snapshot_bytes().unwrap(), legacy_snapshot);
+        assert_eq!(
+            stage.checkpoint_family(root).unwrap().to_bytes().unwrap(),
+            legacy_checkpoint
+        );
+        let decoded = FamilyCheckpoint::from_bytes(&checkpoint, &stage).unwrap();
+        stage.restore_family_checkpoint(&decoded).unwrap();
+        assert_eq!(
+            stage.get(member).unwrap().buffer.surface_face_order(),
+            Some(order.as_slice())
+        );
+        assert_eq!(
+            stage.checkpoint_family(root).unwrap().to_bytes().unwrap(),
+            checkpoint
+        );
+
+        let mut fresh = Stage::new();
+        let decoded = Snapshot::from_bytes(&snapshot, &fresh).unwrap();
+        fresh.restore(&decoded.snapshot);
+        assert_eq!(fresh.snapshot_bytes().unwrap(), snapshot);
+
+        // The last member carries the order and occupies the tail of both
+        // documents. Re-seal each mutation to exercise the semantic reader.
+        for (slot, value) in [(0, 3u32), (3, u32::MAX), (4, 99)] {
+            let corrupt = |bytes: &[u8]| {
+                let mut bytes = bytes.to_vec();
+                let body = bytes.len() - 32;
+                let index = body - (slot + 1) * 4;
+                bytes[index..index + 4].copy_from_slice(&value.to_le_bytes());
+                let digest = sha256(&bytes[..body]);
+                bytes[body..].copy_from_slice(digest.as_bytes());
+                bytes
+            };
+            let invalid_snapshot = corrupt(&snapshot);
+            let invalid_checkpoint = corrupt(&checkpoint);
+            assert!(matches!(
+                Snapshot::from_bytes(&invalid_snapshot, &fresh),
+                Err(PersistError::Malformed(_))
+            ));
+            assert!(matches!(
+                FamilyCheckpoint::from_bytes(&invalid_checkpoint, &stage),
+                Err(PersistError::Malformed(_))
+            ));
+        }
+        assert_eq!(stage.snapshot_bytes().unwrap(), snapshot);
+    }
+}
+
+#[test]
 fn unknown_durable_render_primitive_is_a_typed_corruption_refusal() {
     let mut stage = Stage::new();
     stage.add(Mobject::new());

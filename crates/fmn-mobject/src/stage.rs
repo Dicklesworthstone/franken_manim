@@ -1558,6 +1558,7 @@ impl Stage {
             point_revision: entry.buffer.field_revision("point"),
         };
         entry.render_primitive = render_primitive;
+        entry.buffer.discard_incompatible_face_order(render_primitive);
         entry.image_revision = u64::from(image.is_some());
         entry.image = image;
         let mob = self.alloc(entry);
@@ -2522,7 +2523,9 @@ impl Stage {
                 )
             };
             let e1 = self.get_mut(a).expect("prechecked");
-            if !e1.buffer.set_data(&src) {
+            if e1.buffer.set_data(&src) {
+                e1.buffer.face_order.clone_from(&src.face_order);
+            } else {
                 // The only admitted schema change adds explicit surface holes.
                 // Existing exported views keep their old, unmasked generation.
                 e1.buffer = src;
@@ -2640,6 +2643,7 @@ impl Stage {
             point_revision: entry.buffer.field_revision("point"),
         };
         entry.render_primitive = render_primitive;
+        entry.buffer.discard_incompatible_face_order(render_primitive);
         entry.image_revision = u64::from(image.is_some());
         entry.image = image;
         entry.placement = Placement::IDENTITY;

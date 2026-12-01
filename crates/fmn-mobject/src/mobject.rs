@@ -73,6 +73,22 @@ impl RenderPrimitive {
         matches!(self, Self::TriangleMesh | Self::CameraSortedTriangleMesh)
     }
 
+    /// Number of canonical triangles before validity masking. Malformed topology,
+    /// non-surface primitives and unrepresentable face counts have no result.
+    #[must_use]
+    pub fn surface_face_count(self, records: usize) -> Option<usize> {
+        if let Some((nu, nv)) = self.surface_resolution() {
+            if nu.checked_mul(nv)? != records {
+                return None;
+            }
+            nu.saturating_sub(1)
+                .checked_mul(nv.saturating_sub(1))?
+                .checked_mul(2)
+        } else {
+            (self.is_triangle_mesh() && records.is_multiple_of(3)).then_some(records / 3)
+        }
+    }
+
     /// Replace a surface's grid dimensions while retaining its face-order policy.
     #[must_use]
     pub const fn with_surface_resolution(self, resolution: (usize, usize)) -> Option<Self> {

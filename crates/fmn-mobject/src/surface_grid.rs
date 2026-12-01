@@ -99,6 +99,7 @@ pub fn with_surface_validity(
     result.write_default_record(SURFACE_VALIDITY_FIELD, &[1.0]);
     result.write_range(SURFACE_VALIDITY_FIELD, 0, validity);
     result.lock_data(buffer.locked_keys());
+    result.face_order.clone_from(&buffer.face_order);
     Ok(result)
 }
 
@@ -502,6 +503,25 @@ pub fn prepare_surface_grid_alignment(
 }
 
 impl Stage {
+    /// Publish a complete permutation of the canonical face ordinals for a
+    /// surface grid or triangle mesh. All faces are numbered before masks are
+    /// applied. Vertex records and their live views retain their original order.
+    /// An explicit permutation replaces camera-following order; identity restores
+    /// the ordinary topology. Invalid requests leave the surface untouched.
+    pub fn set_surface_face_order(&mut self, mob: Mob, order: &[u32]) -> Result<(), StageError> {
+        let entry = self.get_mut(mob).ok_or(StageError::StaleHandle)?;
+        let primitive = match entry.render_primitive {
+            RenderPrimitive::CameraSortedSurfaceGrid { resolution } => {
+                RenderPrimitive::SurfaceGrid { resolution }
+            }
+            RenderPrimitive::CameraSortedTriangleMesh => RenderPrimitive::TriangleMesh,
+            primitive => primitive,
+        };
+        entry.buffer.set_surface_face_order(primitive, order)?;
+        entry.render_primitive = primitive;
+        Ok(())
+    }
+
     /// Enable or disable camera-following painter order for a live UV grid or triangle mesh.
     ///
     /// This changes only durable renderer metadata. Point records, live views,
@@ -538,6 +558,9 @@ impl Stage {
                 }
             }
         };
+        if enabled {
+            entry.buffer.face_order = None;
+        }
         Ok(())
     }
 
@@ -552,6 +575,7 @@ impl Stage {
         let entry = self.get_mut(mob).ok_or(StageError::StaleHandle)?;
         if resolution(entry)? != update.old_resolution
             || !entry.placement().same_bits(update.before_placement)
+            || entry.buffer.face_order != update.before.face_order
             || entry.buffer.schema() != update.before.schema()
             || entry
                 .buffer
@@ -566,7 +590,9 @@ impl Stage {
         }
         // An equal-size regrid edits in place, so live views stay attached;
         // a different size swaps in a fresh generation and detaches them.
-        if !entry.buffer.set_data(&update.buffer) {
+        if entry.buffer.set_data(&update.buffer) {
+            entry.buffer.face_order.clone_from(&update.buffer.face_order);
+        } else {
             if !compatible_surface_schemas(entry.buffer.schema(), update.buffer.schema()) {
                 return Err(StageError::SchemaMismatch);
             }

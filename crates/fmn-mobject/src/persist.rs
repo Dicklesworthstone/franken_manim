@@ -5,7 +5,7 @@
 //! self-goldens (§16.3).
 //!
 //! Format guarantees, exactly the §6.7 policy:
-//! - **Versioned schema ids** ([`SNAPSHOT_SCHEMA`] `FMNA/1` v1.12,
+//! - **Versioned schema ids** ([`SNAPSHOT_SCHEMA`] `FMNA/1` v1.13,
 //!   [`SCENE_STATE_SCHEMA`] `FMNA/2` v2.0; the self-golden suites hold `FMNS`):
 //!   additive-minor / breaking-major from day one — snapshots persist in
 //!   caches and repro bundles.
@@ -57,7 +57,7 @@ use crate::stage::{
 use crate::uniforms::{JointType, Uniforms};
 use crate::{ImageColorSpace, ImageResource, ImageSampler, ImageWrap, Placement, RenderPrimitive};
 
-/// The arena-snapshot document: magic `FMNA`, schema id 1, version 1.12.
+/// The arena-snapshot document: magic `FMNA`, schema id 1, version 1.13.
 ///
 /// Minor history: 1.1 appended the shape tag; 1.2 appended `z_index`; 1.3
 /// preserves the monotonic updater-id cursor, including identities removed
@@ -84,7 +84,12 @@ use crate::{ImageColorSpace, ImageResource, ImageSampler, ImageWrap, Placement, 
 /// previous 1.8/1.9/1.10 bytes when no entry carries padding provenance.
 /// **1.12 adds camera-sorted triangle meshes** with the same table layout as
 /// 1.11. Scenes without these meshes continue to use their previous version.
-pub const SNAPSHOT_SCHEMA: Schema = Schema::new(*b"FMNA", 1, 1, 12);
+/// **1.13 appends authored face permutations**, one count per live entry,
+/// followed by that many little-endian triangle ordinals. A zero count
+/// denotes authored record/grid order. Writers use previous versions when
+/// every entry has its default order or uses camera sorting.
+pub const SNAPSHOT_SCHEMA: Schema = Schema::new(*b"FMNA", 1, 1, 13);
+const SNAPSHOT_SCHEMA_WITH_SORTED_MESH: Schema = Schema::new(*b"FMNA", 1, 1, 12);
 const SNAPSHOT_SCHEMA_WITH_PADDING: Schema = Schema::new(*b"FMNA", 1, 1, 11);
 const SNAPSHOT_SCHEMA_WITH_SORTED_SURFACE: Schema = Schema::new(*b"FMNA", 1, 1, 10);
 const SNAPSHOT_SCHEMA_WITH_GLOW: Schema = Schema::new(*b"FMNA", 1, 1, 9);
@@ -97,7 +102,7 @@ const SNAPSHOT_SCHEMA_WITHOUT_GLOW: Schema = Schema::new(*b"FMNA", 1, 1, 8);
 /// [`SNAPSHOT_SCHEMA`] document as its final field.
 pub const SCENE_STATE_SCHEMA: Schema = Schema::new(*b"FMNA", 2, 2, 0);
 
-/// A content-only family checkpoint: magic `FMNA`, schema id 3, version 1.1.
+/// A content-only family checkpoint: magic `FMNA`, schema id 3, version 1.2.
 ///
 /// Members occur once in depth-first family order, beginning with the root.
 /// Each carries its original `(slot, generation)`, records, placement, child
@@ -106,7 +111,9 @@ pub const SCENE_STATE_SCHEMA: Schema = Schema::new(*b"FMNA", 2, 2, 0);
 /// attributes, pins, parent lists, or target/saved-state links are encoded.
 /// Decoding requires every member to exist in the restored target Stage; it
 /// never allocates mobjects or resurrects a deleted identity.
-pub const FAMILY_CHECKPOINT_SCHEMA: Schema = Schema::new(*b"FMNA", 3, 1, 1);
+/// Minor 1.2 appends the same face-order table in checkpoint member order.
+pub const FAMILY_CHECKPOINT_SCHEMA: Schema = Schema::new(*b"FMNA", 3, 1, 2);
+const FAMILY_CHECKPOINT_WITH_SORTED_MESH: Schema = Schema::new(*b"FMNA", 3, 1, 1);
 const FAMILY_CHECKPOINT_WITHOUT_SORTED_MESH: Schema = Schema::new(*b"FMNA", 3, 1, 0);
 
 /// Errors from snapshot decode.
@@ -468,6 +475,54 @@ fn get_render_primitive(
         }),
         _ => Err(PersistError::Malformed("unknown render primitive")),
     }
+}
+
+fn put_face_order(
+    w: &mut Writer,
+    primitive: RenderPrimitive,
+    buffer: &RecordBuffer,
+) -> Result<(), SerialError> {
+    let faces = buffer.surface_face_order_for(primitive).unwrap_or_default();
+    w.put_u32(count_u32(faces.len())?);
+    for &face in faces {
+        w.put_u32(face);
+    }
+    Ok(())
+}
+
+fn get_face_order(
+    r: &mut Reader<'_>,
+    budget: &mut DecodeBudget,
+    primitive: RenderPrimitive,
+    buffer: &mut RecordBuffer,
+) -> Result<(), PersistError> {
+    let count = r.get_u32()? as usize;
+    if count == 0 {
+        return Ok(());
+    }
+    if !matches!(
+        primitive,
+        RenderPrimitive::SurfaceGrid { .. } | RenderPrimitive::TriangleMesh
+    ) || primitive.surface_face_count(buffer.len()) != Some(count)
+    {
+        return Err(PersistError::Malformed("face order disagrees with topology"));
+    }
+    // Staged u32 ordinals, the retained Arc<[u32]>, and the validator's
+    // bitmap are all live during installation.
+    preflight_count(r, budget, count, 4, 4 + 4 + 1, "surface face order")?;
+    budget.charge(2 * std::mem::size_of::<usize>(), "surface face order")?;
+    let mut faces = Vec::new();
+    budget.reserve(&mut faces, count, "surface face order")?;
+    for _ in 0..count {
+        faces.push(r.get_u32()?);
+    }
+    buffer
+        .set_surface_face_order(primitive, &faces)
+        .map_err(|_| PersistError::Malformed("invalid surface face permutation"))?;
+    if buffer.surface_face_order().is_none() {
+        return Err(PersistError::Malformed("redundant identity face permutation"));
+    }
+    Ok(())
 }
 
 fn put_image_resource(w: &mut Writer, image: &ImageResource) {
@@ -1222,7 +1277,12 @@ impl Snapshot {
                 .as_ref()
                 .is_some_and(|entry| entry.padding_source.is_some())
         });
-        let has_padding_table = has_padding_sources || has_sorted_mesh;
+        let has_face_order = self.slots.iter().any(|(_, entry)| {
+            entry.as_ref().is_some_and(|entry| {
+                entry.buffer.surface_face_order_for(entry.render_primitive).is_some()
+            })
+        });
+        let has_padding_table = has_padding_sources || has_sorted_mesh || has_face_order;
         let has_glow_table = has_padding_table
             || has_sorted_surface
             || self.slots.iter().any(|(_, entry)| {
@@ -1231,8 +1291,10 @@ impl Snapshot {
                         || entry.render_primitive == RenderPrimitive::DotCloud
                 })
             });
-        let schema = if has_sorted_mesh {
+        let schema = if has_face_order {
             SNAPSHOT_SCHEMA
+        } else if has_sorted_mesh {
+            SNAPSHOT_SCHEMA_WITH_SORTED_MESH
         } else if has_padding_sources {
             SNAPSHOT_SCHEMA_WITH_PADDING
         } else if has_sorted_surface {
@@ -1355,6 +1417,13 @@ impl Snapshot {
                 w.put_bool(entry.is_some());
                 if let Some(entry) = entry {
                     put_mob_opt(&mut w, entry.padding_source);
+                }
+            }
+        }
+        if has_face_order {
+            for (_, entry) in &self.slots {
+                if let Some(entry) = entry {
+                    put_face_order(&mut w, entry.render_primitive, &entry.buffer)?;
                 }
             }
         }
@@ -1763,6 +1832,13 @@ impl Snapshot {
                 }
             }
         }
+        if r.version().1 >= 13 {
+            for (_, entry) in &mut slots {
+                if let Some(entry) = entry {
+                    get_face_order(&mut r, &mut budget, entry.render_primitive, &mut entry.buffer)?;
+                }
+            }
+        }
         r.finish()?;
         let snapshot = Snapshot {
             stage_id,
@@ -2065,19 +2141,28 @@ impl FamilyCheckpoint {
             max_total: limits.max_total.min(Limits::DEFAULT.max_total),
             max_field: limits.max_field.min(Limits::DEFAULT.max_field),
         };
-        let schema =
-            if self.entries.iter().any(|(_, entry)| {
-                entry.render_primitive == RenderPrimitive::CameraSortedTriangleMesh
-            }) {
-                FAMILY_CHECKPOINT_SCHEMA
-            } else {
-                FAMILY_CHECKPOINT_WITHOUT_SORTED_MESH
-            };
+        let has_face_order = self.entries.iter().any(|(_, entry)| {
+            entry.buffer.surface_face_order_for(entry.render_primitive).is_some()
+        });
+        let schema = if has_face_order {
+            FAMILY_CHECKPOINT_SCHEMA
+        } else if self.entries.iter().any(|(_, entry)| {
+            entry.render_primitive == RenderPrimitive::CameraSortedTriangleMesh
+        }) {
+            FAMILY_CHECKPOINT_WITH_SORTED_MESH
+        } else {
+            FAMILY_CHECKPOINT_WITHOUT_SORTED_MESH
+        };
         let mut writer = Writer::with_limits(schema, limits);
         writer.put_u32(count_u32(self.entries.len())?);
         for (member, entry) in &self.entries {
             put_mob(&mut writer, *member);
             put_checkpoint_entry(&mut writer, entry)?;
+        }
+        if has_face_order {
+            for (_, entry) in &self.entries {
+                put_face_order(&mut writer, entry.render_primitive, &entry.buffer)?;
+            }
         }
         writer.finish()
     }
@@ -2154,6 +2239,11 @@ impl FamilyCheckpoint {
                 member,
                 get_checkpoint_entry(&mut reader, stage, &mut budget)?,
             ));
+        }
+        if reader.version().1 >= 2 {
+            for (_, entry) in &mut entries {
+                get_face_order(&mut reader, &mut budget, entry.render_primitive, &mut entry.buffer)?;
+            }
         }
         reader.finish()?;
         let checkpoint = Self { entries };

@@ -377,6 +377,9 @@ pub struct RecordBuffer {
     /// zero adopts wholesale (`resize_points`, mobject.py). Schema-generic:
     /// exactly one stride of lanes, never counted by [`Self::len`].
     defaults: Option<Arc<Vec<f32>>>,
+    /// Optional permutation of the topology's canonical face ordinals. This is
+    /// independent of the NumPy record layout and shared by immutable captures.
+    pub(crate) face_order: Option<(crate::RenderPrimitive, Arc<[u32]>)>,
     /// `locked_data_keys` (field indices): the copy-elision markers the
     /// animation engine consults (`lock_matching_data` skips these in
     /// `interpolate`, fm-cye). State only — locking never gates access.
@@ -398,8 +401,89 @@ impl RecordBuffer {
             storage: Storage::new(vec![0.0; lanes].into_boxed_slice(), n_fields),
             len,
             defaults: None,
+            face_order: None,
             locked: empty_locked_set(),
         })
+    }
+
+    /// Published canonical face ordinals in painter order, before hole masking.
+    #[must_use]
+    pub fn surface_face_order(&self) -> Option<&[u32]> {
+        self.face_order.as_ref().map(|(_, faces)| faces.as_ref())
+    }
+
+    /// The order is meaningful only for the topology that published it. This
+    /// also covers applications that replace a live entry's buffer directly.
+    #[must_use]
+    pub fn surface_face_order_for(&self, primitive: crate::RenderPrimitive) -> Option<&[u32]> {
+        self.face_order
+            .as_ref()
+            .filter(|(source, _)| *source == primitive)
+            .map(|(_, faces)| faces.as_ref())
+    }
+
+    pub(crate) fn discard_incompatible_face_order(&mut self, primitive: crate::RenderPrimitive) {
+        if self
+            .face_order
+            .as_ref()
+            .is_some_and(|(source, _)| *source != primitive)
+        {
+            self.face_order = None;
+        }
+    }
+
+    /// Cheap immutable ownership for a retained renderer's cache identity.
+    #[must_use]
+    pub fn shared_surface_face_order(
+        &self,
+        primitive: crate::RenderPrimitive,
+    ) -> Option<Arc<[u32]>> {
+        self.face_order
+            .as_ref()
+            .filter(|(source, _)| *source == primitive)
+            .map(|(_, faces)| Arc::clone(faces))
+    }
+
+    pub(crate) fn set_surface_face_order(
+        &mut self,
+        primitive: crate::RenderPrimitive,
+        order: &[u32],
+    ) -> Result<(), crate::StageError> {
+        use crate::{RenderPrimitive, StageError};
+        if !matches!(
+            primitive,
+            RenderPrimitive::SurfaceGrid { .. } | RenderPrimitive::TriangleMesh
+        ) || primitive.surface_face_count(self.len) != Some(order.len())
+        {
+            return Err(StageError::SurfaceGrid(
+                "face permutation must match the surface topology",
+            ));
+        }
+        if order
+            .iter()
+            .enumerate()
+            .all(|(i, &face)| i == face as usize)
+        {
+            self.face_order = None;
+            return Ok(());
+        }
+        if self.surface_face_order_for(primitive) == Some(order) {
+            return Ok(());
+        }
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(order.len())
+            .map_err(|_| StageError::SurfaceGrid("face permutation allocation failed"))?;
+        seen.resize(order.len(), false);
+        for &face in order {
+            let slot = seen
+                .get_mut(face as usize)
+                .ok_or(StageError::SurfaceGrid("face ordinal is out of bounds"))?;
+            if std::mem::replace(slot, true) {
+                return Err(StageError::SurfaceGrid("face ordinal occurs twice"));
+            }
+        }
+        self.face_order = Some((primitive, Arc::from(order)));
+        Ok(())
     }
 
     /// Number of records.
@@ -929,6 +1013,9 @@ impl RecordBuffer {
             cells[..keep].copy_from_slice(&old[..keep]);
         }
         self.swap_in(cells);
+        if self.len != new_len {
+            self.face_order = None;
+        }
         self.len = new_len;
         Ok(())
     }
@@ -983,6 +1070,9 @@ impl RecordBuffer {
             }
         }
         self.swap_in(cells);
+        if self.len != new_len {
+            self.face_order = None;
+        }
         self.len = new_len;
         Ok(())
     }
@@ -1014,6 +1104,9 @@ impl RecordBuffer {
             }
         }
         self.swap_in(cells);
+        if self.len != new_len {
+            self.face_order = None;
+        }
         self.len = new_len;
         Ok(())
     }
@@ -1097,6 +1190,7 @@ impl RecordBuffer {
                 storage: self.storage.clone_for_snapshot(),
                 len: self.len,
                 defaults: self.defaults.clone(),
+                face_order: self.face_order.clone(),
                 locked: self.locked.clone(),
             }
         } else {
@@ -1105,6 +1199,7 @@ impl RecordBuffer {
                 storage: Arc::clone(&self.storage),
                 len: self.len,
                 defaults: self.defaults.clone(),
+                face_order: self.face_order.clone(),
                 locked: self.locked.clone(),
             }
         }
@@ -1118,6 +1213,7 @@ impl RecordBuffer {
             storage: self.storage.clone_with_revisions(),
             len: self.len,
             defaults: self.defaults.clone(),
+            face_order: self.face_order.clone(),
             locked: self.locked.clone(),
         }
     }
@@ -1164,6 +1260,9 @@ impl RecordBuffer {
         }
         let cells = other.storage.copy_cells().into_vec();
         self.swap_in(cells);
+        if self.len != other.len {
+            self.face_order = None;
+        }
         self.len = other.len;
         true
     }
