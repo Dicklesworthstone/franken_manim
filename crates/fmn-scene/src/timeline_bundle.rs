@@ -243,6 +243,25 @@ impl std::error::Error for BundleReadError {
     }
 }
 
+/// Consecutive byte-identical recorded captures share one value. The plan
+/// still supplies every output frame's clock and camera.
+#[derive(Debug)]
+struct RecordedRun<T> {
+    first: usize,
+    value: T,
+}
+
+fn recorded_run<T>(runs: &[RecordedRun<T>], frame: usize) -> Option<&RecordedRun<T>> {
+    // Fully changing recordings retain direct indexing up to their first hold.
+    if let Some(run) = runs.get(frame)
+        && run.first == frame
+    {
+        return Some(run);
+    }
+    let end = runs.partition_point(|run| run.first <= frame);
+    runs.get(end.checked_sub(1)?)
+}
+
 /// One decoded segment entry.
 enum SegmentData {
     Pure {
@@ -252,7 +271,7 @@ enum SegmentData {
         rate: RateFunc,
     },
     Stateful {
-        frames: Vec<Snapshot>,
+        runs: Vec<RecordedRun<Snapshot>>,
     },
     Compact(compact::CompactFrames),
 }
@@ -426,22 +445,28 @@ impl TimelineBundle {
                             "stateful frame table exceeds payload",
                         ));
                     }
-                    let mut frames = Vec::new();
-                    frames.try_reserve_exact(decoded_frame_count).map_err(|_| {
-                        BundleReadError::AllocationFailed {
-                            context: "stateful frame table",
-                            requested: decoded_frame_count,
-                        }
-                    })?;
-                    for _ in 0..decoded_frame_count {
+                    let mut runs = Vec::new();
+                    let mut previous = None;
+                    for frame in 0..decoded_frame_count {
                         let bytes = reader.get_bytes().map_err(BundleReadError::Malformed)?;
-                        frames.push(
-                            Snapshot::from_bytes(bytes, &binding)
-                                .map_err(BundleReadError::Snapshot)?
-                                .snapshot,
-                        );
+                        if previous == Some(bytes) {
+                            continue;
+                        }
+                        let snapshot = Snapshot::from_bytes(bytes, &binding)
+                            .map_err(BundleReadError::Snapshot)?
+                            .snapshot;
+                        runs.try_reserve(1)
+                            .map_err(|_| BundleReadError::AllocationFailed {
+                                context: "stateful frame runs",
+                                requested: runs.len() + 1,
+                            })?;
+                        runs.push(RecordedRun {
+                            first: frame,
+                            value: snapshot,
+                        });
+                        previous = Some(bytes);
                     }
-                    SegmentData::Stateful { frames }
+                    SegmentData::Stateful { runs }
                 }
                 2 if reader.version().1 == 3 => {
                     let expected = u32::try_from(planned.n_frames)
@@ -571,7 +596,9 @@ impl TimelineBundle {
                         SegmentData::Pure {
                             begin, end, path, ..
                         } => pure_requires_camera(begin, end, *path),
-                        SegmentData::Stateful { frames } => frames.iter().any(needs_camera),
+                        SegmentData::Stateful { runs } => {
+                            runs.iter().any(|run| needs_camera(&run.value))
+                        }
                         SegmentData::Compact(frames) => frames.requires_camera(),
                     }
             })
@@ -622,13 +649,12 @@ impl TimelineBundle {
                 let alpha = planned.sample_alpha(offset, fps);
                 interpolate_between(begin, end, bundle_sub_alpha(alpha, rate), *path)
             }
-            SegmentData::Stateful { frames } => {
-                let snapshot = frames
-                    .get(usize::try_from(offset - 1).unwrap_or(usize::MAX))
-                    .ok_or(BundleReadError::PlanInconsistent(
-                        "stateful segment shorter than the plan",
-                    ))?;
-                snapshot.materialize()
+            SegmentData::Stateful { runs } => {
+                let frame = usize::try_from(offset - 1).unwrap_or(usize::MAX);
+                let run = recorded_run(runs, frame).ok_or(BundleReadError::PlanInconsistent(
+                    "missing stateful frame run",
+                ))?;
+                run.value.materialize()
             }
             SegmentData::Compact(frames) => {
                 frames.materialize(usize::try_from(offset - 1).unwrap_or(usize::MAX))?
@@ -944,8 +970,12 @@ fn rooted_states_equal(left: &Stage, right: &Stage) -> bool {
                 || left.z_index(left_mob) != right.z_index(right_mob)
                 || left_entry.submobjects() != right_entry.submobjects()
                 || left_entry.render_primitive() != right_entry.render_primitive()
-                || left_entry.buffer.surface_face_order_for(left_entry.render_primitive())
-                    != right_entry.buffer.surface_face_order_for(right_entry.render_primitive())
+                || left_entry
+                    .buffer
+                    .surface_face_order_for(left_entry.render_primitive())
+                    != right_entry
+                        .buffer
+                        .surface_face_order_for(right_entry.render_primitive())
                 || left_entry.image_resource() != right_entry.image_resource()
                 || left.shape(left_mob) != right.shape(right_mob)
                 || left.primitive_hint(left_mob).is_some()
@@ -1367,8 +1397,10 @@ mod tests {
     fn pure_proof_compares_authored_triangle_order_with_identical_records() {
         let mut stage = Stage::new();
         let buffer = RecordBuffer::new(RecordSchema::vmobject(), 6).unwrap();
-        let mob = stage.add(Mobject::from_buffer(buffer)
-            .with_render_primitive(fmn_mobject::RenderPrimitive::TriangleMesh));
+        let mob = stage.add(
+            Mobject::from_buffer(buffer)
+                .with_render_primitive(fmn_mobject::RenderPrimitive::TriangleMesh),
+        );
         stage.add_to_scene(mob).unwrap();
         let before = stage.snapshot().materialize();
         stage.set_surface_face_order(mob, &[1, 0]).unwrap();

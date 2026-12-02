@@ -10,7 +10,8 @@ use std::sync::Arc;
 
 use super::compact::{CompactBlock, CompactFrames};
 use super::{
-    BundleReadError, BundleSegmentKind, DEFAULT_MAX_BUNDLE_BYTES, SegmentData, TimelineBundle,
+    BundleReadError, BundleSegmentKind, DEFAULT_MAX_BUNDLE_BYTES, RecordedRun, SegmentData,
+    TimelineBundle, recorded_run,
 };
 use fmn_anim::bundle::{bundle_sub_alpha, interpolate_between};
 use fmn_anim::timeline::{Label, TimelinePlan};
@@ -38,7 +39,7 @@ enum Source {
 #[derive(Debug)]
 enum Segment {
     Pure(Arc<Source>),
-    Recorded(Vec<Arc<Source>>),
+    Recorded(Vec<RecordedRun<Arc<Source>>>),
     Compact(CompactFrames),
 }
 
@@ -113,19 +114,22 @@ impl TimelineBundle {
                     path,
                     rate,
                 })),
-                SegmentData::Stateful { frames } => {
+                SegmentData::Stateful { runs } => {
                     let mut shared = Vec::new();
-                    shared.try_reserve_exact(frames.len()).map_err(|_| {
+                    shared.try_reserve_exact(runs.len()).map_err(|_| {
                         BundleReadError::AllocationFailed {
-                            context: "shared frame table",
-                            requested: frames.len(),
+                            context: "shared frame runs",
+                            requested: runs.len(),
                         }
                     })?;
-                    for frame in frames {
-                        shared.push(Arc::new(Source::Recorded(freeze(
-                            frame,
-                            &mut snapshot_bytes,
-                        )?)));
+                    for run in runs {
+                        shared.push(RecordedRun {
+                            first: run.first,
+                            value: Arc::new(Source::Recorded(freeze(
+                                run.value,
+                                &mut snapshot_bytes,
+                            )?)),
+                        });
                     }
                     Segment::Recorded(shared)
                 }
@@ -239,13 +243,13 @@ impl SharedTimelineBundle {
         let planned = &self.plan.segments()[segment];
         let source = match &self.segments[segment] {
             Segment::Pure(source) => Arc::clone(source),
-            Segment::Recorded(frames) => Arc::clone(
-                frames
-                    .get(usize::try_from(offset - 1).unwrap_or(usize::MAX))
-                    .ok_or(BundleReadError::PlanInconsistent(
-                        "shared frame table is shorter than its plan",
-                    ))?,
-            ),
+            Segment::Recorded(runs) => {
+                let frame = usize::try_from(offset - 1).unwrap_or(usize::MAX);
+                let run = recorded_run(runs, frame).ok_or(BundleReadError::PlanInconsistent(
+                    "missing shared frame run",
+                ))?;
+                Arc::clone(&run.value)
+            }
             Segment::Compact(frames) => {
                 let (block, frame) = frames
                     .frame(usize::try_from(offset - 1).unwrap_or(usize::MAX))
@@ -334,13 +338,14 @@ struct DecodedCompact {
 
 /// Worker-local endpoint cache. It contains ordinary non-Send snapshots and
 /// must be created, used and dropped on that worker. At most one pure endpoint
-/// pair or one compact recorded snapshot is retained. Repeated captures of a
-/// block's base reuse that decoded snapshot. Switching storage releases the
+/// pair or one recorded snapshot is retained. Repeated captures in a verbatim run
+/// or a compact block base reuse that decoded snapshot. Switching storage releases the
 /// previous decoded state.
 /// Cache identity affects work only, never the reconstruction law or pixels.
 #[derive(Default)]
 pub struct TimelineFrameCache {
     pure: Option<DecodedPure>,
+    recorded: Option<(Arc<[u8]>, Snapshot)>,
     compact: Option<DecodedCompact>,
     decoded_snapshots: u64,
 }
@@ -411,6 +416,7 @@ impl TimelineFrameCache {
                 let cached = self.pure.as_ref().ok_or(BundleReadError::PlanInconsistent(
                     "missing decoded endpoints",
                 ))?;
+                self.recorded = None;
                 self.compact = None;
                 // The authoritative schedule computes alpha before this job
                 // is shared, preserving its exact-frame or seconds law.
@@ -422,14 +428,26 @@ impl TimelineFrameCache {
                 )
             }
             Source::Recorded(bytes) => {
-                let binding = Stage::new();
-                let snapshot = Snapshot::from_bytes(bytes, &binding)
-                    .map_err(BundleReadError::Snapshot)?
-                    .snapshot;
+                if self
+                    .recorded
+                    .as_ref()
+                    .is_none_or(|(key, _)| !Arc::ptr_eq(key, bytes))
+                {
+                    let snapshot = Snapshot::from_bytes(bytes, &Stage::new())
+                        .map_err(BundleReadError::Snapshot)?
+                        .snapshot;
+                    self.recorded = Some((Arc::clone(bytes), snapshot));
+                    self.decoded_snapshots = self.decoded_snapshots.saturating_add(1);
+                }
                 self.pure = None;
                 self.compact = None;
-                self.decoded_snapshots = self.decoded_snapshots.saturating_add(1);
-                snapshot.materialize()
+                self.recorded
+                    .as_ref()
+                    .ok_or(BundleReadError::PlanInconsistent(
+                        "missing recorded snapshot",
+                    ))?
+                    .1
+                    .materialize()
             }
             Source::Compact { block, frame } => {
                 let frame =
@@ -454,6 +472,7 @@ impl TimelineFrameCache {
                     self.decoded_snapshots = self.decoded_snapshots.saturating_add(1);
                 }
                 self.pure = None;
+                self.recorded = None;
                 self.compact
                     .as_ref()
                     .ok_or(BundleReadError::PlanInconsistent(

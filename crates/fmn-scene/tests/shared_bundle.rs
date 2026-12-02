@@ -321,6 +321,58 @@ fn every_catalog_export_round_trips_through_eager_and_shared_readers() {
 }
 
 #[test]
+fn recorded_holds_share_storage_and_decodes_without_merging_frame_clocks() {
+    use fmn_hash::Writer;
+    use fmn_scene::timeline_bundle::{TIMELINE_BUNDLE_SCHEMA, bundle_engine_version};
+
+    let mut stage = Stage::new();
+    let moving = stage.add(Mobject::from_points(&[[1.0, 0.0, 0.0]]));
+    stage.add_to_scene(moving).unwrap();
+    let a = stage.snapshot_bytes().unwrap();
+    stage.shift(moving, [3.0, 0.0, 0.0]);
+    let b = stage.snapshot_bytes().unwrap();
+    let mut captures = vec![a.as_slice(); 128];
+    captures.extend([b.as_slice(); 4]);
+    captures.push(a.as_slice());
+
+    let encode = |frames: &[&[u8]]| {
+        let mut timeline = Timeline::new(8).unwrap();
+        timeline.wait_frames(frames.len() as u64).unwrap();
+        let mut writer = Writer::new(TIMELINE_BUNDLE_SCHEMA);
+        writer.put_str(&bundle_engine_version());
+        writer.put_u32(8);
+        writer.put_bytes(&timeline.compile().unwrap().to_bytes().unwrap());
+        writer.put_u32(1).put_u8(1).put_u32(frames.len() as u32);
+        for bytes in frames {
+            writer.put_bytes(bytes);
+        }
+        writer.finish().unwrap()
+    };
+    let bytes = encode(&captures);
+    let eager = TimelineBundle::from_bytes(&bytes).unwrap();
+    let shared = SharedTimelineBundle::from_bytes(&bytes).unwrap();
+    assert_eq!(shared.snapshot_bytes(), a.len() * 2 + b.len());
+    let mut cache = TimelineFrameCache::default();
+    for index in [127, 0, 42, 131, 128, 132, 1, 0] {
+        let expected = (captures[index as usize], (f64::from(index) + 1.0) / 8.0);
+        let job = shared.frame_job(index).unwrap();
+        for frame in [
+            eager.stage_at(index).unwrap(),
+            cache.materialize(&job).unwrap(),
+        ] {
+            assert_eq!(frame.snapshot_bytes().unwrap(), expected.0);
+            assert_eq!(frame.time().to_bits(), expected.1.to_bits());
+        }
+    }
+    assert_eq!(cache.decoded_snapshots(), 4);
+    captures.push(b"invalid snapshot");
+    assert!(matches!(
+        TimelineBundle::from_bytes(&encode(&captures)),
+        Err(BundleReadError::Snapshot(_))
+    ));
+}
+
+#[test]
 fn compact_static_jobs_keep_blocks_compressed_and_reuse_decoded_bases() {
     use fmn_scene::recording::{CompactRecordingLimits, SceneBundleRecorder};
     use fmn_scene::{RuntimeConfig, Scene};
