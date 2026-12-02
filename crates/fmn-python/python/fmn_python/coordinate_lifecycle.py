@@ -12,11 +12,14 @@ from itertools import islice
 import math
 
 
-def _range(g, value, name):
+def _range(g, value, name, overrides=None):
     terms = tuple(islice(iter(value), 4))
     if len(terms) not in (2, 3):
         raise ValueError(name + " must contain two or three values")
-    terms = tuple(float(v) for v in g["_FULL_RANGE_SPECIFIER"](terms))
+    terms = g["_FULL_RANGE_SPECIFIER"](terms)
+    if overrides:
+        terms = (overrides.get(key, v) for key, v in zip(("x_min", "x_max", "x_step"), terms))
+    terms = tuple(float(v) for v in terms)
     if (not all(math.isfinite(v) for v in terms)
             or terms[1] <= terms[0] or terms[2] <= 0):
         raise ValueError(name + " must be finite, increasing, with a positive step")

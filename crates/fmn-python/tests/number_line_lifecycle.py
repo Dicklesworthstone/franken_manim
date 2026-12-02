@@ -43,6 +43,33 @@ class NumberLineLifecycleTests(unittest.TestCase):
         np.testing.assert_allclose(line.n2p(0), [1, -2, 0], atol=1e-6)
         self.assertAlmostEqual(line.p2n([1, 6, 0]), 4)
 
+    def test_vintage_axis_scale_is_retained_after_live_transforms(self):
+        axes = m.Axes((-4, 4), (-2, 2), width=14, height=7)
+        for axis in (axes.x_axis, axes.y_axis):
+            self.assertAlmostEqual(axis.unit_size, 1.75)
+        axes.scale(2)
+        self.assertAlmostEqual(axes.x_axis.unit_size, 1.75)
+        self.assertAlmostEqual(axes.x_axis.get_unit_size(), 3.5)
+        line = m.NumberLine((0, 4), unit_size=2)
+        self.assertEqual(line.unit_size, 2)
+        self.assertAlmostEqual(line.get_length(), 8)
+
+    def test_vintage_component_overrides_drive_geometry_and_ticks(self):
+        line = m.NumberLine(x_min=0, x_max=9)
+        np.testing.assert_array_equal(line.get_tick_range(), np.arange(10))
+        self.assertIs(line.tick_marks, line.get_tick_marks())
+        for number, tick in enumerate(line.tick_marks):
+            np.testing.assert_allclose(tick.get_center(), line.n2p(number), atol=1e-6)
+        line.add_ticks()
+        self.assertIs(line.tick_marks, line.ticks)
+        line = m.NumberLine((-5, 5, 2), x_min=1, x_step=.5, unit_size=3)
+        self.assertEqual(line.x_range, (1, 5, .5))
+        self.assertAlmostEqual(line.get_length(), 12)
+        with self.assertRaises(ValueError):
+            m.NumberLine((0, 1), x_min=2)
+        with self.assertRaises(ValueError):
+            m.NumberLine(x_step=0)
+
     def test_custom_record_lanes_and_children_survive(self):
         class Custom(m.NumberLine):
             data_dtype = m.VMobject.data_dtype + [('mass', 1)]

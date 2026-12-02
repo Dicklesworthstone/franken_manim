@@ -42,9 +42,11 @@ def install_number_line_lifecycle(native):
     NumberLine, Line, Group, np = g["NumberLine"], g["Line"], g["VGroup"], g["_np"]
 
     def initialize(self, x_range=(-8, 8, 1), **kwargs):
-        terms = _range(g, x_range, "NumberLine.x_range")
         config = dict(kwargs)
         options = dict(kwargs)
+        # ManimGL v1.0 accepted component overrides on top of x_range.
+        overrides = {key: options.pop(key) for key in ("x_min", "x_max", "x_step") if key in options}
+        terms = _range(g, x_range, "NumberLine.x_range", overrides)
         color = options.pop("color", g["_DEFAULT_LIGHT_COLOR"])
         stroke_width = options.pop("stroke_width", 2.0)
         unit_size = _length(options.pop("unit_size", 1.0), "NumberLine.unit_size")
@@ -72,6 +74,7 @@ def install_number_line_lifecycle(native):
         decimal = _config(options.pop("decimal_number_config", {"num_decimal_places": 0, "font_size": 36}), "NumberLine.decimal_number_config")
         excluded = options.pop("numbers_to_exclude", None)
         excluded = None if excluded is None else _values(excluded, "NumberLine.numbers_to_exclude")
+        self.unit_size = unit_size
         self.x_range = terms
         self.x_min, self.x_max, self.x_step = terms
         self.tick_size, self.longer_tick_multiple, self.tick_offset = tick_size, multiple, offset
@@ -95,13 +98,16 @@ def install_number_line_lifecycle(native):
         )
         if width is not None:
             self.set_width(width)
+            # The vintage field records the constructed scale. get_unit_size()
+            # continues to measure live geometry after a subsequent transform.
+            self.unit_size = self.get_unit_size()
         else:
             self.scale(unit_size)
         self.center()
         if include_tip:
             self.add_tip()
             self.tip.set_stroke(self.get_stroke_color(), self.get_stroke_width())
-        self.ticks = Group()
+        self.ticks = self.tick_marks = Group()
         if include_ticks:
             self.add_ticks()
         if include_numbers:
@@ -147,7 +153,7 @@ def install_number_line_lifecycle(native):
         # No partial new tick group is published when an authored factory fails.
         group = Group(*ticks)
         self.add(group)
-        self.ticks = group
+        self.ticks = self.tick_marks = group
         return self
 
     for name, function in (("__init__", initialize), ("get_tick_range", get_tick_range), ("add_ticks", add_ticks)):
