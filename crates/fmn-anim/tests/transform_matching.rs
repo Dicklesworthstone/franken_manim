@@ -176,6 +176,212 @@ fn native_span_keys_match_stably_without_shape_assignment() {
     assert_eq!(anims[0].state().mobject(), source_x0);
 }
 
+// Retain the previous eager algorithm as an independent ordering oracle.
+// It deliberately materializes the product, so keep its fixtures bounded.
+fn eager_matching_reference(
+    stage: &mut Stage,
+    source: Mob,
+    target: Mob,
+    explicit: &[(Mob, Mob)],
+) -> Vec<Box<dyn Animation>> {
+    fn pieces(stage: &Stage, root: Mob) -> Vec<Mob> {
+        stage
+            .family(root)
+            .into_iter()
+            .filter(|&mob| stage.get(mob).is_some_and(|entry| !entry.buffer.is_empty()))
+            .collect()
+    }
+    fn claim(
+        stage: &Stage,
+        source: Mob,
+        target: Mob,
+        sources: &mut Vec<Mob>,
+        targets: &mut Vec<Mob>,
+        animations: &mut Vec<Box<dyn Animation>>,
+    ) {
+        let source_family = pieces(stage, source);
+        let target_family = pieces(stage, target);
+        if source_family.is_empty()
+            || target_family.is_empty()
+            || !source_family.iter().all(|mob| sources.contains(mob))
+            || !target_family.iter().all(|mob| targets.contains(mob))
+        {
+            return;
+        }
+        animations.push(Box::new(fmn_anim::Transform::new(source, target)));
+        sources.retain(|mob| !source_family.contains(mob));
+        targets.retain(|mob| !target_family.contains(mob));
+    }
+    let mut sources = pieces(stage, source);
+    let mut targets = pieces(stage, target);
+    let mut animations = Vec::new();
+    for &(from, to) in explicit {
+        claim(stage, from, to, &mut sources, &mut targets, &mut animations);
+    }
+    let product: Vec<_> = sources
+        .iter()
+        .flat_map(|&from| targets.iter().map(move |&to| (from, to)))
+        .filter(|&(from, to)| has_same_shape_as(stage, from, to))
+        .collect();
+    for (from, to) in product {
+        claim(stage, from, to, &mut sources, &mut targets, &mut animations);
+    }
+    let target_center = stage.get_center(target);
+    for from in sources {
+        animations.push(Box::new(
+            fmn_anim::fade_out_to_point(stage, from, target_center).unwrap(),
+        ));
+    }
+    let source_center = stage.get_center(source);
+    for to in targets {
+        animations.push(Box::new(
+            fmn_anim::fade_in_from_point(stage, to, source_center).unwrap(),
+        ));
+    }
+    animations
+}
+
+#[test]
+fn streaming_matches_eager_product_with_explicit_and_overlapping_families() {
+    let mut stage = Stage::new();
+    let source = stage.add(Mobject::new());
+    let target = stage.add(Mobject::new());
+    let mut sources = Vec::new();
+    let mut targets = Vec::new();
+    for index in 0..12 {
+        let from = if index % 3 == 0 {
+            bump(&mut stage, f64::from(index * 3))
+        } else {
+            vee(&mut stage, f64::from(index * 3))
+        };
+        stage.attach(source, from).unwrap();
+        sources.push(from);
+        if index < 11 {
+            let to = if index % 4 == 0 {
+                bump(&mut stage, f64::from(index * 3 + 50))
+            } else {
+                vee(&mut stage, f64::from(index * 3 + 50))
+            };
+            stage.attach(target, to).unwrap();
+            targets.push(to);
+        }
+    }
+    let source_parent = vee(&mut stage, -8.0);
+    let source_child = bump(&mut stage, -5.0);
+    stage.attach(source_parent, source_child).unwrap();
+    stage.attach(source, source_parent).unwrap();
+    let target_parent = vee(&mut stage, 100.0);
+    let target_child = bump(&mut stage, 103.0);
+    stage.attach(target_parent, target_child).unwrap();
+    stage.attach(target, target_parent).unwrap();
+    let snapshot = stage.snapshot();
+    for explicit in [
+        vec![],
+        vec![(sources[1], targets[2]), (sources[4], targets[0])],
+        vec![(source_parent, target_parent)],
+        vec![(source_child, targets[0])],
+        vec![(sources[2], target_child)],
+    ] {
+        let mut eager_stage = snapshot.materialize();
+        let eager = eager_matching_reference(&mut eager_stage, source, target, &explicit);
+        let mut streaming_stage = snapshot.materialize();
+        let streaming =
+            transform_matching_parts(&mut streaming_stage, source, target, &explicit).unwrap();
+        let declaration = |stage: &Stage, animations: &[Box<dyn Animation>]| {
+            continuation::declaration_bytes(
+                stage,
+                animations,
+                continuation::DeclarationOverrides::default(),
+                16 * 1024 * 1024,
+            )
+            .unwrap()
+            .expect("matching constructors have closed native declarations")
+        };
+        assert_eq!(
+            declaration(&eager_stage, &eager),
+            declaration(&streaming_stage, &streaming),
+            "pairing, family claims, or leftover order changed for {explicit:?}"
+        );
+    }
+}
+
+#[test]
+fn repeated_shapes_and_keys_preserve_occurrence_order() {
+    let mut stage = Stage::new();
+    let source = stage.add(Mobject::new());
+    let target = stage.add(Mobject::new());
+    let mut source_parts = Vec::new();
+    let mut target_parts = Vec::new();
+    for index in 0..64 {
+        let from = vee(&mut stage, f64::from(index * 3));
+        let to = vee(&mut stage, f64::from(index * 3 + 500));
+        stage.attach(source, from).unwrap();
+        stage.attach(target, to).unwrap();
+        source_parts.push((from, format!("key-{}", index % 5)));
+        target_parts.push((to, format!("key-{}", (index + 2) % 5)));
+    }
+    let snapshot = stage.snapshot();
+    let mut eager_stage = snapshot.materialize();
+    let eager = eager_matching_reference(&mut eager_stage, source, target, &[]);
+    let mut streaming_stage = snapshot.materialize();
+    let streaming = transform_matching_parts(&mut streaming_stage, source, target, &[]).unwrap();
+    assert_eq!(streaming.len(), source_parts.len());
+    let declaration = |stage: &Stage, animations: &[Box<dyn Animation>]| {
+        continuation::declaration_bytes(
+            stage,
+            animations,
+            continuation::DeclarationOverrides::default(),
+            16 * 1024 * 1024,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    assert_eq!(
+        declaration(&eager_stage, &eager),
+        declaration(&streaming_stage, &streaming),
+    );
+    // Different key frequencies leave both source and target occurrences over.
+    // The old linear search supplies the expected occurrence sequence.
+    let mut claimed = vec![false; target_parts.len()];
+    let expected_pairs: Vec<_> = source_parts
+        .iter()
+        .filter_map(|(from, key)| {
+            let index = target_parts
+                .iter()
+                .enumerate()
+                .position(|(index, (_, candidate))| !claimed[index] && key == candidate)?;
+            claimed[index] = true;
+            Some((*from, target_parts[index].0))
+        })
+        .collect();
+    let mut expected_stage = snapshot.materialize();
+    let expected = eager_matching_reference(&mut expected_stage, source, target, &expected_pairs);
+    let mut actual_stage = snapshot.materialize();
+    let actual = transform_matching_keys(
+        &mut actual_stage,
+        source,
+        target,
+        &source_parts,
+        &target_parts,
+    )
+    .unwrap();
+    // Only compare the matched prefix: shape matching would additionally
+    // claim key-mismatched leftovers, whereas key matching must fade them.
+    assert_eq!(
+        declaration(&expected_stage, &expected[..expected_pairs.len()]),
+        declaration(&actual_stage, &actual[..expected_pairs.len()]),
+    );
+    assert_eq!(
+        actual.len(),
+        source_parts.len() + target_parts.len() - expected_pairs.len()
+    );
+    assert!(
+        actual[expected_pairs.len()..]
+            .iter()
+            .all(|animation| animation.state().config.name != "Transform")
+    );
+}
+
 fn replacement_fixture(stage: &mut Stage, empty_source: bool, empty_target: bool) -> (Mob, Mob) {
     let source = stage.add(Mobject::new());
     if !empty_source {

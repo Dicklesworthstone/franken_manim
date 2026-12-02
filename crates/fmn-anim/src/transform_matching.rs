@@ -24,7 +24,7 @@
 //! in stable occurrence order and fades the leftovers. It never shape-matches
 //! Tex and never reconstructs provenance from rendered geometry (D-09).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use fmn_mobject::{Mob, Stage, StageError};
 
@@ -721,8 +721,10 @@ pub fn transform_matching_parts(
     if !stage.contains(target) {
         return Err(AnimError::StaleHandle(target));
     }
-    let mut source_pieces = pieces_of(stage, source);
-    let mut target_pieces = pieces_of(stage, target);
+    let source_pieces = pieces_of(stage, source);
+    let target_pieces = pieces_of(stage, target);
+    let mut source_available: HashSet<Mob> = source_pieces.iter().copied().collect();
+    let mut target_available: HashSet<Mob> = target_pieces.iter().copied().collect();
     let mut anims: Vec<Box<dyn Animation>> = Vec::new();
 
     // transform_matching_parts.py:76 add_transform, call for call. Both
@@ -735,22 +737,27 @@ pub fn transform_matching_parts(
         s: Mob,
         t: Mob,
         anims: &mut Vec<Box<dyn Animation>>,
-        source_pieces: &mut Vec<Mob>,
-        target_pieces: &mut Vec<Mob>,
-    ) {
+        source_available: &mut HashSet<Mob>,
+        target_available: &mut HashSet<Mob>,
+    ) -> bool {
         let new_source = pieces_of(stage, s);
         let new_target = pieces_of(stage, t);
         if new_source.is_empty() || new_target.is_empty() {
-            return; // never animate null sources or targets
+            return false; // never animate null sources or targets
         }
-        if !new_source.iter().all(|m| source_pieces.contains(m))
-            || !new_target.iter().all(|m| target_pieces.contains(m))
+        if !new_source.iter().all(|m| source_available.contains(m))
+            || !new_target.iter().all(|m| target_available.contains(m))
         {
-            return; // already claimed
+            return false; // already claimed
         }
         anims.push(Box::new(Transform::new(s, t)));
-        source_pieces.retain(|m| !new_source.contains(m));
-        target_pieces.retain(|m| !new_target.contains(m));
+        for member in new_source {
+            source_available.remove(&member);
+        }
+        for member in new_target {
+            target_available.remove(&member);
+        }
+        true
     }
 
     for &(s, t) in matched_pairs {
@@ -759,37 +766,48 @@ pub fn transform_matching_parts(
             s,
             t,
             &mut anims,
-            &mut source_pieces,
-            &mut target_pieces,
+            &mut source_available,
+            &mut target_available,
         );
     }
-    // The same-shape product over the piece lists as they stand after
-    // user pairs claimed theirs (transform_matching_parts.py:50).
-    let product_pairs: Vec<(Mob, Mob)> = source_pieces
-        .iter()
-        .flat_map(|&s| target_pieces.iter().map(move |&t| (s, t)))
-        .filter(|&(s, t)| has_same_shape_as(stage, s, t))
-        .collect();
-    for (s, t) in product_pairs {
-        add_transform(
-            stage,
-            s,
-            t,
-            &mut anims,
-            &mut source_pieces,
-            &mut target_pieces,
-        );
+    // Preserve the source-major product's claim order without materializing
+    // every successful comparison. Repeated glyphs used to allocate O(S*T)
+    // pairs even though each pointful member can be claimed only once.
+    // The ordered piece lists determine semantics; sets only track membership.
+    for &s in &source_pieces {
+        if !source_available.contains(&s) {
+            continue;
+        }
+        for &t in &target_pieces {
+            if target_available.contains(&t)
+                && has_same_shape_as(stage, s, t)
+                && add_transform(
+                    stage,
+                    s,
+                    t,
+                    &mut anims,
+                    &mut source_available,
+                    &mut target_available,
+                )
+            {
+                break;
+            }
+        }
     }
 
     // Leftovers: sources fade out to the target's center, targets fade
     // in from the source's center.
     let target_center = stage.get_center(target);
     for piece in source_pieces {
-        anims.push(Box::new(fade_out_to_point(stage, piece, target_center)?));
+        if source_available.contains(&piece) {
+            anims.push(Box::new(fade_out_to_point(stage, piece, target_center)?));
+        }
     }
     let source_center = stage.get_center(source);
     for piece in target_pieces {
-        anims.push(Box::new(fade_in_from_point(stage, piece, source_center)?));
+        if target_available.contains(&piece) {
+            anims.push(Box::new(fade_in_from_point(stage, piece, source_center)?));
+        }
     }
     Ok(anims)
 }
@@ -823,16 +841,20 @@ pub fn transform_matching_keys(
         }
     }
 
+    let mut targets_by_key: HashMap<&str, VecDeque<usize>> = HashMap::new();
+    for (index, (_, key)) in target_parts.iter().enumerate() {
+        targets_by_key
+            .entry(key.as_str())
+            .or_default()
+            .push_back(index);
+    }
     let mut target_claimed = vec![false; target_parts.len()];
     let mut source_unmatched = Vec::new();
     let mut anims: Vec<Box<dyn Animation>> = Vec::new();
     for (source_mob, source_key) in source_parts {
-        let target_index = target_parts
-            .iter()
-            .enumerate()
-            .position(|(index, (_, target_key))| {
-                !target_claimed[index] && source_key == target_key
-            });
+        let target_index = targets_by_key
+            .get_mut(source_key.as_str())
+            .and_then(VecDeque::pop_front);
         if let Some(index) = target_index {
             target_claimed[index] = true;
             anims.push(Box::new(Transform::new(*source_mob, target_parts[index].0)));
