@@ -551,6 +551,56 @@ def _check_transform_late_record_writes():
 
 _check_transform_late_record_writes()
 
+
+def _check_transform_authored_paths_after_matching_locks():
+    def closed_path(start, end, alpha):
+        return ((1. - alpha) * start + alpha * end
+                + np.array([0., 12. * alpha * (1. - alpha), 0.]))
+
+    points = np.array([[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]])
+    source = Mobject().set_points(points)
+    first = Transform(source, source.copy(), rate_func=linear_rate)
+    first.begin()
+    copied = source.copy()
+    closed = Transform(copied, copied.copy(), path_func=closed_path, rate_func=linear_rate)
+    closed.begin()
+    assert "point" in source.locked_data_keys
+    closed.interpolate(.5)
+    np.testing.assert_allclose(copied.get_points(), points + [0., 3., 0.], atol=1e-6)
+    np.testing.assert_array_equal(source.get_points(), points)
+    closed.finish()
+    first.finish()
+
+    source = Mobject().set_points(points)
+    animation = Transform(source, source.copy(), rate_func=linear_rate)
+    animation.begin()
+    animation.path_func = closed_path
+    animation.interpolate(.5)
+    np.testing.assert_allclose(source.get_points(), points + [0., 3., 0.], atol=1e-6)
+    animation.finish()
+
+    # The generic interpolation API also accepts an authored path after
+    # matching locks were installed. Constant columns must keep all N rows
+    # when crossing that public callable boundary, including equal endpoints.
+    for endpoint in (0., 4.):
+        source = Mobject().set_points(np.zeros((3, 3)))
+        target = source.copy()
+        target.data["point"] = [endpoint, 0., 0.]
+        animation = Transform(source, target, rate_func=linear_rate)
+        animation.begin()
+        calls = []
+        def observe_path(start, end, alpha):
+            calls.append(start.shape)
+            return closed_path(start, end, alpha)
+        source.interpolate(animation.starting_mobject, target, .5, path_func=observe_path)
+        assert calls == [(3, 3)], calls
+        np.testing.assert_allclose(source.get_points(), [[endpoint / 2, 3., 0.]] * 3, atol=1e-6)
+        animation.finish()
+
+
+_check_transform_authored_paths_after_matching_locks()
+
+
 arc_source = Mobject().set_points([[1.0, 0.0, 0.0]])
 arc_target = Mobject().set_points([[-1.0, 0.0, 0.0]])
 arc_source.set_color("#000000")

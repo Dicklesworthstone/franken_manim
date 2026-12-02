@@ -411,6 +411,55 @@ class TransformPathProtocolTests(unittest.TestCase):
         second.finish()
         first.finish()
 
+    def test_copied_automatic_locks_do_not_hide_authored_closed_path(self):
+        install_production_matching_locks(self.n)
+        source = self.n.Mobject()
+        first = self.n.Transform(source, source.copy())
+        first.begin()
+        # Match production's shallow extra attributes and independent records.
+        copied = copy.copy(source)
+        copied.data = source.data.copy()
+        copied.uniforms = copy.deepcopy(source.uniforms)
+        closed = self.n.Transform(copied, copied.copy(), path_func=excursion)
+        closed.begin()
+        self.assertIn("point", source.locked_data_keys)
+        closed.interpolate(.5)
+        np.testing.assert_array_equal(copied.data["point"], [[0., 3., 0.]])
+        np.testing.assert_array_equal(source.data["point"], [[0., 0., 0.]])
+        closed.finish()
+        first.finish()
+
+    def test_authored_path_assigned_after_begin_releases_matching_points(self):
+        install_production_matching_locks(self.n)
+        source = self.n.Mobject()
+        animation = self.n.Transform(source, source.copy())
+        animation.begin()
+        animation.path_func = excursion
+        animation.interpolate(.5)
+        np.testing.assert_array_equal(source.data["point"], [[0., 3., 0.]])
+        animation.finish()
+
+    def test_direct_authored_path_receives_every_constant_point_row(self):
+        install_production_matching_locks(self.n)
+        for endpoint in (0., 4.):
+            with self.subTest(endpoint=endpoint):
+                source = self.n.Mobject()
+                source.data = np.repeat(source.data, 3)
+                target = source.copy()
+                target.data["point"] = [endpoint, 0., 0.]
+                animation = self.n.Transform(source, target)
+                animation.begin()
+                calls = []
+                def path(a, b, alpha):
+                    calls.append(a.shape)
+                    return excursion(a, b, alpha)
+                source.interpolate(animation.starting_mobject, target, .5, path_func=path)
+                self.assertEqual(calls, [(3, 3)])
+                np.testing.assert_array_equal(source.data["point"],
+                                              [[endpoint / 2, 3., 0.]] * 3)
+                animation.finish()
+
+
     def test_matching_locks_survive_scene_state_projection(self):
         install_production_matching_locks(self.n)
         path = SOURCE.parent.parent / "fmn_python/scene_attributes.py"

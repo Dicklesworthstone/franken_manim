@@ -330,7 +330,8 @@ def install(native, subsystems=True):
             locked_data.difference_update(
                 key for key in matching_locks[0]
                 if key in locked_data
-                and (not np.array_equal(start_data[key], end_data[key])
+                and ((key in pointlike and path_func is not shipped_straight_path)
+                     or not np.array_equal(start_data[key], end_data[key])
                      or not np.array_equal(data[key], start_data[key]))
             )
         data_keys = [
@@ -346,7 +347,8 @@ def install(native, subsystems=True):
             end = end_data[key]
             if (key in constant_data and matching_locks is not None
                     and key in matching_locks[2]
-                    and (len(start) == 0 or len(end) == 0
+                    and ((key in pointlike and path_func is not shipped_straight_path)
+                         or len(start) == 0 or len(end) == 0
                          or not np.all(start == start[0])
                          or not np.all(end == end[0]))):
                 # A later write to any row invalidates the begin-time
@@ -779,6 +781,19 @@ def install(native, subsystems=True):
         self.mobject.align_data_and_family(self.target_copy)
         for member, center in kept:
             member._set_point_free_anchor(center)
+        # A copy made during another Transform can carry its automatic locks.
+        # Those proofs do not belong to this animation, especially when an
+        # authored path or updater prevents installing new matching locks.
+        # Shallow copies share lock sets: replace them without mutating the
+        # original active source's optimization or any explicit user locks.
+        if not isinstance(self.mobject, g["CameraFrame"]):
+            for member in self.mobject.get_family():
+                inherited = getattr(member, "_fmn_automatic_matching_locks", None)
+                if inherited is not None:
+                    member.locked_data_keys = set(member.locked_data_keys).difference(inherited[0])
+                    member.locked_uniform_keys = set(member.locked_uniform_keys).difference(inherited[1])
+                    member.const_data_keys = set(member.const_data_keys).difference(inherited[2])
+                    member._fmn_automatic_matching_locks = None
         Animation.begin(self)
         # Equal endpoint records do not imply a constant authored path: a
         # closed excursion may leave and return to the very same points.
