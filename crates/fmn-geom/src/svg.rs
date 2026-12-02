@@ -105,6 +105,12 @@ pub enum SvgError {
         /// The configured budget.
         limit: usize,
     },
+    /// Caller-supplied inherited styles exceeded their independent budget or
+    /// used an unknown or repeated property.
+    InvalidStyleDefaults {
+        /// What is wrong with the defaults, before document processing.
+        message: String,
+    },
     /// The XML or an attribute value is not well-formed. `line` is the
     /// 1-based line of the offending construct (attribute errors report
     /// their element's line).
@@ -233,6 +239,9 @@ impl std::fmt::Display for SvgError {
             }
             Self::TooLarge { bytes, limit } => {
                 write!(f, "input is {bytes} bytes, over the {limit}-byte budget")
+            }
+            Self::InvalidStyleDefaults { message } => {
+                write!(f, "invalid SVG style defaults: {message}")
             }
             Self::Malformed { line, message } => write!(f, "line {line}: {message}"),
             Self::DoctypeRefused { line } => write!(
@@ -536,6 +545,24 @@ impl SvgDocument {
         Self::parse_with_tolerance(bytes, limits, DEFAULT_SVG_TOLERANCE)
     }
 
+    /// Parse with caller-supplied inherited paint defaults. Authored root,
+    /// group, element and CSS declarations retain their ordinary precedence.
+    pub fn parse_with_defaults(
+        bytes: &[u8],
+        defaults: &SvgStyleDefaults,
+    ) -> Result<Self, SvgError> {
+        Self::parse_with_limits_and_defaults(bytes, &SvgLimits::default(), defaults)
+    }
+
+    /// Parse with inherited paint defaults and explicit document budgets.
+    pub fn parse_with_limits_and_defaults(
+        bytes: &[u8],
+        limits: &SvgLimits,
+        defaults: &SvgStyleDefaults,
+    ) -> Result<Self, SvgError> {
+        Self::parse_with_tolerance_and_defaults(bytes, limits, DEFAULT_SVG_TOLERANCE, defaults)
+    }
+
     /// Parse under explicit budgets and a cubic-reduction error bound in
     /// resulting viewport coordinates, after all document transforms.
     ///
@@ -547,6 +574,22 @@ impl SvgDocument {
         bytes: &[u8],
         limits: &SvgLimits,
         tolerance: f64,
+    ) -> Result<Self, SvgError> {
+        Self::parse_with_tolerance_and_defaults(
+            bytes,
+            limits,
+            tolerance,
+            &SvgStyleDefaults::default(),
+        )
+    }
+
+    /// Parse with inherited paint defaults, explicit document budgets, and a
+    /// cubic-reduction error bound in resolved viewport coordinates.
+    pub fn parse_with_tolerance_and_defaults(
+        bytes: &[u8],
+        limits: &SvgLimits,
+        tolerance: f64,
+        defaults: &SvgStyleDefaults,
     ) -> Result<Self, SvgError> {
         if bytes.len() > limits.max_bytes {
             return Err(SvgError::TooLarge {
@@ -561,7 +604,7 @@ impl SvgDocument {
             offset: e.valid_up_to(),
         })?;
         let root = build_tree(text, limits)?;
-        Interpreter::new(limits, &root, tolerance).document(&root)
+        Interpreter::new(limits, &root, tolerance).document(&root, defaults)
     }
 }
 
@@ -1620,6 +1663,105 @@ impl Default for Style {
             display_none: false,
             visibility_hidden: false,
         }
+    }
+}
+
+/// Maximum number of distinct inherited paint default properties.
+pub const MAX_SVG_STYLE_DEFAULT_PROPERTIES: usize = 5;
+
+/// Maximum combined UTF-8 byte length of default property names and values.
+/// This is independent of the document byte budget; defaults never rewrite or
+/// enlarge the source document.
+pub const MAX_SVG_STYLE_DEFAULT_BYTES: usize = 4096;
+
+/// Validated paint defaults inherited by the SVG root before its own cascade.
+///
+/// The supported properties are `fill`, `fill-opacity`, `stroke`,
+/// `stroke-opacity`, and `stroke-width`, matching the Reference
+/// `SVGMobject.generate_config_style_dict` surface. They use the same typed
+/// paint, alpha and length parsing as document attributes, including `none`,
+/// `currentColor`, `rgba()`, percentages, and absolute length units.
+///
+/// Default opacities are inherited channel values, not an ancestor `opacity`
+/// multiplier. An authored channel opacity replaces its default; authored
+/// group opacity still multiplies both channels. `Default` preserves the SVG
+/// initial values exactly.
+#[derive(Debug, Clone, Default)]
+pub struct SvgStyleDefaults {
+    style: Style,
+}
+
+impl SvgStyleDefaults {
+    /// Validate and parse inherited properties without parsing a document or
+    /// allocating geometry. Each property may appear at most once.
+    ///
+    /// `inherit`, `initial`, and `unset` all select the ordinary SVG initial
+    /// value here because these defaults have no styled parent. Fragment paint
+    /// references are resolved against the eventual document; external paint
+    /// references are refused immediately.
+    ///
+    /// # Errors
+    /// Unknown/repeated properties or input beyond the independent five-entry,
+    /// 4096-byte budget; malformed, unsupported, or nonfinite SVG values.
+    pub fn from_properties<'a>(
+        properties: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<Self, SvgError> {
+        const NAMES: [&str; MAX_SVG_STYLE_DEFAULT_PROPERTIES] = [
+            "fill",
+            "fill-opacity",
+            "stroke",
+            "stroke-opacity",
+            "stroke-width",
+        ];
+        let mut values = [None; MAX_SVG_STYLE_DEFAULT_PROPERTIES];
+        let mut bytes = 0usize;
+        for (count, (name, value)) in properties.into_iter().enumerate() {
+            if count >= MAX_SVG_STYLE_DEFAULT_PROPERTIES {
+                return Err(SvgError::InvalidStyleDefaults {
+                    message: format!("property count exceeds {MAX_SVG_STYLE_DEFAULT_PROPERTIES}"),
+                });
+            }
+            bytes = bytes.saturating_add(name.len()).saturating_add(value.len());
+            if bytes > MAX_SVG_STYLE_DEFAULT_BYTES {
+                return Err(SvgError::InvalidStyleDefaults {
+                    message: format!("input exceeds {MAX_SVG_STYLE_DEFAULT_BYTES} bytes"),
+                });
+            }
+            let Some(index) = NAMES.iter().position(|known| *known == name) else {
+                return Err(SvgError::InvalidStyleDefaults {
+                    message: format!("unsupported property {name:?}"),
+                });
+            };
+            if values[index].replace(value).is_some() {
+                return Err(SvgError::InvalidStyleDefaults {
+                    message: format!("repeated property {name:?}"),
+                });
+            }
+        }
+        let mut style = Style::default();
+        for (name, value) in NAMES.into_iter().zip(values) {
+            let Some(value) = value else { continue };
+            let value = value.trim();
+            if ["inherit", "initial", "unset"]
+                .iter()
+                .any(|keyword| value.eq_ignore_ascii_case(keyword))
+            {
+                continue;
+            }
+            if value.eq_ignore_ascii_case("revert") || value.eq_ignore_ascii_case("revert-layer") {
+                return Err(unsupported(1, "CSS revert"));
+            }
+            style.apply(name, value, 1)?;
+        }
+        // A finite length with a physical unit can overflow during conversion
+        // to user units. Reject it even when the document would hide its paint.
+        if !style.stroke_width.value().is_finite() {
+            return Err(SvgError::NonFinite {
+                line: 1,
+                context: "default stroke-width",
+            });
+        }
+        Ok(Self { style })
     }
 }
 
@@ -3173,7 +3315,11 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         }
     }
 
-    fn document(mut self, root: &'tree Element) -> Result<SvgDocument, SvgError> {
+    fn document(
+        mut self,
+        root: &'tree Element,
+        defaults: &SvgStyleDefaults,
+    ) -> Result<SvgDocument, SvgError> {
         let line = root.line;
         if local_name(&root.name) != "svg" {
             return Err(malformed(
@@ -3195,7 +3341,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             Some(value) => parse_transform(value, line)?.then(viewbox),
             None => viewbox,
         };
-        let mut style = Style::default();
+        let mut style = defaults.style.clone();
         self.push_css_subject(root)?;
         style.cascade(root, &self.stylesheet, &self.css_path, &mut self.css_work)?;
         if !style.display_none {

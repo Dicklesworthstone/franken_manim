@@ -35,7 +35,10 @@ use fmn_geom::svg::{Paint, SvgShape, SvgStyle};
 // Consumers above this crate (the fmn-python portal) reach the processor's
 // document, budgets, and typed refusals through this seam rather than
 // depending on the geometry kernel directly.
-pub use fmn_geom::svg::{SvgDocument, SvgError, SvgLimits, named_color};
+pub use fmn_geom::svg::{
+    MAX_SVG_STYLE_DEFAULT_BYTES, MAX_SVG_STYLE_DEFAULT_PROPERTIES, SvgDocument, SvgError,
+    SvgLimits, SvgStyleDefaults, named_color,
+};
 
 /// The shared cubic-reduction bound in scene units at the canonical frame.
 pub const DEFAULT_SVG_SCENE_TOLERANCE: f64 = fmn_geom::cubic::DEFAULT_TOLERANCE_SCENE;
@@ -108,6 +111,26 @@ pub fn svg_document_for_size(
     svg_document_for_size_with_tolerance(bytes, height, width, DEFAULT_SVG_SCENE_TOLERANCE)
 }
 
+/// [`svg_document_for_size`] with inherited paint defaults. Every refinement
+/// pass uses the same defaults, including paint-dependent normalization bounds.
+///
+/// # Errors
+/// The same refusals as [`svg_document_for_size`].
+pub fn svg_document_for_size_with_defaults(
+    bytes: &[u8],
+    height: Option<f64>,
+    width: Option<f64>,
+    defaults: &SvgStyleDefaults,
+) -> Result<SvgDocument, SvgPaintError> {
+    svg_document_for_size_with_tolerance_and_defaults(
+        bytes,
+        height,
+        width,
+        DEFAULT_SVG_SCENE_TOLERANCE,
+        defaults,
+    )
+}
+
 /// [`svg_document_for_size`] with an explicit final scene-unit error budget.
 /// A consumer can reserve part of its budget for subsequent record conversion.
 /// With no requested dimensions, the ordinary viewport tolerance applies.
@@ -120,6 +143,27 @@ pub fn svg_document_for_size_with_tolerance(
     height: Option<f64>,
     width: Option<f64>,
     scene_tolerance: f64,
+) -> Result<SvgDocument, SvgPaintError> {
+    svg_document_for_size_with_tolerance_and_defaults(
+        bytes,
+        height,
+        width,
+        scene_tolerance,
+        &SvgStyleDefaults::default(),
+    )
+}
+
+/// [`svg_document_for_size_with_defaults`] with an explicit final scene-unit
+/// error budget. Defaults seed each document parse before authored styles.
+///
+/// # Errors
+/// The same refusals as [`svg_document_for_size_with_tolerance`].
+pub fn svg_document_for_size_with_tolerance_and_defaults(
+    bytes: &[u8],
+    height: Option<f64>,
+    width: Option<f64>,
+    scene_tolerance: f64,
+    defaults: &SvgStyleDefaults,
 ) -> Result<SvgDocument, SvgPaintError> {
     if !scene_tolerance.is_finite() || scene_tolerance <= 0.0 {
         return Err(SvgPaintError::Geometry(
@@ -136,8 +180,9 @@ pub fn svg_document_for_size_with_tolerance(
     let limits = SvgLimits::default();
     let mut tolerance = fmn_geom::svg::DEFAULT_SVG_TOLERANCE;
     for _ in 0..8 {
-        let document = SvgDocument::parse_with_tolerance(bytes, &limits, tolerance)
-            .map_err(SvgPaintError::Document)?;
+        let document =
+            SvgDocument::parse_with_tolerance_and_defaults(bytes, &limits, tolerance, defaults)
+                .map_err(SvgPaintError::Document)?;
         if height.is_none() && width.is_none() {
             return Ok(document);
         }

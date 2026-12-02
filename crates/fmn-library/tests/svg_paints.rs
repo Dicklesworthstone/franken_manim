@@ -283,3 +283,104 @@ fn sized_svg_import_refuses_invalid_or_unreachable_size_by_name() {
         ))
     ));
 }
+
+#[test]
+fn inherited_defaults_reach_native_fill_and_dash_layers_before_constructor_overrides() {
+    use fmn_core::color::Srgb;
+    use fmn_library::svg::{SvgDocument, SvgStyleDefaults, svg_document_with_paints};
+
+    let defaults = SvgStyleDefaults::from_properties([
+        ("fill", "rgba(255, 0, 0, 0.5)"),
+        ("fill-opacity", "0.8"),
+        ("stroke", "blue"),
+        ("stroke-opacity", "0.6"),
+        ("stroke-width", "3"),
+    ])
+    .unwrap();
+    let document = SvgDocument::parse_with_defaults(
+        br#"<svg opacity="0.5"><path fill-rule="evenodd" fill-opacity="0.25"
+             stroke-dasharray="2 2" d="M0 0H10V10H0Z M2 2H8V8H2Z"/></svg>"#,
+        &defaults,
+    )
+    .unwrap();
+    let family = svg_document_with_paints(&document, SvgPaintOverrides::default()).unwrap();
+    let layers = family.children()[0].children();
+    assert!((area(&layers[0]).abs() - 64.0).abs() < 1e-8);
+    assert_eq!(
+        layers[0].style().fill_color,
+        Srgb::from_hex("#ff0000").unwrap()
+    );
+    assert_eq!(layers[0].style().fill_opacity, 0.0625);
+    assert!(layers.len() > 2);
+    for stroke in &layers[1..] {
+        assert_eq!(
+            stroke.style().stroke_color,
+            Srgb::from_hex("#0000ff").unwrap()
+        );
+        assert_eq!(stroke.style().stroke_opacity, 0.3);
+        assert_eq!(stroke.style().stroke_width, 3.0);
+    }
+
+    let overridden = svg_document_with_paints(
+        &document,
+        SvgPaintOverrides {
+            fill_opacity: Some(0.9),
+            stroke_opacity: Some(0.7),
+            stroke_width: Some(5.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let layers = overridden.children()[0].children();
+    assert_eq!(layers[0].style().fill_opacity, 0.9);
+    for stroke in &layers[1..] {
+        assert_eq!(stroke.style().stroke_opacity, 0.7);
+        assert_eq!(stroke.style().stroke_width, 5.0);
+    }
+}
+
+#[test]
+fn sized_svg_refinement_keeps_inherited_defaults_in_every_document_parse() {
+    use fmn_library::svg::{
+        DEFAULT_SVG_SCENE_TOLERANCE, SvgDocument, SvgStyleDefaults, svg_document_for_size,
+        svg_document_for_size_with_defaults, svg_document_for_size_with_tolerance_and_defaults,
+    };
+    let source = cubic_svg(16.0);
+    let defaults = SvgStyleDefaults::from_properties([
+        ("fill", "rgba(255, 0, 0, 0.5)"),
+        ("fill-opacity", "0.4"),
+        ("stroke", "blue"),
+        ("stroke-opacity", "0.6"),
+        ("stroke-width", "2"),
+    ])
+    .unwrap();
+    let plain = SvgDocument::parse_with_defaults(source.as_bytes(), &defaults).unwrap();
+    let sized =
+        svg_document_for_size_with_defaults(source.as_bytes(), Some(4.0), None, &defaults).unwrap();
+    assert!(sized.shapes[0].path.num_curves() > plain.shapes[0].path.num_curves());
+    assert_eq!(sized.shapes[0].style, plain.shapes[0].style);
+    assert_eq!(
+        svg_document_for_size_with_defaults(source.as_bytes(), None, None, &defaults).unwrap(),
+        plain,
+    );
+    let finer = svg_document_for_size_with_tolerance_and_defaults(
+        source.as_bytes(),
+        Some(4.0),
+        None,
+        DEFAULT_SVG_SCENE_TOLERANCE / 2.0,
+        &defaults,
+    )
+    .unwrap();
+    assert!(finer.shapes[0].path.num_curves() >= sized.shapes[0].path.num_curves());
+    assert_eq!(finer.shapes[0].style, plain.shapes[0].style);
+    assert_eq!(
+        svg_document_for_size_with_defaults(
+            source.as_bytes(),
+            Some(4.0),
+            None,
+            &SvgStyleDefaults::default(),
+        )
+        .unwrap(),
+        svg_document_for_size(source.as_bytes(), Some(4.0), None).unwrap(),
+    );
+}

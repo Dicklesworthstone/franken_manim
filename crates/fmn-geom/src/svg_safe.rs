@@ -9,9 +9,10 @@
 
 use crate::svg_parser;
 pub use crate::svg_parser::{
-    DEFAULT_SVG_TOLERANCE, LineCap, LineJoin, Paint, SvgElement, SvgEmbeddedImage, SvgError,
-    SvgLimits, SvgShape, SvgShapeKind, SvgStyle, emit_path_data, emit_svg, emit_svg_elements,
-    named_color,
+    DEFAULT_SVG_TOLERANCE, LineCap, LineJoin, MAX_SVG_STYLE_DEFAULT_BYTES,
+    MAX_SVG_STYLE_DEFAULT_PROPERTIES, Paint, SvgElement, SvgEmbeddedImage, SvgError, SvgLimits,
+    SvgShape, SvgShapeKind, SvgStyle, SvgStyleDefaults, emit_path_data, emit_svg,
+    emit_svg_elements, named_color,
 };
 
 const UNSUPPORTED_DECLARATION: &str = concat!(
@@ -57,6 +58,27 @@ impl SvgDocument {
         svg_parser::SvgDocument::parse_with_limits(bytes, limits).map(Into::into)
     }
 
+    /// Parse with inherited paint defaults before the authored root cascade.
+    /// The ordinary UTF-8 admission and document budgets still apply.
+    pub fn parse_with_defaults(
+        bytes: &[u8],
+        defaults: &SvgStyleDefaults,
+    ) -> Result<Self, SvgError> {
+        validate_admission(bytes, &SvgLimits::default())?;
+        svg_parser::SvgDocument::parse_with_defaults(bytes, defaults).map(Into::into)
+    }
+
+    /// Parse with inherited paint defaults and explicit document budgets.
+    pub fn parse_with_limits_and_defaults(
+        bytes: &[u8],
+        limits: &SvgLimits,
+        defaults: &SvgStyleDefaults,
+    ) -> Result<Self, SvgError> {
+        validate_admission(bytes, limits)?;
+        svg_parser::SvgDocument::parse_with_limits_and_defaults(bytes, limits, defaults)
+            .map(Into::into)
+    }
+
     /// Parse with an explicit cubic-reduction error bound in resolved
     /// viewport units, after document transforms. The same UTF-8 admission
     /// and resource budgets apply as for the ordinary parser.
@@ -67,6 +89,21 @@ impl SvgDocument {
     ) -> Result<Self, SvgError> {
         validate_admission(bytes, limits)?;
         svg_parser::SvgDocument::parse_with_tolerance(bytes, limits, tolerance).map(Into::into)
+    }
+
+    /// Parse with inherited paint defaults, explicit document budgets, and a
+    /// cubic-reduction error bound in resolved viewport coordinates.
+    pub fn parse_with_tolerance_and_defaults(
+        bytes: &[u8],
+        limits: &SvgLimits,
+        tolerance: f64,
+        defaults: &SvgStyleDefaults,
+    ) -> Result<Self, SvgError> {
+        validate_admission(bytes, limits)?;
+        svg_parser::SvgDocument::parse_with_tolerance_and_defaults(
+            bytes, limits, tolerance, defaults,
+        )
+        .map(Into::into)
     }
 }
 

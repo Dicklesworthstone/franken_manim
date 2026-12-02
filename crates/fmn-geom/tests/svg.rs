@@ -8,6 +8,7 @@
 //! rewrites the fixture without the flag).
 
 use fmn_core::color::Srgb;
+use fmn_geom::svg::{MAX_SVG_STYLE_DEFAULT_BYTES, SvgStyleDefaults};
 use fmn_geom::{Paint, SvgDocument, SvgError, SvgLimits};
 
 fn fmt(v: f64) -> String {
@@ -1305,4 +1306,228 @@ fn symbol_reference_points_anchor_in_content_coordinates() {
     }
     assert_eq!(doc.shapes[0].path.points().last(), Some(&[41.0, 38.0, 0.0]));
     assert_eq!(doc.shapes[1].path.points().last(), Some(&[41.0, 14.0, 0.0]));
+}
+
+#[test]
+fn inherited_paint_defaults_preserve_alpha_and_yield_to_authored_channel_opacity() {
+    let defaults = SvgStyleDefaults::from_properties([
+        ("fill", "rgba(255, 0, 0, 0.5)"),
+        ("fill-opacity", "40%"),
+        ("stroke", "blue"),
+        ("stroke-opacity", "0.6"),
+        ("stroke-width", "3"),
+    ])
+    .unwrap();
+    let doc = SvgDocument::parse_with_defaults(
+        br#"<svg opacity="0.5">
+          <rect width="10" height="10"/>
+          <g fill-opacity="0.8" stroke-opacity="0.2">
+            <rect width="10" height="10"/>
+          </g>
+        </svg>"#,
+        &defaults,
+    )
+    .unwrap();
+    assert_eq!(doc.shapes.len(), 2);
+    for shape in &doc.shapes {
+        assert_eq!(fmt_paint(&shape.style.fill), "#ff0000");
+        assert_eq!(fmt_paint(&shape.style.stroke), "#0000ff");
+        assert_eq!(shape.style.stroke_width, 3.0);
+        assert_eq!(shape.style.opacity, 0.5);
+    }
+    assert_eq!(doc.shapes[0].style.fill_opacity, 0.2);
+    assert_eq!(doc.shapes[0].style.stroke_opacity, 0.6);
+    assert_eq!(doc.shapes[1].style.fill_opacity, 0.4);
+    assert_eq!(doc.shapes[1].style.stroke_opacity, 0.2);
+}
+
+#[test]
+fn root_group_stylesheets_and_inline_styles_override_import_defaults() {
+    let defaults =
+        SvgStyleDefaults::from_properties([("fill", "red"), ("stroke-width", "3")]).unwrap();
+    let doc = SvgDocument::parse_with_defaults(
+        br#"<svg fill="blue">
+          <style>.accent { fill: lime; stroke-width: 7 } #marked { fill: yellow }</style>
+          <rect width="10" height="10"/>
+          <g fill="green">
+            <rect width="10" height="10"/>
+            <rect class="accent" width="10" height="10"/>
+            <rect id="marked" style="fill:magenta" width="10" height="10"/>
+          </g>
+        </svg>"#,
+        &defaults,
+    )
+    .unwrap();
+    assert_eq!(
+        doc.shapes
+            .iter()
+            .map(|shape| fmt_paint(&shape.style.fill))
+            .collect::<Vec<_>>(),
+        ["#0000ff", "#008000", "#00ff00", "#ff00ff"]
+    );
+    assert_eq!(doc.shapes[0].style.stroke_width, 3.0);
+    assert_eq!(doc.shapes[2].style.stroke_width, 7.0);
+}
+
+#[test]
+fn default_current_color_and_percentage_width_resolve_in_each_viewport() {
+    let defaults = SvgStyleDefaults::from_properties([
+        ("fill", "none"),
+        ("stroke", "currentColor"),
+        ("stroke-width", "10%"),
+    ])
+    .unwrap();
+    let doc = SvgDocument::parse_with_defaults(
+        br#"<svg width="200" height="200" viewBox="0 0 100 100" color="blue">
+          <rect width="10" height="10"/>
+          <svg width="50" height="50" viewBox="0 0 20 20" color="red">
+            <rect width="10" height="10"/>
+          </svg>
+        </svg>"#,
+        &defaults,
+    )
+    .unwrap();
+    assert_eq!(doc.shapes.len(), 2);
+    assert!(doc.shapes.iter().all(|shape| shape.style.fill.is_none()));
+    assert_eq!(fmt_paint(&doc.shapes[0].style.stroke), "#0000ff");
+    assert_eq!(doc.shapes[0].style.stroke_width, 20.0);
+    assert_eq!(fmt_paint(&doc.shapes[1].style.stroke), "#ff0000");
+    assert_eq!(doc.shapes[1].style.stroke_width, 10.0);
+    assert_eq!(doc.shapes[0].path.points()[0], [20.0, 20.0, 0.0]);
+    assert_eq!(doc.shapes[1].path.points()[0], [50.0, 50.0, 0.0]);
+}
+
+#[test]
+fn svg_initial_values_remain_distinct_from_import_defaults() {
+    let defaults = SvgStyleDefaults::from_properties([
+        ("fill", "red"),
+        ("fill-opacity", "0.25"),
+        ("stroke", "blue"),
+        ("stroke-width", "4pt"),
+    ])
+    .unwrap();
+    let doc = SvgDocument::parse_with_defaults(
+        br#"<svg>
+          <rect fill="initial" fill-opacity="initial" stroke="initial"
+                stroke-width="initial" width="1" height="1"/>
+          <rect fill="unset" fill-opacity="inherit" width="1" height="1"/>
+        </svg>"#,
+        &defaults,
+    )
+    .unwrap();
+    assert_eq!(fmt_paint(&doc.shapes[0].style.fill), "#000000");
+    assert_eq!(doc.shapes[0].style.fill_opacity, 1.0);
+    assert!(doc.shapes[0].style.stroke.is_none());
+    assert_eq!(doc.shapes[0].style.stroke_width, 1.0);
+    assert_eq!(fmt_paint(&doc.shapes[1].style.fill), "#ff0000");
+    assert_eq!(doc.shapes[1].style.fill_opacity, 0.25);
+    assert_eq!(doc.shapes[1].style.stroke_width, 4.0 * (96.0 / 72.0));
+
+    let source = br#"<svg><path d="M0 0Q3 5 7 0"/></svg>"#;
+    let ordinary = SvgDocument::parse(source).unwrap();
+    for defaults in [
+        SvgStyleDefaults::default(),
+        SvgStyleDefaults::from_properties([
+            ("fill", "inherit"),
+            ("fill-opacity", "unset"),
+            ("stroke", "initial"),
+            ("stroke-opacity", "initial"),
+            ("stroke-width", "inherit"),
+        ])
+        .unwrap(),
+    ] {
+        assert_eq!(
+            SvgDocument::parse_with_defaults(source, &defaults).unwrap(),
+            ordinary
+        );
+    }
+}
+
+#[test]
+fn style_defaults_refuse_bad_values_external_references_and_unbounded_input() {
+    for (name, value) in [
+        ("fill", "not-a-color"),
+        ("fill-opacity", "NaN"),
+        ("stroke-opacity", "inf"),
+        ("stroke-width", "-1"),
+        ("stroke-width", "1e308in"),
+        ("fill", "revert"),
+    ] {
+        assert!(
+            SvgStyleDefaults::from_properties([(name, value)]).is_err(),
+            "{name}: {value}"
+        );
+    }
+    assert!(matches!(
+        SvgStyleDefaults::from_properties([("fill", "url(https://example.invalid/paint)")]),
+        Err(SvgError::ExternalRef { .. })
+    ));
+    for properties in [
+        vec![("opacity", "0.5")],
+        vec![("fill", "red"), ("fill", "blue")],
+        vec![
+            ("fill", "red"),
+            ("fill-opacity", "1"),
+            ("stroke", "blue"),
+            ("stroke-opacity", "1"),
+            ("stroke-width", "2"),
+            ("color", "green"),
+        ],
+    ] {
+        assert!(matches!(
+            SvgStyleDefaults::from_properties(properties),
+            Err(SvgError::InvalidStyleDefaults { .. })
+        ));
+    }
+    let boundary_value = format!("{}red", " ".repeat(MAX_SVG_STYLE_DEFAULT_BYTES - 7));
+    assert!(SvgStyleDefaults::from_properties([("fill", boundary_value.as_str())]).is_ok());
+    let oversized = format!(" {boundary_value}");
+    assert!(matches!(
+        SvgStyleDefaults::from_properties([("fill", oversized.as_str())]),
+        Err(SvgError::InvalidStyleDefaults { .. })
+    ));
+}
+
+#[test]
+fn defaults_do_not_bypass_document_admission_limits_or_named_feature_refusals() {
+    let defaults = SvgStyleDefaults::from_properties([("fill", "red")]).unwrap();
+    assert!(matches!(
+        SvgDocument::parse_with_defaults(&[0xff], &defaults),
+        Err(SvgError::NotUtf8 { .. })
+    ));
+    assert!(matches!(
+        SvgDocument::parse_with_defaults("<!12345¤><svg/>".as_bytes(), &defaults),
+        Err(SvgError::Malformed { .. })
+    ));
+    assert!(matches!(
+        SvgDocument::parse_with_limits_and_defaults(
+            b"<svg/>",
+            &SvgLimits {
+                max_bytes: 5,
+                ..Default::default()
+            },
+            &defaults,
+        ),
+        Err(SvgError::TooLarge { .. })
+    ));
+    assert!(matches!(
+        SvgDocument::parse_with_tolerance_and_defaults(
+            br#"<svg><rect width="1" height="1"/></svg>"#,
+            &SvgLimits {
+                max_output_points: 1,
+                ..Default::default()
+            },
+            0.01,
+            &defaults,
+        ),
+        Err(SvgError::TooManyPoints { .. })
+    ));
+    let paint_server = SvgStyleDefaults::from_properties([("fill", "url(#paint)")]).unwrap();
+    assert!(matches!(
+        SvgDocument::parse_with_defaults(
+            br#"<svg><defs><linearGradient id="paint"/></defs><rect width="1" height="1"/></svg>"#,
+            &paint_server,
+        ),
+        Err(SvgError::UnsupportedFeature { .. })
+    ));
 }
