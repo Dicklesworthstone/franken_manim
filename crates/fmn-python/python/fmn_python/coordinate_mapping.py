@@ -6,6 +6,8 @@ This is the host's existing coordinate adapter, not a geometry/renderer owner.
 """
 from __future__ import annotations
 
+from functools import wraps
+from numbers import Real
 import math
 import struct
 import sys
@@ -122,6 +124,9 @@ def install_coordinate_labels(native):
             if getattr(formatter, "__func__", None) is stock_label:
                 stock_options(kwargs)
             kwargs = options(dict(kwargs, font_size=font_size))
+            if x_values is None and (getattr(self, "numbers_to_show", None) is not None
+                                     or getattr(self, "exclude_zero_from_default_numbers", False)):
+                x_values = self.default_numbers_to_display()
             if x_values is None:
                 x_values = (_label_ticks(np, parameters, self.include_tip)
                             if (getattr(self.get_tick_range, "__func__", None) is stock_ticks
@@ -142,7 +147,35 @@ def install_coordinate_labels(native):
 
     add_numbers.__module__ = Line.__module__
     add_numbers.__qualname__ = Line.__qualname__ + ".add_numbers"
-    Line.add_numbers = add_numbers
+    def default_numbers_to_display(self):
+        shown = getattr(self, "numbers_to_show", None)
+        if shown is not None:
+            return _label_values(shown, "number-line labels")
+        low, high, step = self.x_min, self.x_max, self.x_step
+        first = getattr(self, "leftmost_tick", None)
+        if first is None:
+            first = math.ceil(low / step) * step
+        lo, hi = math.floor(first), math.ceil(high)
+        if hi - lo > _MAX_LABELS:
+            raise ValueError("number-line labels exceed the 4096-label budget")
+        shown = range(lo, hi)
+        excluded = self.numbers_to_exclude
+        excluded = set(() if excluded is None else _label_values(excluded, "excluded labels"))
+        if getattr(self, "exclude_zero_from_default_numbers", False):
+            excluded.add(0)
+        return [v for v in _label_values(shown, "number-line labels") if v not in excluded]
+
+    @wraps(add_numbers)
+    def numbered(self, *args, **kwargs):
+        # The old `add_numbers(-1, 1)` form supplies one real value per
+        # argument. Modern positional (values, excluding, font_size) starts
+        # with an iterable and keeps normal Python argument binding.
+        if args and isinstance(args[0], Real):
+            add_numbers(self, args, **kwargs)
+            return self
+        return add_numbers(self, *args, **kwargs)
+
+    Line.add_numbers = numbered
 
     def chart_axes(self):
         axes = tuple(itertools.islice(iter(self.get_axes()), 2))
@@ -215,7 +248,7 @@ def install_coordinate_labels(native):
         if chart_axes(self) != (axes, ranges):
             raise RuntimeError("coordinate axes or ranges changed while preparing labels")
 
-    def add_coordinate_labels(self, x_values=None, y_values=None, excluding=(0,), **kwargs):
+    def axis_labels(self, x_values, y_values, excluding, kwargs, *, attach_to_axes):
         axes, ranges, ids, before = enter_chart(self)
         try:
             stock_options(kwargs)
@@ -236,7 +269,9 @@ def install_coordinate_labels(native):
                     # range. The stock one is computed under the label budget
                     # (as NumberLine.add_numbers does); an authored override
                     # is honoured.
-                    if not isinstance(axis, Line):
+                    if not attach_to_axes and isinstance(axis, Line):
+                        values = axis.default_numbers_to_display()
+                    elif not isinstance(axis, Line):
                         values = _label_ticks(np, ranges[index], axis_config(self, index).get("include_tip", False))
                     elif (getattr(axis.get_tick_range, "__func__", None) is stock_ticks
                           and getattr(axis, "leftmost_tick", None) is None):
@@ -255,13 +290,24 @@ def install_coordinate_labels(native):
             # also keeps the pair as self.coordinate_labels and returns it; that
             # group is an unparented view, so a copy of the chart shares it as
             # the Reference's copy does, while deepcopy and pickle remap it.
-            for axis, group in zip(axes, groups):
-                axis.add(group)
-                axis.numbers = group
+            if attach_to_axes:
+                for axis, group in zip(axes, groups):
+                    axis.add(group)
+                    axis.numbers = group
             self.coordinate_labels = Group(*groups)
             return self.coordinate_labels
         finally:
             active.difference_update(ids)
+
+    def add_coordinate_labels(self, x_values=None, y_values=None, excluding=(0,), **kwargs):
+        return axis_labels(self, x_values, y_values, excluding, kwargs, attach_to_axes=True)
+
+    def get_coordinate_labels(self, x_vals=None, y_vals=None, excluding=None, **kwargs):
+        return axis_labels(self, x_vals, y_vals, excluding, kwargs, attach_to_axes=False)
+
+    def add_coordinates(self, *args, **kwargs):
+        self.add(self.get_coordinate_labels(*args, **kwargs))
+        return self
 
     def complex_value(value):
         if isinstance(value, (tuple, list, np.ndarray)):
@@ -270,18 +316,21 @@ def install_coordinate_labels(native):
             return complex(float(value[0]), float(value[1]))
         return complex(value)
 
-    def complex_coordinate_labels(self, numbers=None, skip_first=True, font_size=36, **kwargs):
+    def complex_labels(self, numbers, skip_first, font_size, kwargs, *, attach):
         axes, ranges, ids, before = enter_chart(self)
         try:
             stock_options(kwargs)
             kwargs = options(dict(kwargs, font_size=font_size))
             if numbers is None:
                 if getattr(self.get_default_coordinate_values, "__func__", None) is stock_complex_defaults:
-                    ticks = [axis.get_tick_range() if getattr(axis, "leftmost_tick", None) is not None
-                             else _label_ticks(np, terms, axis_config(self, index).get("include_tip", False))
-                             for index, (axis, terms) in enumerate(zip(axes, ranges))]
-                    if skip_first:
-                        ticks = [values[1:] for values in ticks]
+                    if not attach and all(isinstance(axis, Line) for axis in axes):
+                        ticks = [axis.default_numbers_to_display() for axis in axes]
+                    else:
+                        ticks = [axis.get_tick_range() if getattr(axis, "leftmost_tick", None) is not None
+                                 else _label_ticks(np, terms, axis_config(self, index).get("include_tip", False))
+                                 for index, (axis, terms) in enumerate(zip(axes, ranges))]
+                        if skip_first:
+                            ticks = [values[1:] for values in ticks]
                     numbers = [*ticks[0], *(complex(0, v) for v in ticks[1] if v != 0)]
                 else:
                     numbers = self.get_default_coordinate_values(skip_first)
@@ -299,17 +348,32 @@ def install_coordinate_labels(native):
                 group.set_submobjects([])
             group = Group(*labels)
             check_chart(self, axes, ranges, before)
-            self.add(group)
+            if attach:
+                self.add(group)
             self.coordinate_labels = group
-            return self
+            return group
         finally:
             active.difference_update(ids)
 
-    for cls, method in ((Axes, add_coordinate_labels), (Complex, complex_coordinate_labels)):
-        method.__name__ = "add_coordinate_labels"
+    def complex_coordinate_labels(self, numbers=None, skip_first=True, font_size=36, **kwargs):
+        complex_labels(self, numbers, skip_first, font_size, kwargs, attach=True)
+        return self
+
+    def complex_get_labels(self, *numbers, font_size=36, **kwargs):
+        return complex_labels(self, numbers or None, False, font_size, kwargs, attach=False)
+
+    for cls, name, method in (
+        (Line, "default_numbers_to_display", default_numbers_to_display),
+        (Axes, "get_coordinate_labels", get_coordinate_labels),
+        (Axes, "add_coordinates", add_coordinates),
+        (Complex, "get_coordinate_labels", complex_get_labels),
+        (Axes, "add_coordinate_labels", add_coordinate_labels),
+        (Complex, "add_coordinate_labels", complex_coordinate_labels),
+    ):
+        method.__name__ = name
         method.__module__ = cls.__module__
-        method.__qualname__ = cls.__qualname__ + ".add_coordinate_labels"
-        cls.add_coordinate_labels = method
+        method.__qualname__ = cls.__qualname__ + "." + name
+        setattr(cls, name, method)
     # Do not pass through the old plane wrapper's unbounded tuple conversion.
     Plane.add_coordinate_labels = add_coordinate_labels
     g["_FMN_COORDINATE_LABELS_INSTALLED"] = True

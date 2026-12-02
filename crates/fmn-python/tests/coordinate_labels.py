@@ -19,6 +19,35 @@ class NumberLineLabelsTests(unittest.TestCase):
         for actual, expected in zip(a, b):
             np.testing.assert_allclose(actual.get_points(), expected.get_points(), atol=2e-6)
 
+    def test_variadic_numbers_preserve_order_geometry_and_line_chaining(self):
+        line = m.NumberLine((-2, 2, 1))
+        self.assertIs(line.add_numbers(-1, 1, excluding=[0], font_size=20), line)
+        expected = m.NumberLine((-2, 2, 1)).add_numbers([-1, 1], [0], 20)
+        self.assert_points(line.numbers, expected)
+        self.assertEqual([label.get_value() for label in line.numbers], [-1, 1])
+
+    def test_chart_can_prepare_labels_then_adopt_them_as_one_family(self):
+        chart = m.Axes(x_range=(-2, 2), y_range=(-1, 1))
+        before = tuple(chart.submobjects)
+        groups = chart.get_coordinate_labels([-2, 2], [-1, 1])
+        self.assertEqual(tuple(chart.submobjects), before)
+        self.assertEqual([len(group) for group in groups], [2, 2])
+        self.assertNotIn(groups[0], chart.x_axis.submobjects)
+        self.assertIs(chart.add_coordinates([-2, 2], [-1, 1]), chart)
+        self.assertIs(chart.submobjects[-1], chart.coordinate_labels)
+        scene = m.Scene()
+        scene.add(chart)
+        self.assertTrue(chart.coordinate_labels[1][1]._is_bound())
+
+        plane = m.ComplexPlane(x_range=(-1, 1), y_range=(-1, 1))
+        before = tuple(plane.submobjects)
+        labels = plane.get_coordinate_labels(1j, -1, -1j, 1)
+        self.assertEqual(len(labels), 4)
+        self.assertEqual(tuple(plane.submobjects), before)
+        self.assertIs(plane.add_coordinates(1j, -1), plane)
+        self.assertIs(plane.submobjects[-1], plane.coordinate_labels)
+        self.assertEqual(len(plane.coordinate_labels), 2)
+
     def test_vertical_line_labels_have_actual_numeric_spacing(self):
         line = m.NumberLine((-2, 2, 1)).rotate(m.PI / 2)
         labels = line.add_numbers([-1, 0, 1], direction=m.RIGHT, buff=.2)

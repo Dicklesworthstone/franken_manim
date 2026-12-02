@@ -90,6 +90,8 @@ def install_number_line_lifecycle(native):
         decimal = _config(options.pop("decimal_number_config", {"num_decimal_places": 0, "font_size": 36}), "NumberLine.decimal_number_config")
         excluded = options.pop("numbers_to_exclude", None)
         excluded = None if excluded is None else _values(excluded, "NumberLine.numbers_to_exclude")
+        self.exclude_zero_from_default_numbers = bool(options.pop("exclude_zero_from_default_numbers", False))
+        self.numbers_to_show = shown
         self.unit_size = unit_size
         self.x_range = terms
         self.x_min, self.x_max, self.x_step = terms
