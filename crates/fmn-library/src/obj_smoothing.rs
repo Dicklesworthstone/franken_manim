@@ -35,45 +35,6 @@ impl Scaled {
         }
     }
 
-    fn difference(point: f64, origin: f64) -> Self {
-        let delta = point - origin;
-        if delta.is_finite() {
-            Self::new(delta, 0)
-        } else {
-            // Only this coordinate needs the extra exponent. Halving the
-            // entire point could erase a subnormal on an independent axis.
-            Self::new(point * 0.5 - origin * 0.5, 1)
-        }
-    }
-
-    fn determinant(a: Self, b: Self, c: Self, d: Self) -> Self {
-        let ab = a.significand * b.significand;
-        let cd = c.significand * d.significand;
-        let ab_exp = a.exponent + b.exponent;
-        let cd_exp = c.exponent + d.exponent;
-        // Each nonzero significand has magnitude in [1, 2). Only products
-        // with nearby exponents can cancel. Align their exact 106-bit
-        // products before subtracting; at most 108 magnitude bits are needed.
-        if ab != 0.0 && cd != 0.0 && ab.signum() == cd.signum() && ab_exp.abs_diff(cd_exp) <= 2 {
-            let integer = |value: f64| {
-                let fraction = value.to_bits() & ((1_u64 << 52) - 1);
-                let mantissa = i128::from((1_u64 << 52) | fraction);
-                if value.is_sign_negative() {
-                    -mantissa
-                } else {
-                    mantissa
-                }
-            };
-            let base = ab_exp.min(cd_exp);
-            let left = (integer(a.significand) * integer(b.significand)) << (ab_exp - base);
-            let right = (integer(c.significand) * integer(d.significand)) << (cd_exp - base);
-            #[allow(clippy::cast_precision_loss)]
-            let difference = (left - right) as f64;
-            return Self::new(difference, base - 104);
-        }
-        Self::new(ab, ab_exp).add(Self::new(-cd, cd_exp))
-    }
-
     fn add(self, other: Self) -> Self {
         if self.significand == 0.0 {
             return other;
@@ -88,6 +49,112 @@ impl Scaled {
     fn at(self, exponent: i32) -> f64 {
         scalbn(self.significand, self.exponent - exponent)
     }
+}
+
+/// Return the signed integer significand and its power-of-two exponent.
+/// Subnormals share the exponent of the smallest normal significand.
+fn dyadic(value: f64) -> (i128, i32) {
+    let bits = value.to_bits();
+    let field = ((bits >> 52) & 0x7ff) as i32;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let mantissa = i128::from(if field == 0 {
+        fraction
+    } else {
+        fraction | (1 << 52)
+    });
+    (
+        if value.is_sign_negative() {
+            -mantissa
+        } else {
+            mantissa
+        },
+        field.max(1) - 1075,
+    )
+}
+
+/// Twice the projected signed area, using the original vertex coordinates.
+/// Rounded edge differences can be identical even when all three source
+/// vertices are distinct. In the conditioned path, sum the six shoelace
+/// products exactly before converting their difference to floating point.
+fn projected_area(points: [Vec3; 3], x: usize, y: usize) -> Scaled {
+    // Finite binary64 products span bits -2148..=2047. Six such terms fit
+    // in 66 base-2^64 digits, including the carry. Signed i128 digits leave
+    // room to accumulate all six contributions before carrying.
+    const BASE_EXP: i32 = -2148;
+    const DIGITS: usize = 66;
+    const MASK: i128 = u64::MAX as i128;
+    let mut digits = [0_i128; DIGITS];
+    let mut highest = 0;
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        for (a, b, wind) in [(x, y, 1), (y, x, -1)] {
+            let (am, ae) = dyadic(points[i][a]);
+            let (bm, be) = dyadic(points[j][b]);
+            let term = am * bm * wind;
+            if term == 0 {
+                continue;
+            }
+            let magnitude = term.unsigned_abs();
+            let offset = (ae + be - BASE_EXP) as usize;
+            let digit = offset / 64;
+            let shift = offset % 64;
+            let low = magnitude << shift;
+            digits[digit] += term.signum() * i128::from(low as u64);
+            digits[digit + 1] += term.signum() * i128::from((low >> 64) as u64);
+            if shift > 0 {
+                digits[digit + 2] +=
+                    term.signum() * i128::from((magnitude >> (128 - shift)) as u64);
+            }
+            highest = highest.max(digit + 2);
+        }
+    }
+
+    let digits = &mut digits[..=highest];
+    let carry = |digits: &mut [i128]| {
+        for i in 0..digits.len() - 1 {
+            digits[i + 1] += digits[i] >> 64;
+            digits[i] &= MASK;
+        }
+    };
+    carry(digits);
+    let negative = digits[highest] < 0;
+    if negative {
+        for digit in &mut *digits {
+            *digit = -*digit;
+        }
+        carry(digits);
+    }
+    let Some(top) = digits.iter().rposition(|&digit| digit != 0) else {
+        return Scaled::default();
+    };
+    // Keep the leading 53 bits and round once, using every lower bit to
+    // distinguish exact ties. Orientation is fixed before this rounding.
+    let last = digits[top] as u64;
+    let last_bit = top * 64 + 63 - last.leading_zeros() as usize;
+    let discard = last_bit.saturating_sub(52);
+    let index = discard / 64;
+    let shift = discard % 64;
+    let mut leading = (digits[index] as u64) >> shift;
+    if shift != 0 && index < top {
+        leading |= (digits[index + 1] as u64) << (64 - shift);
+    }
+    if discard > 0 {
+        let guard = discard - 1;
+        let word = guard / 64;
+        let mask = 1_i128 << (guard % 64);
+        if digits[word] & mask != 0
+            && (leading & 1 != 0
+                || digits[word] & (mask - 1) != 0
+                || digits[..word].iter().any(|&digit| digit != 0))
+        {
+            leading += 1;
+        }
+    }
+    let magnitude = leading as f64;
+    Scaled::new(
+        if negative { -magnitude } else { magnitude },
+        BASE_EXP + discard as i32,
+    )
 }
 
 #[derive(Clone, Copy, Default)]
@@ -123,15 +190,8 @@ impl Area {
                 return Self(area.map(|value| Scaled::new(value, 0)));
             }
         }
-        let edge = |point: Vec3| {
-            std::array::from_fn::<_, 3, _>(|i| Scaled::difference(point[i], origin[i]))
-        };
-        let a = edge(previous);
-        let b = edge(next);
         Self(std::array::from_fn(|i| {
-            let j = (i + 1) % 3;
-            let k = (i + 2) % 3;
-            Scaled::determinant(a[j], b[k], a[k], b[j])
+            projected_area([origin, previous, next], (i + 1) % 3, (i + 2) % 3)
         }))
     }
 

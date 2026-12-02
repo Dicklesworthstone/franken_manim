@@ -1378,6 +1378,32 @@ f 2//2 4//4 3//3
     }
 
     #[test]
+    fn source_area_survives_rounded_edge_differences_at_every_corner() {
+        // From the remote corner the two rounded edges are identical, even
+        // though the other two corners are a full unit apart along X and Y.
+        for exponent in [-700, 0, 700] {
+            let unit = 2.0_f64.powi(exponent);
+            let far = unit * 2.0_f64.powi(56);
+            let vertices = format!("v {far:e} {far:e} 0\nv {unit:e} 0 0\nv 0 {unit:e} 0\n");
+            for (order, z) in [
+                ("1 2 3", -1.0),
+                ("2 3 1", -1.0),
+                ("3 1 2", -1.0),
+                ("1 3 2", 1.0),
+                ("3 2 1", 1.0),
+                ("2 1 3", 1.0),
+            ] {
+                let mesh =
+                    ObjMesh::parse(format!("{vertices}s 1\nf {order}\n").as_bytes()).unwrap();
+                assert_eq!(mesh.face_normal(0), [0.0, 0.0, z]);
+                for corner in mesh.triangles[0] {
+                    assert_eq!(mesh.normals[corner.normal.unwrap()], [0.0, 0.0, z]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn authored_normal_direction_is_independent_of_magnitude() {
         for scale in [1.0, 1e-200, 1e200, f64::from_bits(1)] {
             // The authored normal deliberately differs from the +Z face
