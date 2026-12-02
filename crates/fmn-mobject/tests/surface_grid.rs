@@ -1,6 +1,10 @@
 //! Real Marionette UV alignment, including ownership and refusal paths.
-use fmn_mobject::stage::prepare_surface_grid_alignment;
-use fmn_mobject::{Mob, Mobject, RecordBuffer, RecordSchema, RenderPrimitive, Stage, StageError};
+use fmn_mobject::stage::{
+    SURFACE_VALIDITY_FIELD, prepare_surface_grid_alignment, with_surface_validity,
+};
+use fmn_mobject::{
+    Mob, Mobject, RecordBuffer, RecordSchema, RenderPrimitive, Snapshot, Stage, StageError,
+};
 
 fn grid(stage: &mut Stage, shape: (usize, usize)) -> Mob {
     let schema = RecordSchema::new(
@@ -193,6 +197,64 @@ fn prepared_alignment_does_not_overwrite_subsequent_live_record_edits() {
     ));
     assert_eq!(stage.get(a).unwrap().buffer.len(), 4);
     assert_eq!(view.read(0, "custom").unwrap(), [42.0]);
+}
+
+#[test]
+fn schema_promotion_preserves_late_lock_policy_and_durability() {
+    for automatic in [false, true] {
+        let mut stage = Stage::new();
+        let source = grid(&mut stage, (2, 2));
+        let peer = grid(&mut stage, (2, 2));
+        let peer_buffer = &mut stage.get_mut(peer).unwrap().buffer;
+        *peer_buffer = with_surface_validity(peer_buffer, &[1.0; 4]).unwrap();
+        stage
+            .get_mut(source)
+            .unwrap()
+            .buffer
+            .lock_automatic_data(["point", "custom"]);
+        let (update, _) =
+            prepare_surface_grid_alignment(stage.get(source).unwrap(), stage.get(peer).unwrap())
+                .unwrap();
+
+        // A later explicit request takes ownership even though the records
+        // still match the prepared update. Automatic replacements stay transient.
+        let buffer = &mut stage.get_mut(source).unwrap().buffer;
+        if automatic {
+            buffer.lock_automatic_data(["rgba"]);
+        } else {
+            buffer.lock_data(["rgba"]);
+        }
+        let frozen = stage.snapshot();
+        stage
+            .apply_surface_grid_update(source, update.unwrap())
+            .unwrap();
+        assert_grid(&stage, source, (2, 2));
+        let buffer = &stage.get(source).unwrap().buffer;
+        assert_eq!(buffer.schema().field_width(SURFACE_VALIDITY_FIELD), Some(1));
+        assert_eq!(buffer.locked_keys(), vec!["rgba"]);
+        assert_eq!(buffer.has_automatic_locks(), automatic);
+
+        let frozen_stage = frozen.materialize();
+        let buffer = &frozen_stage.get(source).unwrap().buffer;
+        assert_eq!(buffer.schema().field_width(SURFACE_VALIDITY_FIELD), None);
+        assert_eq!(buffer.locked_keys(), vec!["rgba"]);
+        assert_eq!(buffer.has_automatic_locks(), automatic);
+
+        let handle = stage.snapshot_handle(source).unwrap();
+        let bytes = stage.snapshot_bytes().unwrap();
+        let mut restored = Stage::new();
+        let snapshot = Snapshot::from_bytes(&bytes, &restored).unwrap();
+        restored.restore(&snapshot.snapshot);
+        let source = restored
+            .resolve_snapshot_handle(handle.0, handle.1)
+            .unwrap();
+        let buffer = &restored.get(source).unwrap().buffer;
+        assert_eq!(
+            buffer.locked_keys(),
+            if automatic { vec![] } else { vec!["rgba"] }
+        );
+        assert!(!buffer.has_automatic_locks());
+    }
 }
 
 #[test]

@@ -1260,6 +1260,8 @@ impl RecordBuffer {
     }
 
     /// Independent deep copy (mobject `copy()` semantics, §8.3).
+    /// Explicit locks remain part of the copied policy; automatic equality
+    /// locks belong to the original animation and must not constrain the copy.
     #[must_use]
     pub fn deep_clone(&self) -> Self {
         Self {
@@ -1268,8 +1270,12 @@ impl RecordBuffer {
             len: self.len,
             defaults: self.defaults.clone(),
             face_order: self.face_order.clone(),
-            locked: self.locked.clone(),
-            automatic_locks: self.automatic_locks,
+            locked: if self.automatic_locks {
+                empty_locked_set()
+            } else {
+                self.locked.clone()
+            },
+            automatic_locks: false,
         }
     }
 

@@ -1558,7 +1558,9 @@ impl Stage {
             point_revision: entry.buffer.field_revision("point"),
         };
         entry.render_primitive = render_primitive;
-        entry.buffer.discard_incompatible_face_order(render_primitive);
+        entry
+            .buffer
+            .discard_incompatible_face_order(render_primitive);
         entry.image_revision = u64::from(image.is_some());
         entry.image = image;
         let mob = self.alloc(entry);
@@ -2643,7 +2645,9 @@ impl Stage {
             point_revision: entry.buffer.field_revision("point"),
         };
         entry.render_primitive = render_primitive;
-        entry.buffer.discard_incompatible_face_order(render_primitive);
+        entry
+            .buffer
+            .discard_incompatible_face_order(render_primitive);
         entry.image_revision = u64::from(image.is_some());
         entry.image = image;
         entry.placement = Placement::IDENTITY;

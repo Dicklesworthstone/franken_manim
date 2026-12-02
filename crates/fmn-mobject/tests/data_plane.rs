@@ -547,8 +547,12 @@ fn lock_identity_preserves_clones_but_distinguishes_explicit_relocking() {
     buffer.lock_automatic_data(["point", "fill_rgba"]);
     assert!(buffer.has_automatic_locks());
     assert!(buffer.snapshot_clone().has_automatic_locks());
-    assert!(buffer.deep_clone().has_automatic_locks());
+    let independent = buffer.deep_clone();
+    assert!(!independent.has_automatic_locks());
+    assert!(independent.locked_keys().is_empty());
     let automatic = buffer.lock_identity();
+    assert!(automatic.matches(&buffer.snapshot_clone()));
+    assert!(!automatic.matches(&independent));
     buffer.lock_data(["point", "fill_rgba"]);
     assert!(!buffer.has_automatic_locks());
     assert!(!automatic.matches(&buffer));

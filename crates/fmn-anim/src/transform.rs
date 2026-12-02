@@ -109,7 +109,6 @@ pub fn interpolate_fields(
     );
 }
 
-#[allow(clippy::cast_possible_truncation)]
 pub(crate) fn interpolate_fields_with_scratch(
     stage: &mut Stage,
     submob: Mob,
@@ -119,6 +118,20 @@ pub(crate) fn interpolate_fields_with_scratch(
     path: PathFunc,
     scratch: &mut FieldInterpolationScratch,
 ) {
+    interpolate_fields_with_lock_validation(stage, submob, from, to, alpha, path, scratch, false);
+}
+
+#[allow(clippy::cast_possible_truncation, clippy::too_many_arguments)]
+fn interpolate_fields_with_lock_validation(
+    stage: &mut Stage,
+    submob: Mob,
+    from: Mob,
+    to: Mob,
+    alpha: f64,
+    path: PathFunc,
+    scratch: &mut FieldInterpolationScratch,
+    automatic_locks_validated: bool,
+) {
     let Some(entry) = stage.get(submob) else {
         return;
     };
@@ -126,6 +139,9 @@ pub(crate) fn interpolate_fields_with_scratch(
     // must follow the same interpolation as a visible member, including
     // after Write temporarily installs the outline's transparent style.
     let defaults_only = entry.buffer.is_empty();
+    // Only the Transform that just checked its endpoints may trust inferred
+    // equality. Other interpolation callers still honor explicit lock_data.
+    let respect_locks = automatic_locks_validated || !entry.buffer.has_automatic_locks();
     let Some((from_placement, to_placement)) = stage.placement(from).zip(stage.placement(to))
     else {
         return;
@@ -195,6 +211,7 @@ pub(crate) fn interpolate_fields_with_scratch(
         // world-space write whenever vertices are materialized for a live view.
         if (defaults_only && pointlike)
             || (!(sync_world && pointlike)
+                && respect_locks
                 && stage
                     .get(submob)
                     .is_none_or(|entry| entry.buffer.is_locked(&field.name)))
@@ -503,6 +520,13 @@ fn lock_matching_data(
         };
         if ea.buffer.schema() != eb.buffer.schema() {
             continue; // Reference: skip on dtype mismatch
+        }
+        // A caller's explicit mask owns the complete lock policy. The record
+        // carries either manual or automatic locks, so do not replace a manual
+        // subset with inferred equality locks for the remaining fields.
+        if !destination.buffer.has_automatic_locks() && !destination.buffer.locked_keys().is_empty()
+        {
+            continue;
         }
         let matching: Vec<MatchingFieldLock> = ea
             .buffer
@@ -819,6 +843,15 @@ impl Animation for Transform {
         if !stage.contains(self.target) {
             return Err(AnimError::StaleHandle(self.target));
         }
+        // Equality proved for another active Transform does not describe this
+        // animation's endpoints or starting-copy preparation.
+        for member in stage.family(mobject) {
+            if let Some(entry) = stage.get_mut(member)
+                && entry.buffer.has_automatic_locks()
+            {
+                entry.buffer.unlock_data();
+            }
+        }
         // A self-target is a live begin-time recipe (used by the grow family),
         // not an endpoint that may alias interpolation's destination. Freeze
         // it before taking/preparing the starting copy, on every begin/replay.
@@ -950,7 +983,7 @@ impl Animation for Transform {
             return; // rows are triples once begin has run
         };
         self.refresh_matching_data(stage, submob, starting, target);
-        interpolate_fields_with_scratch(
+        interpolate_fields_with_lock_validation(
             stage,
             submob,
             starting,
@@ -958,6 +991,7 @@ impl Animation for Transform {
             sub_alpha,
             self.path,
             &mut self.interpolation_scratch,
+            true,
         );
     }
 }

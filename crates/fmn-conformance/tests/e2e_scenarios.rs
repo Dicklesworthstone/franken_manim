@@ -11949,6 +11949,21 @@ fn render_certified_doc_with_plan(stage: &Stage, plan: &mut RenderPlan) -> Vec<u
 /// Initially equal Transform endpoints stay live through real Scene capture
 /// when only the target carries a geometry and opacity updater.
 fn lifecycle_transform_target_updaters_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    lifecycle_transform_target_writes_run(ctx, false)
+}
+
+/// A separate scene updater can attach a foreign view after Transform begins.
+/// Initially equal endpoints still have to observe its revision-free writes.
+fn lifecycle_transform_foreign_target_writes_run(
+    ctx: &mut RunCtx,
+) -> Result<RunOutcome, ScenarioError> {
+    lifecycle_transform_target_writes_run(ctx, true)
+}
+
+fn lifecycle_transform_target_writes_run(
+    ctx: &mut RunCtx,
+    foreign_writes: bool,
+) -> Result<RunOutcome, ScenarioError> {
     use std::cell::Cell;
     use std::rc::Rc;
 
@@ -11957,6 +11972,7 @@ fn lifecycle_transform_target_updaters_run(ctx: &mut RunCtx) -> Result<RunOutcom
         source: Option<Mob>,
         initial: Option<fmn_mobject::Snapshot>,
         calls: Rc<Cell<u64>>,
+        foreign_writes: bool,
     }
 
     impl SceneProgram for TargetUpdaterProgram {
@@ -11981,24 +11997,66 @@ fn lifecycle_transform_target_updaters_run(ctx: &mut RunCtx) -> Result<RunOutcom
             self.initial = Some(scene.stage().snapshot());
             let target = scene.stage_mut().copy_family(source)?;
             let calls = Rc::clone(&self.calls);
-            scene.stage_mut().add_dt_updater(
-                target,
-                move |stage, mob, dt| {
-                    calls.set(calls.get() + 1);
-                    let buffer = &mut stage.get_mut(mob).expect("live target").buffer;
-                    let mut points = buffer.read_column("point").expect("square points");
-                    let mut fill = buffer.read_column("fill_rgba").expect("square fill");
-                    for point in points.chunks_exact_mut(3) {
-                        point[0] += dt as f32;
-                    }
-                    for color in fill.chunks_exact_mut(4) {
-                        color[3] += (dt / 2.0) as f32;
-                    }
-                    buffer.write_range("point", 0, &points);
-                    buffer.write_range("fill_rgba", 0, &fill);
-                },
-                false,
-            )?;
+            if self.foreign_writes {
+                // Keep the endpoints updater-free at admission. The transparent
+                // controller writes during the scene updater step, after this
+                // frame's interpolation, and exports its view only on its first
+                // positive-dt tick. Neither begin-time updater checks nor field
+                // revision checks can stand in for live-view invalidation.
+                let controller = scene.add_mobject(fmn_library::Square::new())?;
+                scene
+                    .stage_mut()
+                    .set_fill(controller, None, Some(0.0), None, true);
+                scene
+                    .stage_mut()
+                    .set_stroke(controller, None, Some(0.0), Some(0.0), None, true);
+                let mut view = None;
+                scene.stage_mut().add_dt_updater(
+                    controller,
+                    move |stage, _, dt| {
+                        if dt == 0.0 {
+                            return;
+                        }
+                        calls.set(calls.get() + 1);
+                        let view = view.get_or_insert_with(|| {
+                            stage
+                                .get_mut(target)
+                                .expect("live target")
+                                .buffer
+                                .export_view(true)
+                        });
+                        let rows = stage.get(target).expect("live target").buffer.len();
+                        for row in 0..rows {
+                            let mut point = view.read(row, "point").expect("square point");
+                            let mut fill = view.read(row, "fill_rgba").expect("square fill");
+                            point[0] += dt as f32;
+                            fill[3] += (dt / 2.0) as f32;
+                            assert!(view.write_foreign(row, "point", &point));
+                            assert!(view.write_foreign(row, "fill_rgba", &fill));
+                        }
+                    },
+                    false,
+                )?;
+            } else {
+                scene.stage_mut().add_dt_updater(
+                    target,
+                    move |stage, mob, dt| {
+                        calls.set(calls.get() + 1);
+                        let buffer = &mut stage.get_mut(mob).expect("live target").buffer;
+                        let mut points = buffer.read_column("point").expect("square points");
+                        let mut fill = buffer.read_column("fill_rgba").expect("square fill");
+                        for point in points.chunks_exact_mut(3) {
+                            point[0] += dt as f32;
+                        }
+                        for color in fill.chunks_exact_mut(4) {
+                            color[3] += (dt / 2.0) as f32;
+                        }
+                        buffer.write_range("point", 0, &points);
+                        buffer.write_range("fill_rgba", 0, &fill);
+                    },
+                    false,
+                )?;
+            }
             let animation =
                 fmn_anim::Transform::new(source, target).with_config(fmn_anim::AnimConfig {
                     run_time: 1.0,
@@ -12020,7 +12078,10 @@ fn lifecycle_transform_target_updaters_run(ctx: &mut RunCtx) -> Result<RunOutcom
         ctx.seed,
     )
     .map_err(|error| fail(format!("target updater scene: {error}")))?;
-    let mut program = TargetUpdaterProgram::default();
+    let mut program = TargetUpdaterProgram {
+        foreign_writes,
+        ..TargetUpdaterProgram::default()
+    };
     let mut sink = PacketSink::default();
     scene
         .run(&mut program, &mut sink)
@@ -12042,14 +12103,15 @@ fn lifecycle_transform_target_updaters_run(ctx: &mut RunCtx) -> Result<RunOutcom
     }
     let blank = render_certified_doc(&Stage::new());
     for (frame, packet) in (1_u32..=4).zip(&sink.packets) {
-        // At n/4 seconds the target has moved n/4 and faded by n/8.
-        // Linear interpolation from the untouched source therefore gives
-        // x = n*n/16 and opacity = 1/4 + n*n/32. Build this independently
-        // from the pre-play snapshot, without running Transform or updaters.
-        let squared = f64::from(frame * frame);
+        // Animation-owned updates precede interpolation: n*n/16 displacement.
+        // Scene-owned foreign writes follow interpolation: n*(n-1)/16 instead.
+        // Build each oracle from the untouched source without replaying either
+        // Transform or the updater under test.
+        let target_ticks = if foreign_writes { frame - 1 } else { frame };
+        let product = f64::from(frame * target_ticks);
         let mut expected = initial.materialize();
-        expected.shift(source, [squared / 16.0, 0.0, 0.0]);
-        expected.set_fill(source, None, Some(0.25 + squared / 32.0), None, true);
+        expected.shift(source, [product / 16.0, 0.0, 0.0]);
+        expected.set_fill(source, None, Some(0.25 + product / 32.0), None, true);
         let actual = packet.materialize_stage();
         let fill = |stage: &Stage| {
             stage
@@ -12145,6 +12207,7 @@ fn lifecycle_transform_target_updaters_run(ctx: &mut RunCtx) -> Result<RunOutcom
         LogEvent::new("e2e.lifecycle.transform_target_updaters")
             .field("frames", 4_u64)
             .field("target_ticks", program.calls.get())
+            .field("foreign_writes", truth(foreign_writes))
             .field("render_matches", 4_u64)
             .field("live_view_frames", live_frames.len() as u64)
             .field("source_resumed", truth(resumed)),
@@ -24995,6 +25058,29 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         )],
     ));
     specs.push(spec(
+        "lifecycle.transform_foreign_target_writes.v1",
+        ScenarioClass::LifecycleDrill,
+        Surface::RustApi,
+        Invocation::new(lifecycle_transform_foreign_target_writes_run),
+        vec![
+            Assertion::ExitCode(0),
+            counter_eq("target_updater_frames", 4),
+            counter_eq("target_updater_ticks", 4),
+            counter_eq("target_updater_render_matches", 4),
+            counter_eq("target_updater_source_resumed", 1),
+        ],
+        vec![LogExpect::span_present(
+            "e2e.lifecycle.transform_target_updaters",
+            vec![
+                FieldPred::u64_eq("frames", 4),
+                FieldPred::u64_eq("target_ticks", 4),
+                FieldPred::u64_eq("render_matches", 4),
+                FieldPred::str_eq("foreign_writes", "true"),
+                FieldPred::str_eq("source_resumed", "true"),
+            ],
+        )],
+    ));
+    specs.push(spec(
         "lifecycle.construct_snapshot_transform_snapshot.v1",
         ScenarioClass::LifecycleDrill,
         Surface::RustApi,
@@ -26548,6 +26634,16 @@ fn transform_target_updaters_scenario_passes() {
         .into_iter()
         .find(|scenario| scenario.name == "lifecycle.transform_target_updaters.v1")
         .expect("target updater lifecycle scenario is registered");
+    let report = Runner::from_env().run(scenario);
+    assert!(report.is_pass(), "{}", report.summary());
+}
+
+#[test]
+fn transform_foreign_target_writes_scenario_passes() {
+    let scenario = catalog()
+        .into_iter()
+        .find(|scenario| scenario.name == "lifecycle.transform_foreign_target_writes.v1")
+        .expect("foreign target write lifecycle scenario is registered");
     let report = Runner::from_env().run(scenario);
     assert!(report.is_pass(), "{}", report.summary());
 }

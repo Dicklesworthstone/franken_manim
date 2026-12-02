@@ -599,7 +599,11 @@ impl Stage {
             if !compatible_surface_schemas(entry.buffer.schema(), update.buffer.schema()) {
                 return Err(StageError::SchemaMismatch);
             }
-            entry.buffer = update.buffer;
+            // Lock policy can change after preparation without editing records.
+            // Schema promotion must preserve that live policy, like set_data.
+            let mut buffer = update.buffer;
+            buffer.inherit_locks_from(&entry.buffer);
+            entry.buffer = buffer;
         }
         entry.render_primitive = entry
             .render_primitive

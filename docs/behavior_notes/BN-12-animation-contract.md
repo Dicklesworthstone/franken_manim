@@ -311,6 +311,43 @@ style fields must remain able to change as a target updater runs. Existing
 explicit user locks remain respected, and static Transforms retain matching-data
 locking.
 
+Begin-time equality is also revalidated during interpolation. A later write
+through a live record or NumPy view can change an endpoint without advancing its
+native field revision. Changes to the displayed source, or identical changes to
+both endpoints, must likewise invalidate the original copy-elision proof.
+Transform distinguishes the matching locks it installed from explicit user
+locks, including a later explicit `lock_data` declaration. Only the automatic
+locks can be bypassed or released when their equality proof stops holding.
+Point-free groups apply the same rule to their stored style defaults.
+
+Independent native mobject copies discard inherited automatic locks while
+retaining explicit locks. Frozen frame snapshots retain automatic locks for
+their owning Transform, which revalidates their equality before interpolation.
+Generic interpolation cannot assume that another animation's automatic locks
+are still valid. A new Transform releases inherited automatic assumptions before
+its initial sample, while explicit locks established before or after begin
+remain authoritative.
+
+Automatic matching locks are transient and are omitted from durable native
+records; explicit user locks remain serialized. In-memory continuations and
+Succession rewinds revalidate recovered automatic masks against the current
+source and endpoints. Durable restores have no automatic mask to trust and
+interpolate those fields normally, without changing the existing wire format.
+Prepared surface-grid updates preserve the destination's current lock policy,
+including an explicit request made after preparation and before schema promotion.
+
+The Python lifecycle also revalidates its constant-column optimization. If a
+live edit changes a nonfirst row, interpolation uses the current rows instead
+of broadcasting an obsolete first-row value across the whole field. Numeric
+uniforms follow the same automatic-versus-explicit locking distinction.
+
+An authored Python path is not assumed constant when its endpoints are equal.
+It receives every point row even if those rows initially match, and replacing
+the path after `begin` invalidates automatic point locks and broadcasts. A new
+Transform releases inherited automatic assumptions before its initial sample,
+so a copy made during another animation can follow its own closed path without
+altering the original source's explicit locks or optimization state.
+
 Native Transform uses the same updater-aware locking rule. Its updater
 inventory includes the starting copy, authored target, and aligned target copy
 in that order, with repeated handles removed and the displayed source left to
@@ -319,8 +356,11 @@ target copy; the original target still receives its updater tick. Interpolation
 continues to use only the source, starting copy, and aligned target copy.
 ApplyMethod and `.animate()` method animations preserve this updater inventory.
 
-**Migration:** no changes are required. Target-only Python callbacks now run
-during playback and their geometry and style changes reach interpolation.
+**Migration:** scene source code needs no changes. Target-only Python callbacks
+run during playback and their geometry and style changes reach interpolation.
+Re-record prepared native continuations captured by older builds to enable the
+new ownership rules: older documents do not distinguish automatic and explicit
+locks, so their recorded lock semantics remain unchanged when decoded.
 
 Evidence: `fmn-python/tests/test_live_rate_routing.py` checks endpoint admission,
 late-added descendant updaters, and deferred/authored lifecycle boundaries;
@@ -336,6 +376,14 @@ distinct aligned or baked targets, self-target aliases, ApplyMethod, and method
 builders. The registered `lifecycle.transform_target_updaters.v1` scenario checks
 real Scene captures against independently positioned and styled geometry and
 certified rendered frames.
+
+The `lifecycle.transform_foreign_target_writes.v1` scenario attaches a writable
+view from a separate scene updater after animation admission. It checks both
+geometry and opacity against an independent per-frame oracle and certified
+renders, including the required ordering of interpolation before scene
+updaters. The Python transform-path protocol tests cover late target and source
+writes, equal-but-changed endpoints, point-free defaults, changed nonfirst rows,
+and explicit locks established before or after `begin`.
 
 ## Callback failures do not skip playback cleanup
 

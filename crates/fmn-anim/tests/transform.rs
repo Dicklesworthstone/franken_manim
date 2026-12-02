@@ -336,6 +336,192 @@ fn updaters_disable_locking() {
 }
 
 #[test]
+fn explicit_locks_before_begin_survive_matching_and_durable_snapshots() {
+    for locked_field in ["fill_rgba", "stroke_width"] {
+        let mut stage = Stage::new();
+        let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let source = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+        let target = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+        stage
+            .get_mut(source)
+            .unwrap()
+            .buffer
+            .write_scalar_lanes("stroke_width", 4.0);
+        stage
+            .get_mut(target)
+            .unwrap()
+            .buffer
+            .write_scalar_lanes("stroke_width", 9.0);
+        stage
+            .get_mut(source)
+            .unwrap()
+            .buffer
+            .lock_data([locked_field]);
+        let mut animation = Transform::new(source, target).with_config(AnimConfig {
+            rate_func: RateFunc::linear(),
+            ..AnimConfig::default()
+        });
+        animation.begin(&mut stage).unwrap();
+        let buffer = &stage.get(source).unwrap().buffer;
+        assert_eq!(buffer.locked_keys(), vec![locked_field]);
+        assert!(!buffer.has_automatic_locks());
+
+        let source_handle = stage.snapshot_handle(source).unwrap();
+        let bytes = stage.snapshot_bytes().unwrap();
+        let mut restored = Stage::new();
+        let snapshot = fmn_mobject::Snapshot::from_bytes(&bytes, &restored).unwrap();
+        restored.restore(&snapshot.snapshot);
+        let restored_source = restored
+            .resolve_snapshot_handle(source_handle.0, source_handle.1)
+            .unwrap();
+        let buffer = &restored.get(restored_source).unwrap().buffer;
+        assert_eq!(buffer.locked_keys(), vec![locked_field]);
+        assert!(!buffer.has_automatic_locks());
+
+        stage.get_mut(target).unwrap().buffer.write_color_lanes(
+            "fill_rgba",
+            Some([0.0, 0.0, 1.0]),
+            None,
+        );
+        animation.interpolate(&mut stage, 0.5);
+        let buffer = &stage.get(source).unwrap().buffer;
+        let expected_fill = if locked_field == "fill_rgba" {
+            vec![1.0, 0.0, 0.0, 1.0]
+        } else {
+            vec![0.5, 0.0, 0.5, 1.0]
+        };
+        assert_eq!(buffer.read(0, "fill_rgba"), Some(expected_fill));
+        assert_eq!(
+            buffer.read(0, "stroke_width"),
+            Some(vec![if locked_field == "stroke_width" {
+                4.0
+            } else {
+                6.5
+            }])
+        );
+        animation.finish(&mut stage);
+    }
+}
+
+#[test]
+fn copying_active_transforms_discards_only_automatic_locks() {
+    for manual_stroke in [false, true] {
+        let mut stage = Stage::new();
+        let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let source = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+        stage
+            .get_mut(source)
+            .unwrap()
+            .buffer
+            .write_scalar_lanes("stroke_width", 4.0);
+        if manual_stroke {
+            stage
+                .get_mut(source)
+                .unwrap()
+                .buffer
+                .lock_data(["stroke_width"]);
+        }
+        let target = stage.copy_family(source).unwrap();
+        let mut original = Transform::new(source, target);
+        original.begin(&mut stage).unwrap();
+        assert_eq!(
+            stage.get(source).unwrap().buffer.has_automatic_locks(),
+            !manual_stroke
+        );
+        let copied = stage.copy_family(source).unwrap();
+        let buffer = &stage.get(copied).unwrap().buffer;
+        assert!(!buffer.has_automatic_locks());
+        assert!(!buffer.is_locked("fill_rgba"));
+        assert!(!buffer.is_locked("point"));
+        assert_eq!(buffer.is_locked("stroke_width"), manual_stroke);
+        let target = stage.copy_family(copied).unwrap();
+        stage.get_mut(target).unwrap().buffer.write_color_lanes(
+            "fill_rgba",
+            Some([0.0, 0.0, 1.0]),
+            None,
+        );
+        stage
+            .get_mut(target)
+            .unwrap()
+            .buffer
+            .write_scalar_lanes("stroke_width", 9.0);
+        let mut animation = Transform::new(copied, target).with_config(AnimConfig {
+            rate_func: RateFunc::linear(),
+            ..AnimConfig::default()
+        });
+        animation.begin(&mut stage).unwrap();
+        animation.interpolate(&mut stage, 0.5);
+        assert_eq!(
+            stage.get(copied).unwrap().buffer.read(0, "fill_rgba"),
+            Some(vec![0.5, 0.0, 0.5, 1.0])
+        );
+        assert_eq!(
+            stage.get(copied).unwrap().buffer.read(0, "stroke_width"),
+            Some(vec![if manual_stroke { 4.0 } else { 6.5 }])
+        );
+        animation.finish(&mut stage);
+        original.finish(&mut stage);
+    }
+}
+
+#[test]
+fn new_transform_applies_starting_preparation_to_an_active_source() {
+    let mut stage = Stage::new();
+    let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+    let source = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+    let target = stage.copy_family(source).unwrap();
+    let mut original = Transform::new(source, target);
+    original.begin(&mut stage).unwrap();
+    assert!(stage.get(source).unwrap().buffer.has_automatic_locks());
+    let mut animation = Transform::new(source, target)
+        .with_start_prep(StartPrep {
+            opacity_zero: true,
+            ..StartPrep::default()
+        })
+        .with_config(AnimConfig {
+            rate_func: RateFunc::linear(),
+            ..AnimConfig::default()
+        });
+    animation.begin(&mut stage).unwrap();
+    assert_eq!(
+        stage.get(source).unwrap().buffer.read(0, "fill_rgba"),
+        Some(vec![1.0, 0.0, 0.0, 0.0])
+    );
+    animation.interpolate(&mut stage, 0.5);
+    assert_eq!(
+        stage.get(source).unwrap().buffer.read(0, "fill_rgba"),
+        Some(vec![1.0, 0.0, 0.0, 0.5])
+    );
+    animation.finish(&mut stage);
+    original.finish(&mut stage);
+}
+
+#[test]
+fn direct_interpolation_does_not_inherit_another_transforms_matching_assumptions() {
+    let mut stage = Stage::new();
+    let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+    let source = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+    let target = stage.copy_family(source).unwrap();
+    let mut animation = Transform::new(source, target);
+    animation.begin(&mut stage).unwrap();
+    let other = vmob(&mut stage, &points, [0.0, 0.0, 1.0, 1.0]);
+    let starting = animation.state().starting_mobject().unwrap();
+    fmn_anim::transform::interpolate_fields(
+        &mut stage,
+        source,
+        starting,
+        other,
+        0.5,
+        PathFunc::Straight,
+    );
+    assert_eq!(
+        stage.get(source).unwrap().buffer.read(0, "fill_rgba"),
+        Some(vec![0.5, 0.0, 0.5, 1.0])
+    );
+    animation.finish(&mut stage);
+}
+
+#[test]
 fn writable_target_views_keep_matching_geometry_and_style_live() {
     for descendant in [false, true] {
         for view_before_begin in [false, true] {
