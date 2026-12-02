@@ -124,7 +124,8 @@ def install_coordinate_labels(native):
             kwargs = options(dict(kwargs, font_size=font_size))
             if x_values is None:
                 x_values = (_label_ticks(np, parameters, self.include_tip)
-                            if getattr(self.get_tick_range, "__func__", None) is stock_ticks
+                            if (getattr(self.get_tick_range, "__func__", None) is stock_ticks
+                                and getattr(self, "leftmost_tick", None) is None)
                             else self.get_tick_range())
             values = _label_values(x_values, "number-line labels")
             excluded = self.numbers_to_exclude if excluding is None else excluding
@@ -237,7 +238,8 @@ def install_coordinate_labels(native):
                     # is honoured.
                     if not isinstance(axis, Line):
                         values = _label_ticks(np, ranges[index], axis_config(self, index).get("include_tip", False))
-                    elif getattr(axis.get_tick_range, "__func__", None) is stock_ticks:
+                    elif (getattr(axis.get_tick_range, "__func__", None) is stock_ticks
+                          and getattr(axis, "leftmost_tick", None) is None):
                         values = _label_ticks(np, (axis.x_min, axis.x_max, axis.x_step), axis.include_tip)
                     else:
                         values = axis.get_tick_range()
@@ -275,8 +277,9 @@ def install_coordinate_labels(native):
             kwargs = options(dict(kwargs, font_size=font_size))
             if numbers is None:
                 if getattr(self.get_default_coordinate_values, "__func__", None) is stock_complex_defaults:
-                    ticks = [_label_ticks(np, terms, axis_config(self, index).get("include_tip", False))
-                             for index, terms in enumerate(ranges)]
+                    ticks = [axis.get_tick_range() if getattr(axis, "leftmost_tick", None) is not None
+                             else _label_ticks(np, terms, axis_config(self, index).get("include_tip", False))
+                             for index, (axis, terms) in enumerate(zip(axes, ranges))]
                     if skip_first:
                         ticks = [values[1:] for values in ticks]
                     numbers = [*ticks[0], *(complex(0, v) for v in ticks[1] if v != 0)]

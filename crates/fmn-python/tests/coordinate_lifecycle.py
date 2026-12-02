@@ -11,6 +11,32 @@ import manimlib as m
 
 
 class CoordinateLifecycleTests(unittest.TestCase):
+    def test_named_bounds_anchor_zero_and_drive_native_chart_geometry(self):
+        class Chart(m.Axes):
+            CONFIG = {"x_min": -.75, "x_max": 2.25, "y_min": 0, "y_max": 2,
+                      "axis_config": {"include_tip": False, "unit_size": 2},
+                      "x_axis_config": {"tick_frequency": .5}}
+
+        chart = Chart(center_point=(1, 2, 0), y_axis_config={"unit_size": 3})
+        np.testing.assert_allclose(chart.c2p(0, 0), (1, 2, 0), atol=1e-6)
+        np.testing.assert_allclose(chart.c2p(1, 1), (3, 5, 0), atol=1e-6)
+        np.testing.assert_allclose(chart.x_axis.get_tick_range(), [-.5, 0, .5, 1, 1.5, 2])
+        self.assertEqual((chart.x_min, chart.x_max, chart.y_max), (-.75, 2.25, 2))
+        m.Scene().add(chart)
+        chart.shift(m.RIGHT)
+        np.testing.assert_allclose(chart.p2c([4, 5, 0]), (1, 1), atol=1e-6)
+
+    def test_named_bounds_reach_planes_and_three_dimensional_axes(self):
+        plane = m.ComplexPlane(x_min=-1, x_max=3, y_min=-2, y_max=1, faded_line_ratio=0)
+        np.testing.assert_allclose(plane.n2p(1+1j), (1, 1, 0), atol=1e-6)
+        self.assertEqual(len(plane.background_lines), 7)
+        chart = m.ThreeDAxes(x_range=(-1, 1), y_min=0, y_max=1, z_min=-1, z_max=3,
+                             z_step=.5, axis_config={"include_ticks": False})
+        self.assertEqual(tuple(chart.z_range), (-1, 3, .5))
+        np.testing.assert_allclose(chart.c2p(1, 1, 1), (1, 1, 1), atol=1e-6)
+        with self.assertRaisesRegex(ValueError, "budget"):
+            m.NumberPlane(x_max=100_000_000)
+
     def test_group_hooks_precede_factories_and_see_ranges(self):
         for base, count in ((m.Axes, 2), (m.ThreeDAxes, 3)):
             with self.subTest(base=base.__name__):

@@ -55,7 +55,15 @@ def install_legacy_mobject_config(native):
         return accepted
 
     install(g["Mobject"], *core_fields)
-    install(g["VMobject"], *core_fields)
+    vector_fields = install(g["VMobject"], *core_fields)
+    # Consume chart settings before Axes creates its NumberLines and before
+    # NumberPlane budgets and constructs the grid from the resolved ranges.
+    component_bounds = tuple(axis + "_" + part for axis in ("x", "y")
+                             for part in ("min", "max", "step"))
+    axes_fields = install(g["Axes"], *vector_fields, *component_bounds,
+                          "center_point", "num_sampled_graph_points_per_tick")
+    install(g["NumberPlane"], *axes_fields)
+    install(g["ThreeDAxes"], *axes_fields, "z_min", "z_max", "z_step")
     surface_fields = install(g["Surface"], *core_fields)
     # Each solid supplies its own defaults before entering Surface. Resolve
     # an authored radius, resolution or material before those defaults bind.

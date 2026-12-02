@@ -46,7 +46,22 @@ def install_number_line_lifecycle(native):
         options = dict(kwargs)
         # ManimGL v1.0 accepted component overrides on top of x_range.
         overrides = {key: options.pop(key) for key in ("x_min", "x_max", "x_step") if key in options}
+        vintage_ticks = "tick_frequency" in options or "leftmost_tick" in options
+        if "tick_frequency" in options:
+            overrides.setdefault("x_step", options.pop("tick_frequency"))
         terms = _range(g, x_range, "NumberLine.x_range", overrides)
+        first_tick = options.pop("leftmost_tick", None)
+        if vintage_ticks:
+            if first_tick is None:
+                quotient = _finite(terms[0] / terms[2], "NumberLine first tick index")
+                first_tick = terms[2] * math.ceil(quotient)
+            first_tick = _finite(first_tick, "NumberLine leftmost_tick")
+        number_at_center = options.pop("number_at_center", None)
+        if number_at_center is not None:
+            number_at_center = _finite(number_at_center, "NumberLine number_at_center")
+        shown = options.pop("numbers_to_show", None)
+        if shown is not None:
+            shown = _values(shown, "NumberLine numbers_to_show")
         color = options.pop("color", g["_DEFAULT_LIGHT_COLOR"])
         stroke_width = options.pop("stroke_width", 2.0)
         unit_size = _length(options.pop("unit_size", 1.0), "NumberLine.unit_size")
@@ -66,7 +81,8 @@ def install_number_line_lifecycle(native):
             spacing = _length(spacing, "NumberLine.big_tick_spacing")
             _count(terms[0], terms[1], spacing, "NumberLine big ticks")
             big = tuple(np.arange(terms[0], terms[1] + spacing, spacing))
-        direction = np.array(g["_vec3"](options.pop("line_to_number_direction", g["_DOWN"])), dtype=float)
+        default_direction = options.pop("label_direction", g["_DOWN"])
+        direction = np.array(g["_vec3"](options.pop("line_to_number_direction", default_direction)), dtype=float)
         if not np.isfinite(direction).all():
             raise ValueError("NumberLine label direction must be finite")
         buff = _finite(options.pop("line_to_number_buff", g["_MED_SMALL_BUFF"]), "NumberLine label buff")
@@ -77,6 +93,8 @@ def install_number_line_lifecycle(native):
         self.unit_size = unit_size
         self.x_range = terms
         self.x_min, self.x_max, self.x_step = terms
+        self.leftmost_tick = first_tick
+        self.tick_frequency = self.x_step
         self.tick_size, self.longer_tick_multiple, self.tick_offset = tick_size, multiple, offset
         self.include_ticks, self.include_numbers, self.include_tip = include_ticks, include_numbers, include_tip
         self.big_tick_numbers = list(big)
@@ -103,7 +121,10 @@ def install_number_line_lifecycle(native):
             self.unit_size = self.get_unit_size()
         else:
             self.scale(unit_size)
-        self.center()
+        if number_at_center is None:
+            self.center()
+        else:
+            self.shift(-self.n2p(number_at_center))
         if include_tip:
             self.add_tip()
             self.tip.set_stroke(self.get_stroke_color(), self.get_stroke_width())
@@ -111,13 +132,22 @@ def install_number_line_lifecycle(native):
         if include_ticks:
             self.add_ticks()
         if include_numbers:
-            self.add_numbers(excluding=self.numbers_to_exclude)
+            if shown is None:
+                self.add_numbers(excluding=self.numbers_to_exclude)
+            else:
+                self.add_numbers(shown, excluding=self.numbers_to_exclude)
 
     def get_tick_range(self):
         # Public mutable fields must work after construction too. Check before
         # arange allocates, including changes to x_step or include_tip.
         lo, hi, step = _range(g, (self.x_min, self.x_max, self.x_step), "NumberLine tick range")
         _count(lo, hi, step, "NumberLine ticks")
+        first = getattr(self, "leftmost_tick", None)
+        if first is not None:
+            first = _finite(first, "NumberLine leftmost_tick")
+            stop = _finite(hi + (-.5 if self.include_tip else .5) * step, "NumberLine tick endpoint")
+            _count(first, stop, step, "NumberLine ticks")
+            return np.arange(first, stop, step)
         stop = hi if self.include_tip else hi + step
         if not math.isfinite(stop):
             raise ValueError("NumberLine tick endpoint must be finite")

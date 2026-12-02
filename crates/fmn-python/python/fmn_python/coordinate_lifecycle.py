@@ -26,6 +26,16 @@ def _range(g, value, name, overrides=None):
     return terms
 
 
+def _chart_range(g, value, axis, options):
+    """Resolve scalar axis bounds before factories, mapping and grid admission."""
+    overrides = {}
+    for component in ("min", "max", "step"):
+        key = axis + "_" + component
+        if key in options:
+            overrides["x_" + component] = options.pop(key)
+    return _range(g, value, axis + "_range", overrides), bool(overrides)
+
+
 def _length(value, name):
     if value is None:
         return None
@@ -74,7 +84,16 @@ def install_axes_lifecycle(native):
     def axes_init(self, x_range=(-8., 8., 1.), y_range=(-4., 4., 1.),
                   axis_config=None, x_axis_config=None, y_axis_config=None,
                   height=None, width=None, unit_size=1., **kwargs):
-        x_range, y_range = _range(g, x_range, "x_range"), _range(g, y_range, "y_range")
+        x_range, named_x = _chart_range(g, x_range, "x", kwargs)
+        y_range, named_y = _chart_range(g, y_range, "y", kwargs)
+        # Pre-range Axes anchored coordinate zero at center_point, including
+        # on asymmetric charts. Range-only charts retain bounding-box centering.
+        anchor = kwargs.pop("center_point", g["_ORIGIN"] if named_x or named_y else None)
+        if anchor is not None:
+            anchor = g["_np"].array(g["_vec3"](anchor), dtype=float)
+            if not all(math.isfinite(v) for v in anchor):
+                raise ValueError("Axes center_point must be finite")
+            self.center_point = anchor
         height, width = _length(height, "height"), _length(width, "width")
         unit_size = _length(unit_size, "unit_size")
         if unit_size is None:
@@ -88,8 +107,14 @@ def install_axes_lifecycle(native):
         g["CoordinateSystem"].__init__(
             self, x_range, y_range, kwargs.pop("num_sampled_graph_points_per_tick", 5),
         )
+        self.x_min, self.x_max, self.x_step = x_range
+        self.y_min, self.y_max, self.y_step = y_range
         Group.__init__(self, **kwargs)
-        common = dict(common, unit_size=unit_size)
+        common = dict(common)
+        if named_x or named_y:
+            common.setdefault("unit_size", unit_size)
+        else:
+            common["unit_size"] = unit_size
         self.x_axis = _axis(g, self.create_axis(
             self.x_range, axis_config=deepcopy(merge(
                 _config(self.default_axis_config, "default_axis_config"),
@@ -108,12 +133,18 @@ def install_axes_lifecycle(native):
         self.y_axis.rotate(math.pi / 2, about_point=g["_ORIGIN"])
         self.axes = Group(self.x_axis, self.y_axis)
         self.add(*self.axes)
-        self.center()
+        if anchor is None:
+            self.center()
+        else:
+            self.shift(anchor)
 
     def three_d_init(self, x_range=(-6., 6., 1.), y_range=(-5., 5., 1.),
                      z_range=(-4., 4., 1.), z_axis_config=None, z_normal=None,
                      depth=None, **kwargs):
-        z_range = _range(g, z_range, "z_range")
+        z_range, named_z = _chart_range(g, z_range, "z", kwargs)
+        if named_z:
+            kwargs.setdefault("center_point", g["_ORIGIN"])
+        self.z_min, self.z_max, self.z_step = z_range
         depth = _length(depth, "depth")
         z_config = _config(z_axis_config, "z_axis_config")
         original_common = _config(kwargs.get("axis_config"), "axis_config")

@@ -10,7 +10,7 @@ from itertools import islice
 import math
 import operator
 
-from .coordinate_lifecycle import _bind, _config, _range
+from .coordinate_lifecycle import _bind, _chart_range, _config
 
 _MAX_GRID_LINES = 65_536
 
@@ -50,7 +50,11 @@ def install_plane_lifecycle(native):
                    background_line_style=None, faded_line_style=None,
                    faded_line_ratio=4, make_smooth_after_applying_functions=True,
                    **kwargs):
-        xr, yr = _range(g, x_range, "x_range"), _range(g, y_range, "y_range")
+        # Check the effective bounds before allocating even the first axis.
+        # Axes also needs the original scalar options to select its old origin.
+        bounds = dict(kwargs)
+        xr, _ = _chart_range(g, x_range, "x", bounds)
+        yr, _ = _chart_range(g, y_range, "y", bounds)
         ratio = _ratio(faded_line_ratio)
         if _grid_size(xr, ratio)[0] + _grid_size(yr, ratio)[0] > _MAX_GRID_LINES:
             raise ValueError("plane grid exceeds the 65536-line aggregate budget")

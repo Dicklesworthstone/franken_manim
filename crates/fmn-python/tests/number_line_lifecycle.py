@@ -9,6 +9,17 @@ import manimlib as m
 
 
 class NumberLineLifecycleTests(unittest.TestCase):
+    def test_historical_tick_phase_center_and_selected_labels(self):
+        line = m.NumberLine(x_min=-.3, x_max=2.25, tick_frequency=.5,
+                            number_at_center=1, include_numbers=True, numbers_to_show=[0, 2])
+        np.testing.assert_allclose(line.n2p(1), m.ORIGIN, atol=1e-6)
+        np.testing.assert_allclose(line.get_tick_range(), [0, .5, 1, 1.5, 2])
+        self.assertEqual(len(line.numbers), 2)
+        offset = m.NumberLine(x_min=-.3, x_max=2, tick_frequency=.5, leftmost_tick=.25)
+        np.testing.assert_allclose(offset.get_tick_range(), [.25, .75, 1.25, 1.75])
+        for tick, x in zip(offset.tick_marks, offset.get_tick_range(), strict=True):
+            np.testing.assert_allclose(tick.get_center(), offset.n2p(x), atol=1e-6)
+
     def test_hooks_run_once_before_public_factories(self):
         class Custom(m.NumberLine):
             def init_data(self):
