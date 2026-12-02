@@ -21,6 +21,46 @@ class ScalarStyleRetentionTests(unittest.TestCase):
             group.set_style(shading=(1, 1, 1), shadow=0)
         np.testing.assert_allclose(group.get_shading(), [0.3, 0.1, 0.5])
 
+    def test_vintage_surface_materials_reach_native_solid_uniforms(self):
+        class AuthoredDisk(m.Disk3D):
+            CONFIG = {"radius": 2., "resolution": (4, 8)}
+
+            def init_uniforms(self):
+                self.gloss_at_init = self.gloss
+                super().init_uniforms()
+
+        class AuthoredSphere(m.Sphere):
+            CONFIG = {"radius": 2., "resolution": (5, 7), "reflectiveness": .8}
+
+        class AuthoredCube(m.Cube):
+            CONFIG = {"gloss": .75, "square_resolution": (3, 4)}
+
+        disk = AuthoredDisk(shading=(.11, .22, .33), gloss=0)
+        sphere = AuthoredSphere(radius=3., shadow=.6)
+        cube = AuthoredCube(shading=(.12, .34, .56), shadow=0)
+        scene = m.Scene()
+        scene.add(disk, sphere, cube)
+        self.assertEqual(disk.gloss_at_init, 0)
+        self.assertEqual(tuple(disk.resolution), (4, 8))
+        self.assertEqual(disk.radius, 2.)
+        self.assertEqual(tuple(sphere.resolution), (5, 7))
+        self.assertEqual(sphere.radius, 3.)
+        self.assertAlmostEqual(np.linalg.norm(disk.get_points(), axis=1).max(), 2., places=5)
+        np.testing.assert_allclose(np.linalg.norm(sphere.get_points(), axis=1), 3., rtol=1e-5)
+        for mob, expected in [(disk, (.11, 0, .33)), (sphere, (.8, .2, .6)),
+                              (cube, (.3, .75, 0))]:
+            self.assertTrue(mob._is_bound())
+            np.testing.assert_allclose(mob._get_uniform("shading"), expected)
+        self.assertEqual(len(cube), 6)
+        for face in cube:
+            self.assertTrue(face._is_bound())
+            self.assertEqual(tuple(face.resolution), (3, 4))
+            np.testing.assert_allclose(face._get_uniform("shading"), (.12, .75, 0))
+        with self.assertRaisesRegex(ValueError, "finite"):
+            m.Disk3D(gloss=float("nan"))
+        with self.assertRaises(TypeError):
+            m.Disk3D(glos=.3)
+
     def test_live_column_aliases_observe_scalar_writes_without_point_changes(self):
         mob = m.Square().shift((0.5, -0.25, 0))
         data = mob.data

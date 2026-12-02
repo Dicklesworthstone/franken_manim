@@ -6,7 +6,19 @@ No callback, geometry sampler, frame clock or material is emulated here.
 """
 from __future__ import annotations
 
-from .surface_admission import sampling_options
+from itertools import islice
+
+from .surface_admission import _finite, sampling_options
+
+
+_LIGHTING_CHANNELS = ("reflectiveness", "gloss", "shadow")
+
+
+def surface_lighting(reflectiveness, gloss, shadow):
+    """Normalize the individual material controls accepted by vintage surfaces."""
+    return {name: _finite(value, name, record=True)
+            for name, value in zip(_LIGHTING_CHANNELS, (reflectiveness, gloss, shadow))
+            if value is not None}
 
 
 def install_surface_lifecycle(native):
@@ -33,7 +45,8 @@ def install_surface_lifecycle(native):
     def initialize(self, color=g["GREY"], shading=(.3, .2, .4), depth_test=True,
                    u_range=(0, 1), v_range=(0, 1), resolution=(101, 101),
                    preferred_creation_axis=1, epsilon=.001, normal_nudge=.001,
-                   allow_undefined=False, **kwargs):
+                   allow_undefined=False, *, reflectiveness=None, gloss=None, shadow=None,
+                   **kwargs):
         if self._is_bound():
             raise RuntimeError("a surface constructor requires a detached target; use init_points or become")
         if id(self) in constructing:
@@ -46,15 +59,26 @@ def install_surface_lifecycle(native):
         options = sampling_options(dict(resolution=resolution, u_range=u_range,
             v_range=v_range, preferred_creation_axis=preferred_creation_axis,
             epsilon=epsilon, normal_nudge=normal_nudge, allow_undefined=allow_undefined))
+        lighting = surface_lighting(reflectiveness, gloss, shadow)
+        shading = (.3, .2, .4) if shading is None else shading
+        if lighting:
+            channels = tuple(islice(iter(shading), 4))
+            if len(channels) != 3:
+                raise ValueError("surface shading must have three components")
+            shading = tuple(lighting.get(key, value)
+                            for key, value in zip(_LIGHTING_CHANNELS, channels))
         seeds = dict(color=g["GREY"] if color is None else color,
                      opacity=1.0 if opacity is None else opacity,
-                     shading=(.3, .2, .4) if shading is None else shading,
+                     shading=shading,
                      depth_test=bool(depth_test), z_index=z_index)
         constructing.add(id(self))
         try:
             # The Reference's Surface keeps its sampling controls itself and
             # passes only Mobject's own keywords up (fm-5wq.20).
             # _install_live_state leaves these attributes alone.
+            # Authored vintage hooks can read the named material seeds too.
+            for name, value in lighting.items():
+                setattr(self, name, value)
             for name, value in options.items():
                 setattr(self, name, value)
             # Mobject installs live fields, then the native engine dispatches

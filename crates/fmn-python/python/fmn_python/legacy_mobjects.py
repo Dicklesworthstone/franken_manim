@@ -21,7 +21,7 @@ def install_legacy_mobject_config(native):
         accepted = {p.name for p in parameters if p.kind in (
             p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
         accepted.update(forwarded)
-        is_surface = owner is g["Surface"]
+        is_surface = issubclass(owner, g["Surface"])
         if owner is g["Mobject"]:
             positional = core_fields
 
@@ -52,8 +52,20 @@ def install_legacy_mobject_config(native):
             finally:
                 configuring.discard(id(self))
         owner.__init__ = initialize
+        return accepted
 
     install(g["Mobject"], *core_fields)
     install(g["VMobject"], *core_fields)
-    install(g["Surface"], *core_fields)
+    surface_fields = install(g["Surface"], *core_fields)
+    # Each solid supplies its own defaults before entering Surface. Resolve
+    # an authored radius, resolution or material before those defaults bind.
+    for name in ("ParametricSurface", "Disk3D", "Square3D", "Sphere", "Torus"):
+        install(g[name], *surface_fields)
+    cylinder_fields = install(g["Cylinder"], *surface_fields)
+    install(g["Cone"], *cylinder_fields)
+    # Line3D derives its axis, height and radius from its endpoints and width.
+    install(g["Line3D"], *(cylinder_fields - {"axis", "height", "radius"}))
+    # The cube face factory runs before the point-free Surface root exists.
+    cube_fields = install(g["Cube"], "depth_test", "z_index")
+    install(g["Prism"], *cube_fields)
     g["_FMN_MOBJECT_CONFIG_INSTALLED"] = True

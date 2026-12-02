@@ -12,6 +12,7 @@ import math
 import sys
 
 from .copying import FamilyRefs
+from .surface_lifecycle import surface_lighting
 
 _MAX_FAMILY = 65_536
 _MAX_RECORDS = 16_777_216
@@ -105,10 +106,12 @@ def install_solid_groups(native):
         return getattr(module, name, g[name])
 
     def cube(self, color=g["BLUE"], opacity=1, shading=(0.1, 0.5, 0.1),
-             square_resolution=(2, 2), side_length=2, **kwargs):
+             square_resolution=(2, 2), side_length=2, *, reflectiveness=None,
+             gloss=None, shadow=None, **kwargs):
         depth_test = bool(kwargs.pop("depth_test", True))
         z_index = int(kwargs.pop("z_index", 0))
         g["_refuse_surface_keywords"](type(self).__name__ + "()", kwargs)
+        lighting = surface_lighting(reflectiveness, gloss, shadow)
         shape = grid_shape(square_resolution, copies=6)
         side_length = _finite(side_length, "Cube side_length")
         opacity = _finite(1.0 if opacity is None else opacity, "Cube opacity")
@@ -123,14 +126,14 @@ def install_solid_groups(native):
             self.side_length = side_length
             face = symbol("Square3D")(side_length=side_length, resolution=shape,
                 color=g["BLUE"] if color is None else color, opacity=opacity,
-                shading=shading, depth_test=depth_test)
+                shading=shading, depth_test=depth_test, **lighting)
             _faces(g, self, [face], Surface)
             faces = _faces(g, self, symbol("square_to_cube_faces")(face), Surface)
             # SGroup initializes an empty native Surface root, then adds faces.
             # Run that same lifecycle, including any hook-owned decorations.
-            # The Reference applies color/opacity/shading to the faces only;
-            # the point-free root retains Surface's own default style.
-            super(Cube, self).__init__(depth_test=depth_test, z_index=z_index)
+            # Cube's shading tuple styles its faces. The point-free root
+            # applies named vintage overrides to Surface's own defaults.
+            super(Cube, self).__init__(depth_test=depth_test, z_index=z_index, **lighting)
             if self._is_bound():
                 raise RuntimeError("solid ownership changed during initialization")
             faces = _faces(g, self, faces, Surface)
