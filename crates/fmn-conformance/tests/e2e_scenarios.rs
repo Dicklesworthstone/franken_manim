@@ -10920,6 +10920,9 @@ fn textext_paragraph_lines_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioE
 /// with no disk retention, ordinary retention, and memory-only typesetting.
 /// All three render teams must publish exactly the same certified PNG.
 fn typeset_cache_retention_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    use fmn_cache::{CacheKey, EvictOutcome, NamespacePolicy, Store, StoreConfig};
+    use fmn_platform::clock::FakeClock;
+
     struct Formula;
     impl fmn::SceneConstruct for Formula {
         fn tex_preflight(&self) -> Vec<fmn::tex::TypesetRequest<'_>> {
@@ -11003,16 +11006,91 @@ fn typeset_cache_retention_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioE
             reference = Some(frame);
         }
     }
+    // A live render can outlast the Store handle that supplied its cache
+    // entry. Retention through a separately opened handle must still see
+    // its pin, and must reclaim the entry after the final pin is released.
+    let pin_root = if cfg!(windows) {
+        r"C:\retention-pins"
+    } else {
+        "/retention-pins"
+    };
+    let clock = Arc::new(FakeClock::new());
+    let key = CacheKey::of_content(b"live-render-cache-entry");
+    let payload = b"retained while a render owns its pin";
+    let pin = {
+        let store = Store::open(fs.clone(), clock.clone(), pin_root, StoreConfig::default())
+            .map_err(|error| fail(format!("open pinned store: {error}")))?;
+        let namespace = store
+            .namespace(
+                "render",
+                1,
+                NamespacePolicy {
+                    ceiling_bytes: None,
+                },
+            )
+            .map_err(|error| fail(format!("open pinned namespace: {error}")))?;
+        namespace
+            .put(&key, payload)
+            .map_err(|error| fail(format!("publish pinned entry: {error}")))?;
+        namespace.pin(&key)
+    };
+    let reopened = Store::open(fs.clone(), clock, pin_root, StoreConfig::default())
+        .map_err(|error| fail(format!("reopen pinned store: {error}")))?;
+    let namespace = reopened
+        .namespace(
+            "render",
+            1,
+            NamespacePolicy {
+                ceiling_bytes: Some(0),
+            },
+        )
+        .map_err(|error| fail(format!("reopen pinned namespace: {error}")))?;
+    let EvictOutcome::Done(pinned) = namespace
+        .evict_to_ceiling()
+        .map_err(|error| fail(format!("retention with live pin: {error}")))?
+    else {
+        return Err(fail("retention did not inspect the live pin"));
+    };
+    if pinned.evicted != 0
+        || pinned.skipped_pinned != 1
+        || namespace
+            .get(&key)
+            .map_err(|error| fail(format!("read pinned entry: {error}")))?
+            .as_deref()
+            != Some(payload.as_slice())
+    {
+        return Err(fail(
+            "a live pin did not protect its entry across store reopen",
+        ));
+    }
+    drop(pin);
+    let EvictOutcome::Done(released) = namespace
+        .evict_to_ceiling()
+        .map_err(|error| fail(format!("retention after pin release: {error}")))?
+    else {
+        return Err(fail("retention did not run after pin release"));
+    };
+    if released.evicted != 1
+        || released.skipped_pinned != 0
+        || namespace
+            .get(&key)
+            .map_err(|error| fail(format!("read released entry: {error}")))?
+            .is_some()
+    {
+        return Err(fail("released pin continued to prevent cache reclamation"));
+    }
     ctx.event(
         LogEvent::new("e2e.typeset.retention")
             .field("evicted", evicted)
             .field("retained_bytes", 0_u64)
-            .field("identical_modes", 3_u64),
+            .field("identical_modes", 3_u64)
+            .field("pin_lifecycle", "protected_then_reclaimed"),
     );
     Ok(RunOutcome::ok()
         .with_counter("cache_retention_modes", 3)
         .with_counter("cache_retention_bytes", 0)
-        .with_counter("cache_retention_evicted", evicted))
+        .with_counter("cache_retention_evicted", evicted)
+        .with_counter("cache_retention_pin_lifecycle", 1))
 }
 
 /// One unsigned field of a render record's `typesetting` object.
@@ -22010,12 +22088,14 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             Assertion::ExitCode(0),
             counter_eq("cache_retention_modes", 3),
             counter_eq("cache_retention_bytes", 0),
+            counter_eq("cache_retention_pin_lifecycle", 1),
         ],
         vec![LogExpect::span_present(
             "e2e.typeset.retention",
             vec![
                 FieldPred::u64_eq("retained_bytes", 0),
                 FieldPred::u64_eq("identical_modes", 3),
+                FieldPred::str_eq("pin_lifecycle", "protected_then_reclaimed"),
             ],
         )],
     ));

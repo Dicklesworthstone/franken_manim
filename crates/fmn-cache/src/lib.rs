@@ -48,10 +48,15 @@
 //!   the LRU index is an advisory hint that eviction reconciles against the
 //!   disk truth, so a lost index is a rebuild, never corruption.
 //! - **Defined eviction.** LRU-class by logical access sequence with
-//!   **pinning** for in-use entries ([`Namespace::pin`]) and a config-visible
-//!   size ceiling per namespace ([`NamespacePolicy`]). A `None` ceiling is the
-//!   manual policy (the journal namespace: explicit lifecycle, no automatic
-//!   eviction).
+//!   **in-process pinning** for in-use entries ([`Namespace::pin`]) and a
+//!   config-visible size ceiling per namespace ([`NamespacePolicy`]). Separate
+//!   openings share pins for the same canonical host root generation or the
+//!   same injected filesystem Arc and root generation. Each address's pin
+//!   admission is ordered against retention removal; unrelated entries do not
+//!   wait for that disk operation. Pins are not cross-process leases and do
+//!   not inhibit corruption recovery or an authorized whole-store clear. A
+//!   `None` ceiling is the manual policy (the journal namespace: explicit
+//!   lifecycle, no automatic eviction).
 //!
 //! # Determinism
 //!

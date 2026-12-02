@@ -36,6 +36,12 @@
 //! Only maintenance — eviction — takes the per-namespace lock file, and a
 //! crashed holder is broken by wall-clock staleness; a maintainer that cannot
 //! get the lock skips, it never blocks.
+//!
+//! Retention pins coordinate eviction within this process, including separate
+//! store openings for the same host root generation or the same injected
+//! filesystem capability. They do not lease entries against another process.
+//! A per-address lock orders pin admission against removal; a slow removal
+//! never blocks pins on unrelated entries.
 
 use crate::entry::{self, EntryKind};
 use crate::key::CacheKey;
@@ -45,7 +51,6 @@ use fmn_platform::clock::Clock;
 use fmn_platform::fs::{FileSystem, FsError, FsNodeKind};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::env;
 use std::ffi::OsString;
 use std::fmt;
@@ -53,7 +58,7 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, SystemTime};
 
 /// The exact store-format stamp this build reads and writes. A different
@@ -1687,51 +1692,139 @@ pub struct EvictReport {
     pub swept_unrecognized: usize,
 }
 
-/// In-use marking per namespace directory, shared by every [`Namespace`]
-/// handle onto that directory so pinning is a property of the store, not of
-/// handle discipline.
+/// Filesystem identity for process-local pin coordination. A capability's
+/// provenance name identifies an implementation, not a storage instance: two
+/// independent VirtualFs instances must never share pins. Holding a weak
+/// capability also prevents allocation-address reuse while its entry lives.
+enum PinFilesystem {
+    Host,
+    Capability(Weak<dyn FileSystem>),
+}
+
+impl PinFilesystem {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Host, Self::Host) => true,
+            (Self::Capability(left), Self::Capability(right)) => Weak::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+struct PinRegistryEntry {
+    filesystem: PinFilesystem,
+    directory: PathBuf,
+    generation: Digest,
+    pins: Weak<PinSet>,
+}
+
+/// Only live namespaces/pins own pin sets. The cold namespace-open path
+/// prunes dead entries, so the registry never retains filesystems, stores,
+/// or per-address counters after their users are gone.
+static PIN_REGISTRY: OnceLock<Mutex<Vec<PinRegistryEntry>>> = OnceLock::new();
+
+fn shared_pin_set(fs: &Arc<dyn FileSystem>, directory: &Path, generation: Digest) -> Arc<PinSet> {
+    let filesystem = if fs.grants_host_destructive_lifecycle() {
+        // Store::open has already resolved and validated the canonical host
+        // root; the namespace path plus owner generation is its identity.
+        PinFilesystem::Host
+    } else {
+        PinFilesystem::Capability(Arc::downgrade(fs))
+    };
+    let mut registry = PIN_REGISTRY
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(lock_poisoned);
+    registry.retain(|entry| entry.pins.strong_count() != 0);
+    if let Some(pins) = registry.iter().find_map(|entry| {
+        if entry.directory == directory
+            && entry.generation == generation
+            && entry.filesystem.matches(&filesystem)
+        {
+            entry.pins.upgrade()
+        } else {
+            None
+        }
+    }) {
+        return pins;
+    }
+    let pins = Arc::new(PinSet::default());
+    registry.push(PinRegistryEntry {
+        filesystem,
+        directory: directory.to_path_buf(),
+        generation,
+        pins: Arc::downgrade(&pins),
+    });
+    pins
+}
+
+/// In-use marking for one namespace and root generation in this process.
+/// Counter ownership, rather than a stale snapshot, serializes pin admission
+/// against retention removal of that exact address.
 #[derive(Debug, Default)]
 struct PinSet {
-    counts: Mutex<BTreeMap<Digest, usize>>,
+    entries: Mutex<BTreeMap<Digest, PinCounter>>,
+}
+
+#[derive(Debug, Default)]
+struct PinCounter {
+    /// Live PinEntry guards, counted under the map mutex. Arc::strong_count
+    /// cannot retire this entry reliably: two concurrent destructors may
+    /// each observe the other's not-yet-dropped field.
+    handles: usize,
+    count: Arc<Mutex<usize>>,
 }
 
 impl PinSet {
-    fn pin(&self, digest: Digest) {
-        let mut counts = self.counts.lock().unwrap_or_else(lock_poisoned);
-        *counts.entry(digest).or_insert(0) += 1;
-    }
-
-    fn unpin(&self, digest: &Digest) {
-        let mut counts = self.counts.lock().unwrap_or_else(lock_poisoned);
-        if let Some(n) = counts.get_mut(digest) {
-            *n -= 1;
-            if *n == 0 {
-                counts.remove(digest);
-            }
+    fn entry(self: &Arc<Self>, digest: Digest) -> PinEntry {
+        let mut entries = self.entries.lock().unwrap_or_else(lock_poisoned);
+        let counter = entries.entry(digest).or_default();
+        counter.handles += 1;
+        PinEntry {
+            set: Arc::clone(self),
+            digest,
+            count: Arc::clone(&counter.count),
         }
-    }
-
-    fn snapshot(&self) -> BTreeSet<Digest> {
-        self.counts
-            .lock()
-            .unwrap_or_else(lock_poisoned)
-            .keys()
-            .copied()
-            .collect()
     }
 }
 
-/// An in-use marker: while any [`Pin`] for an address is alive, eviction will
-/// not remove that entry. Dropping the pin releases it.
+/// A reference to one address's admission/removal lock. Both a live Pin and
+/// an evictor retain this reference, even when the current pin count is zero.
 #[derive(Debug)]
-pub struct Pin {
+struct PinEntry {
     set: Arc<PinSet>,
     digest: Digest,
+    count: Arc<Mutex<usize>>,
+}
+
+impl Drop for PinEntry {
+    fn drop(&mut self) {
+        let mut entries = self.set.entries.lock().unwrap_or_else(lock_poisoned);
+        if let Some(counter) = entries.get_mut(&self.digest) {
+            counter.handles -= 1;
+            if counter.handles == 0 {
+                // No pin or removal can still use this lock, and entry()
+                // cannot race retirement while the map mutex is held.
+                entries.remove(&self.digest);
+            }
+        }
+    }
+}
+
+/// An in-process retention marker. While it lives, automatic eviction in this
+/// process will not remove the address from the pinned namespace generation.
+/// Separate processes, corruption recovery, and an authorized store clear are
+/// outside this guarantee. A pin does not create or read an entry; pin before
+/// looking it up, and treat a missing entry as the ordinary cache miss.
+#[derive(Debug)]
+pub struct Pin {
+    entry: PinEntry,
 }
 
 impl Drop for Pin {
     fn drop(&mut self) {
-        self.set.unpin(&self.digest);
+        let mut count = self.entry.count.lock().unwrap_or_else(lock_poisoned);
+        *count -= 1;
     }
 }
 
@@ -1868,8 +1961,6 @@ struct StoreInner {
     entry_limits: Limits,
     /// This store opening's instance id (lock-token uniqueness).
     instance: u64,
-    /// Shared pin sets, one per namespace directory.
-    pins: Mutex<HashMap<PathBuf, Arc<PinSet>>>,
 }
 
 impl StoreInner {
@@ -2180,7 +2271,6 @@ impl Store {
                 config,
                 entry_limits,
                 instance: NEXT_INSTANCE.fetch_add(1, Ordering::Relaxed),
-                pins: Mutex::new(HashMap::new()),
             }),
         })
     }
@@ -2214,10 +2304,7 @@ impl Store {
             .join(name)
             .join(format!("v{version}"));
         self.inner.validate_existing_directory_prefix(&dir)?;
-        let pins = {
-            let mut registry = self.inner.pins.lock().unwrap_or_else(lock_poisoned);
-            Arc::clone(registry.entry(dir.clone()).or_default())
-        };
+        let pins = shared_pin_set(&self.inner.fs, &dir, self.inner.root.owner.generation);
         let ns = Namespace {
             inner: Arc::clone(&self.inner),
             name: name.to_owned(),
@@ -2547,9 +2634,14 @@ impl Namespace {
     // Pinning
     // ------------------------------------------------------------------
 
-    /// Pin a keyed entry's address against eviction while the guard lives.
-    /// Pinning is per-store-process and shared across every handle onto this
-    /// namespace directory; pin-then-put is legitimate.
+    /// Pin a keyed entry's address against automatic eviction in this process.
+    /// Pins are shared across store openings with the same canonical host root
+    /// and owner generation, or the same injected filesystem Arc, root and
+    /// generation. Independent capability wrappers are not inferred to share
+    /// storage. Pins do not protect against other processes or explicit clear.
+    /// Pin admission and removal of this address are ordered: acquire a pin
+    /// before reading, then handle any prior eviction as an ordinary miss.
+    /// Pin-then-put is legitimate.
     #[must_use]
     pub fn pin(&self, key: &CacheKey) -> Pin {
         self.pin_digest(*key.digest())
@@ -2558,11 +2650,9 @@ impl Namespace {
     /// Pin an address directly (blob addresses, journal segments).
     #[must_use]
     pub fn pin_digest(&self, digest: Digest) -> Pin {
-        self.pins.pin(digest);
-        Pin {
-            set: Arc::clone(&self.pins),
-            digest,
-        }
+        let entry = self.pins.entry(digest);
+        *entry.count.lock().unwrap_or_else(lock_poisoned) += 1;
+        Pin { entry }
     }
 
     // ------------------------------------------------------------------
@@ -2820,7 +2910,6 @@ impl Namespace {
 
         let mut total = log.total_size();
         if total > ceiling {
-            let pinned = self.pins.snapshot();
             let mut order: Vec<(u64, Digest, u64)> = log
                 .entries
                 .iter()
@@ -2831,11 +2920,18 @@ impl Namespace {
                 if total <= ceiling {
                     break;
                 }
-                if pinned.contains(&digest) {
+                let entry = self.pins.entry(digest);
+                let pins = entry.count.lock().unwrap_or_else(lock_poisoned);
+                if *pins != 0 {
                     report.skipped_pinned = report.skipped_pinned.saturating_add(1);
                     continue;
                 }
-                match self.inner.remove_file(&self.object_path(&digest)) {
+                // Keep this address's admission lock through removal. A pin
+                // on another entry can still arrive during the filesystem
+                // operation and will be observed when its turn comes.
+                let removal = self.inner.remove_file(&self.object_path(&digest));
+                drop(pins);
+                match removal {
                     Ok(()) | Err(CacheError::Storage(FsError::NotFound { .. })) => {
                         log.entries.remove(&digest);
                         total = total.saturating_sub(size);

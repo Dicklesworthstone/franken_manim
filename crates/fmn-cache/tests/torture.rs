@@ -80,6 +80,68 @@ fn payload(i: usize) -> Vec<u8> {
 }
 
 #[test]
+fn live_host_pins_survive_reopen_but_do_not_cross_an_authorized_clear() {
+    let root = scratch("shared_pin_generation");
+    let original_store = open(&root);
+    let original = original_store
+        .namespace("shared", 1, NamespacePolicy::default())
+        .unwrap();
+    let k = key(71);
+    original.put(&k, b"original generation").unwrap();
+    let pin = original.pin(&k);
+    drop(original);
+    drop(original_store);
+
+    // open() creates a distinct StdFs Arc each time. Their canonical host
+    // root and owner generation, rather than the Arc allocation, identify
+    // the namespace whose live pin must be honored within this process.
+    let reopened = open(&root);
+    let retained = reopened
+        .namespace(
+            "shared",
+            1,
+            NamespacePolicy {
+                ceiling_bytes: Some(0),
+            },
+        )
+        .unwrap();
+    let EvictOutcome::Done(report) = retained.evict_to_ceiling().unwrap() else {
+        panic!("maintenance must run");
+    };
+    assert_eq!(report.evicted, 0);
+    assert_eq!(report.skipped_pinned, 1);
+    assert_eq!(
+        retained.get(&k).unwrap().as_deref(),
+        Some(b"original generation".as_slice())
+    );
+
+    CacheClearAuthorization::authorize(&root)
+        .unwrap()
+        .clear()
+        .unwrap();
+    let fresh_store = open(&root);
+    let fresh = fresh_store
+        .namespace(
+            "shared",
+            1,
+            NamespacePolicy {
+                ceiling_bytes: Some(0),
+            },
+        )
+        .unwrap();
+    fresh.put(&k, b"fresh generation").unwrap();
+    let EvictOutcome::Done(report) = fresh.evict_to_ceiling().unwrap() else {
+        panic!("maintenance must run in the fresh generation");
+    };
+    assert_eq!(report.evicted, 1);
+    assert_eq!(report.skipped_pinned, 0);
+    assert_eq!(fresh.get(&k).unwrap(), None);
+    // The old pin remains alive through this entire check. An explicit clear
+    // retired its namespace generation; it must not pin the new namespace.
+    drop(pin);
+}
+
+#[test]
 fn clear_rotates_the_generation_and_stale_handles_cannot_recreate_content() {
     let root = scratch("clear_lifecycle");
     let sibling = root.with_extension("sibling");

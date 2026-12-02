@@ -15,8 +15,8 @@ use fmn_hash::{Digest, Limits, Reader, Schema, UnknownPolicy, Writer, sha256};
 use fmn_platform::clock::{Clock, FakeClock};
 use fmn_platform::fs::{FileSystem, FsError, FsNodeKind, VirtualFs};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
 // Store::open validates absoluteness with host path semantics even over a
@@ -926,6 +926,235 @@ fn pinned_entries_survive_eviction_until_unpinned() {
         other => panic!("expected a pass, got {other:?}"),
     }
     assert_eq!(n.get(&oldest).unwrap(), None, "unpinned entry evicted");
+}
+
+#[test]
+fn pins_survive_independent_store_openings_and_the_original_handles() {
+    let (fs, clock, store) = fresh();
+    let original = ns(&store, None);
+    let k = key("shared-live-pin");
+    original.put(&k, b"retained across reopen").unwrap();
+    let first_pin = original.pin(&k);
+    drop(original);
+    drop(store);
+
+    // The pin alone must retain its coordination domain. Each opener holds
+    // its own StoreInner, but both capabilities name the same VirtualFs.
+    let reopened = open_store(fs, clock);
+    let other = ns(&reopened, Some(0));
+    let second_pin = other.pin(&k);
+    drop(second_pin);
+    let EvictOutcome::Done(report) = other.evict_to_ceiling().unwrap() else {
+        panic!("maintenance must run");
+    };
+    assert_eq!(report.evicted, 0);
+    assert_eq!(report.skipped_pinned, 1);
+    assert_eq!(
+        other.get(&k).unwrap().as_deref(),
+        Some(b"retained across reopen".as_slice())
+    );
+
+    drop(first_pin);
+    let EvictOutcome::Done(report) = other.evict_to_ceiling().unwrap() else {
+        panic!("maintenance must run after the last pin drops");
+    };
+    assert_eq!(report.evicted, 1);
+    assert_eq!(report.skipped_pinned, 0);
+    assert_eq!(other.get(&k).unwrap(), None);
+}
+
+#[test]
+fn pins_do_not_cross_independent_filesystem_capabilities() {
+    let (fs, clock, store) = fresh();
+    let first = ns(&store, None);
+    let k = key("same-root-generation-and-key");
+    first.put(&k, b"first filesystem").unwrap();
+    let _pin = first.pin(&k);
+
+    // Give an independent filesystem the exact same root-generation markers.
+    // Neither path, generation nor the capability's provenance name alone
+    // distinguishes these storage instances; their Arc identities do.
+    let other_fs = Arc::new(VirtualFs::new());
+    for name in ["STORE_OWNER", "STORE_FORMAT"] {
+        let path = Path::new(ROOT).join(name);
+        other_fs.insert(path.clone(), fs.read(&path).unwrap());
+    }
+    let other_store = open_store(other_fs, clock);
+    let other = ns(&other_store, Some(0));
+    other.put(&k, b"second filesystem").unwrap();
+    let EvictOutcome::Done(report) = other.evict_to_ceiling().unwrap() else {
+        panic!("maintenance must run");
+    };
+    assert_eq!(report.evicted, 1);
+    assert_eq!(report.skipped_pinned, 0);
+    assert_eq!(other.get(&k).unwrap(), None);
+    assert_eq!(
+        first.get(&k).unwrap().as_deref(),
+        Some(b"first filesystem".as_slice())
+    );
+}
+
+#[test]
+fn pins_do_not_cross_namespace_names_or_versions() {
+    let (_fs, _clock, store) = fresh();
+    let pinned = ns(&store, None);
+    let k = key("same-key-other-namespace");
+    pinned.put(&k, b"pinned").unwrap();
+    let _pin = pinned.pin(&k);
+    for (name, version) in [("other", 1), ("t", 2)] {
+        let other = store
+            .namespace(
+                name,
+                version,
+                NamespacePolicy {
+                    ceiling_bytes: Some(0),
+                },
+            )
+            .unwrap();
+        other.put(&k, b"evictable").unwrap();
+        let EvictOutcome::Done(report) = other.evict_to_ceiling().unwrap() else {
+            panic!("maintenance must run");
+        };
+        assert_eq!(report.evicted, 1);
+        assert_eq!(report.skipped_pinned, 0);
+        assert_eq!(other.get(&k).unwrap(), None);
+    }
+    assert_eq!(
+        pinned.get(&k).unwrap().as_deref(),
+        Some(b"pinned".as_slice())
+    );
+}
+
+struct RemovalPause {
+    path: PathBuf,
+    reached: mpsc::SyncSender<()>,
+    resume: mpsc::Receiver<()>,
+}
+
+/// Pause one real capability removal, after eviction has already selected its
+/// candidate. No production internals or sleeps choose the thread ordering.
+struct PausingRemoveFs {
+    inner: VirtualFs,
+    pause: Mutex<Option<RemovalPause>>,
+}
+
+impl FileSystem for PausingRemoveFs {
+    fn node_kind_no_follow(&self, path: &Path) -> Result<Option<FsNodeKind>, FsError> {
+        self.inner.node_kind_no_follow(path)
+    }
+    fn create_dir(&self, path: &Path) -> Result<bool, FsError> {
+        self.inner.create_dir(path)
+    }
+    fn read(&self, path: &Path) -> Result<Vec<u8>, FsError> {
+        self.inner.read(path)
+    }
+    fn read_bounded(&self, path: &Path, max_bytes: usize) -> Result<Vec<u8>, FsError> {
+        self.inner.read_bounded(path, max_bytes)
+    }
+    fn file_len(&self, path: &Path) -> Result<u64, FsError> {
+        self.inner.file_len(path)
+    }
+    fn write_atomic(&self, path: &Path, bytes: &[u8]) -> Result<(), FsError> {
+        self.inner.write_atomic(path, bytes)
+    }
+    fn create_new(&self, path: &Path, bytes: &[u8]) -> Result<bool, FsError> {
+        self.inner.create_new(path, bytes)
+    }
+    fn remove_file(&self, path: &Path) -> Result<(), FsError> {
+        let pause = {
+            let mut pause = self.pause.lock().unwrap();
+            if pause.as_ref().is_some_and(|pause| pause.path == path) {
+                pause.take()
+            } else {
+                None
+            }
+        };
+        if let Some(pause) = pause {
+            pause.reached.send(()).map_err(|error| FsError::Io {
+                path: path.to_path_buf(),
+                err: std::io::Error::other(error),
+            })?;
+            pause
+                .resume
+                .recv_timeout(Duration::from_secs(10))
+                .map_err(|error| FsError::Io {
+                    path: path.to_path_buf(),
+                    err: std::io::Error::other(error),
+                })?;
+        }
+        self.inner.remove_file(path)
+    }
+    fn remove_dir_all(&self, path: &Path) -> Result<(), FsError> {
+        self.inner.remove_dir_all(path)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+    fn list_dir(&self, path: &Path) -> Result<Vec<PathBuf>, FsError> {
+        self.inner.list_dir(path)
+    }
+    fn count_dir_entries_bounded(&self, path: &Path, max_entries: usize) -> Result<usize, FsError> {
+        self.inner.count_dir_entries_bounded(path, max_entries)
+    }
+}
+
+#[test]
+fn a_pin_admitted_during_eviction_protects_a_later_candidate() {
+    let fs = Arc::new(PausingRemoveFs {
+        inner: VirtualFs::new(),
+        pause: Mutex::new(None),
+    });
+    let store = open_store(fs.clone(), Arc::new(FakeClock::new()));
+    let evictor = ns(&store, Some(0));
+    let first = key("first-removal-paused");
+    let later = key("pin-before-its-removal-turn");
+    evictor.put(&first, b"remove first").unwrap();
+    evictor.put(&later, b"keep the newly pinned entry").unwrap();
+    let pinner = ns(&store, None);
+    let reader = ns(&store, None);
+    let (reached_tx, reached_rx) = mpsc::sync_channel(1);
+    let (resume_tx, resume_rx) = mpsc::sync_channel(1);
+    *fs.pause.lock().unwrap() = Some(RemovalPause {
+        path: Path::new(ROOT)
+            .join("ns/t/v1/objects")
+            .join(fmn_cache::object_relative_path(first.digest())),
+        reached: reached_tx,
+        resume: resume_rx,
+    });
+
+    let eviction = std::thread::spawn(move || evictor.evict_to_ceiling());
+    reached_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("eviction reaches the first entry's removal");
+    // A whole-namespace lock held over disk I/O would block this independent
+    // address. Use a bounded handshake and always release the evictor before
+    // asserting, so a regression cannot strand a test thread.
+    let (pin_tx, pin_rx) = mpsc::sync_channel(1);
+    let later_for_thread = later.clone();
+    let pinning = std::thread::spawn(move || {
+        pin_tx.send(pinner.pin(&later_for_thread)).unwrap();
+    });
+    let admitted = pin_rx.recv_timeout(Duration::from_secs(5));
+    resume_tx.send(()).unwrap();
+    pinning.join().expect("pinning thread finishes");
+    let result = eviction.join().expect("eviction thread finishes");
+    let pin = admitted.expect("a slow removal cannot block unrelated pin admission");
+    let EvictOutcome::Done(report) = result.unwrap() else {
+        panic!("maintenance must run");
+    };
+    assert_eq!(report.evicted, 1);
+    assert_eq!(report.skipped_pinned, 1);
+    assert_eq!(reader.get(&first).unwrap(), None);
+    assert_eq!(
+        reader.get(&later).unwrap().as_deref(),
+        Some(b"keep the newly pinned entry".as_slice())
+    );
+    drop(pin);
+    let EvictOutcome::Done(report) = ns(&store, Some(0)).evict_to_ceiling().unwrap() else {
+        panic!("maintenance must run after pin release");
+    };
+    assert_eq!(report.evicted, 1);
+    assert_eq!(reader.get(&later).unwrap(), None);
 }
 
 #[test]
