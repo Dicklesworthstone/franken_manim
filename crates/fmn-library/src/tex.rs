@@ -1694,6 +1694,7 @@ pub struct OldTex<'a> {
     isolate: Vec<&'a str>,
     t2c: &'a [(&'a str, Srgb)],
     math_mode: bool,
+    align: LineAlign,
     font_size: f64,
     preamble: &'a str,
     style: Style,
@@ -1755,6 +1756,7 @@ impl<'a> OldTex<'a> {
             isolate: Vec::new(),
             t2c: &[],
             math_mode: true,
+            align: LineAlign::Center,
             font_size: DEFAULT_FONT_SIZE,
             preamble: "",
             style: text_style(),
@@ -1768,6 +1770,14 @@ impl<'a> OldTex<'a> {
             math_mode: false,
             ..Self::new(strings)
         }
+    }
+
+    /// Align hard-broken lines in text mode. Display mathematics retains
+    /// the positioning of its own math environment.
+    #[must_use]
+    pub fn line_align(mut self, align: LineAlign) -> Self {
+        self.align = align;
+        self
     }
 
     /// The `arg_separator=` surface, joined between arguments.
@@ -1872,7 +1882,7 @@ impl<'a> OldTex<'a> {
             align: if self.math_mode {
                 LineAlign::Left
             } else {
-                LineAlign::Center
+                self.align
             },
         };
         let built = tex.build(engine)?;
@@ -1946,6 +1956,13 @@ impl<'a> OldTexText<'a> {
     #[must_use]
     pub fn math_mode(mut self, math_mode: bool) -> Self {
         self.inner.math_mode = math_mode;
+        self
+    }
+
+    /// Align the lines of grouped prose; the default is centered.
+    #[must_use]
+    pub fn line_align(mut self, align: LineAlign) -> Self {
+        self.inner = self.inner.line_align(align);
         self
     }
 
@@ -2500,6 +2517,45 @@ mod tests {
                 .vmob
                 .children()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn grouped_tex_text_aligns_lines_without_changing_isolated_parts() {
+        let engine = engine();
+        let source = r"Discrete\\Fourier\\Transform";
+        for align in [LineAlign::Left, LineAlign::Center, LineAlign::Right] {
+            let grouped = OldTexText::new(&[source])
+                .isolate(&["D", "F", "T"])
+                .line_align(align)
+                .build(&engine)
+                .unwrap();
+            let flat = TexText::new(source)
+                .line_align(align)
+                .build(&engine)
+                .unwrap();
+            assert_eq!(
+                grouped.typeset.to_bytes().unwrap(),
+                flat.typeset.to_bytes().unwrap()
+            );
+            assert_eq!(
+                grouped.tex_strings,
+                ["D", r"iscrete\\", "F", r"ourier\\", "T", "ransform"]
+            );
+            for initial in ["D", "F", "T"] {
+                let i = grouped.part_by_tex(initial).unwrap();
+                assert_eq!(grouped.vmob.children()[i].children().len(), 1);
+            }
+        }
+        let math = OldTexText::new(&["a", "+", "b"]).math_mode(true);
+        assert_eq!(
+            math.clone()
+                .line_align(LineAlign::Right)
+                .build(&engine)
+                .unwrap()
+                .typeset
+                .layout,
+            math.build(&engine).unwrap().typeset.layout,
         );
     }
 
