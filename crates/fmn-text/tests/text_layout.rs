@@ -1309,3 +1309,64 @@ fn escaped_markup_spaces_use_the_decoded_line_break_class() {
             if *width > 0.0 && &markup[span.0..span.1] == "&#x202F;"
     )));
 }
+
+#[test]
+fn tabs_align_columns_and_recompute_stops_after_wrap() {
+    let book = book();
+    let stop = plain(&book, " ").lines[0].width * 8.0;
+    let text = "\tA\tB\n  A\tB";
+    let full = plain(&book, text);
+    assert!((full.glyphs[0].x - stop).abs() < EPS);
+    assert!((full.glyphs[1].x - 2.0 * stop).abs() < EPS);
+    assert!((full.glyphs[3].x - stop).abs() < EPS);
+    for breaker in [LineBreaker::Greedy, LineBreaker::LeastBadness] {
+        let mut req = TextRequest::plain(text);
+        req.breaker = breaker;
+        req.width = Some(stop + plain(&book, "B").width + 0.01);
+        let wrapped = lay(&book, &req);
+        assert_eq!(wrapped.lines.len(), 3, "{breaker:?}");
+        assert_eq!(wrapped.glyphs[1].line, 1);
+        assert!(wrapped.glyphs[1].x.abs() < EPS);
+        assert!((wrapped.glyphs[0].x - stop).abs() < EPS);
+        assert!((wrapped.glyphs[2].x - stop / 4.0).abs() < EPS);
+        assert!((wrapped.glyphs[3].x - stop).abs() < EPS);
+        assert_eq!(wrapped.select((0, 4)), vec![0, 1]);
+    }
+}
+
+#[test]
+fn hard_breaks_keep_original_source_spans_and_empty_lines() {
+    let book = book();
+    for ending in ["\r\n", "\r", "\n", "\u{000b}", "\u{000c}", "\u{0085}", "\u{2028}", "\u{2029}"] {
+        let text = format!("α{ending}{ending}b");
+        let result = plain(&book, &text);
+        assert_eq!(result.lines.len(), 3, "{ending:?}");
+        assert_eq!(result.lines[1].glyphs, (1, 1));
+        assert_eq!(result.glyphs[1].line, 2);
+        assert_eq!(result.glyphs[1].span, (text.len() - 1, text.len()));
+        assert_eq!(result.glyphs[1].char_index, text.chars().count() - 1);
+    }
+    let source = "a&#13;&#10;<b>b</b>&#9;c";
+    let markup = lay(&book, &TextRequest::markup(source));
+    assert_eq!(markup.lines.len(), 2);
+    assert_eq!(markup.glyphs[2].line, 1);
+    assert_eq!(markup.glyphs[2].span, (source.len() - 1, source.len()));
+    assert!((markup.glyphs[2].x - 8.0 * plain(&book, " ").lines[0].width).abs() < EPS);
+}
+
+#[test]
+fn tabbed_justification_keeps_anchored_columns() {
+    let book = book();
+    let prefix = "  a b\t c d";
+    let natural = plain(&book, prefix);
+    let text = format!("{prefix} longword");
+    let mut req = TextRequest::plain(&text);
+    req.width = Some(natural.width + 0.1);
+    req.justify = true;
+    let result = lay(&book, &req);
+    assert_eq!(result.lines.len(), 2);
+    assert!((result.glyphs[0].x - natural.glyphs[0].x).abs() < EPS);
+    assert!((result.glyphs[1].x - natural.glyphs[1].x).abs() < EPS);
+    assert!((result.glyphs[2].x - natural.glyphs[2].x).abs() < EPS);
+    assert!((result.glyphs[3].x - natural.glyphs[3].x - 0.1).abs() < EPS);
+}

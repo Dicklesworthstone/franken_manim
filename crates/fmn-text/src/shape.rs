@@ -32,11 +32,25 @@ pub enum ShapedItem {
         /// Source span of the space character(s).
         span: (usize, usize),
     },
-    /// A forced line break (`\n` in the source).
+    /// A horizontal tab. The next stop depends on the current position
+    /// on the line. No visible glyph or submobject is emitted.
+    Tab {
+        /// Distance between stops (eight spaces in the current face), ems.
+        interval: f64,
+        /// Original source bytes, including an entire markup entity.
+        span: (usize, usize),
+    },
+    /// A forced line break. CRLF contributes one break covering both characters.
     Newline {
         /// Source span of the newline.
         span: (usize, usize),
     },
+}
+
+/// Mandatory Unicode line endings. A CR followed by LF counts as one break.
+#[must_use]
+pub fn is_hard_break(ch: char) -> bool {
+    matches!(ch, '\r' | '\n' | '\u{000b}' | '\u{000c}' | '\u{0085}' | '\u{2028}' | '\u{2029}')
 }
 
 /// Whitespace that separates words for wrapping and justification. Unicode
@@ -109,11 +123,18 @@ pub fn shape(
             emit_run(book, chars, run, face_sel, ligatures, items);
             run.clear();
         };
-    for (ix, sc) in chars.iter().enumerate() {
-        if sc.ch == '\n' {
+    let mut input = chars.iter().enumerate().peekable();
+    while let Some((ix, sc)) = input.next() {
+        if is_hard_break(sc.ch) {
             flush(&mut items, &mut run, &run_face);
             run_face = None;
-            items.push(ShapedItem::Newline { span: sc.span });
+            let mut span = sc.span;
+            if sc.ch == '\r'
+                && let Some((_, lf)) = input.next_if(|(_, next)| next.ch == '\n')
+            {
+                span.1 = lf.span.1;
+            }
+            items.push(ShapedItem::Newline { span });
             continue;
         }
         let (family_name, face) = resolve_family(book, sc)?;
@@ -141,9 +162,13 @@ pub fn shape(
                     glyph_metrics(face, gid).advance
                 }
             } * sc.style.size_factor;
-            items.push(ShapedItem::Space {
-                width,
-                span: sc.span,
+            items.push(if sc.ch == '\t' {
+                ShapedItem::Tab {
+                    interval: 8.0 * width,
+                    span: sc.span,
+                }
+            } else {
+                ShapedItem::Space { width, span: sc.span }
             });
             continue;
         }

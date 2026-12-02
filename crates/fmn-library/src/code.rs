@@ -208,35 +208,31 @@ impl<'a> Code<'a> {
             return Ok(body);
         }
 
-        let n_lines = self.code.lines().count().max(1);
+        // The shaper owns decoded line endings, including CRLF and Unicode
+        // separators. Keep the existing convention that the final terminator
+        // in a source file does not create an extra numbered line.
+        let ends_with_break = self.code.ends_with(fmn_text::shape::is_hard_break);
+        let n_lines = body.layout.lines.len().saturating_sub(usize::from(ends_with_break)).max(1);
         let gutter_str = (1..=n_lines)
             .map(|n| n.to_string())
             .collect::<Vec<_>>()
             .join("\n");
         let gutter = Text::new(&gutter_str)
-            .char_overrides(
-                // The gutter is mono but uncoloured — base style only.
-                &[],
-            )
+            .font(MONO_FAMILY)
             .font_size(self.font_size)
             .build(book)?;
 
         const GAP: f64 = 0.35;
-        let body_left = body.vmob.bbox_point([-1.0, 0.0, 0.0]);
-        let gutter_right = gutter.vmob.bbox_point([1.0, 0.0, 0.0]);
-        let body_top = body.vmob.bbox_point([0.0, 1.0, 0.0]);
-        let gutter_top = gutter.vmob.bbox_point([0.0, 1.0, 0.0]);
-        if let (Some(bl), Some(gr), Some(bt), Some(gt)) =
-            (body_left, gutter_right, body_top, gutter_top)
-        {
-            let dx = bl[0] - GAP - gr[0];
-            let dy = bt[1] - gt[1];
-            let vmob = VMobject::new()
-                .with_child(gutter.vmob.shifted([dx, dy, 0.0]))
-                .with_child(body.vmob);
-            return Ok(TextMobject { vmob, ..body });
-        }
-        Ok(body)
+        // Both layouts already share the same first baseline and line skip.
+        // Aligning their ink tops would move the numbers down when the code
+        // begins with a blank line. Anchor the gutter left of the logical
+        // margin even when every line is indented or contains no ink.
+        let left = body.vmob.bbox_point([-1.0, 0.0, 0.0]).map_or(0.0, |p| p[0].min(0.0));
+        let right = gutter.vmob.bbox_point([1.0, 0.0, 0.0]).map_or(0.0, |p| p[0]);
+        let vmob = VMobject::new()
+            .with_child(gutter.vmob.shifted([left - GAP - right, 0.0, 0.0]))
+            .with_child(body.vmob);
+        Ok(TextMobject { vmob, ..body })
     }
 }
 
@@ -331,6 +327,30 @@ mod tests {
             .build(&book())
             .unwrap();
         assert_eq!(with.vmob.children().len(), 2); // gutter + body
+    }
+
+    #[test]
+    fn gutter_uses_the_shaped_source_lines() {
+        let with = Code::new("a\r\n\tb\u{2028}c\r")
+            .line_numbers(true)
+            .build(&book())
+            .unwrap();
+        assert_eq!(with.vmob.children()[0].children().len(), 3);
+        assert_eq!(with.layout.glyphs[1].line, 1);
+        assert_eq!(with.layout.glyphs[2].line, 2);
+    }
+
+    #[test]
+    fn blank_and_indented_lines_leave_the_gutter_on_its_baseline() {
+        let book = book();
+        let code = Code::new("\n\t1").line_numbers(true).build(&book).unwrap();
+        let gutter = &code.vmob.children()[0];
+        let reference = Text::new("1\n2").font(MONO_FAMILY).build(&book).unwrap();
+        let top = [0.0, 1.0, 0.0];
+        assert_eq!(gutter.bbox_point(top).unwrap()[1], reference.vmob.bbox_point(top).unwrap()[1]);
+        assert!(gutter.bbox_point([1.0, 0.0, 0.0]).unwrap()[0] < 0.0);
+        let blank = Code::new("\n\n").line_numbers(true).build(&book).unwrap();
+        assert_eq!(blank.vmob.children()[0].children().len(), 2);
     }
 
     #[test]

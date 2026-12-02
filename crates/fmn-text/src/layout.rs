@@ -46,7 +46,7 @@ pub struct TextRequest<'a> {
     /// Ligatures from the bundled faces (off by default — the familiar
     /// manim look).
     pub ligatures: bool,
-    /// Wrap to this measure, in ems (None: only `\n` breaks lines).
+    /// Wrap to this measure, in ems (None: only explicit line endings break lines).
     pub width: Option<f64>,
     /// Which breaker (only meaningful with a width).
     pub breaker: LineBreaker,
@@ -256,7 +256,7 @@ struct ParagraphItems {
 
 impl ParagraphItems {
     fn breakable(&self, item: &ShapedItem) -> bool {
-        matches!(item, ShapedItem::Space { span, .. } if self.fixed_spaces.binary_search(&span.0).is_err())
+        matches!(item, ShapedItem::Tab { .. }) || matches!(item, ShapedItem::Space { span, .. } if self.fixed_spaces.binary_search(&span.0).is_err())
     }
 }
 
@@ -264,16 +264,22 @@ impl ParagraphItems {
 struct LineSpec {
     items: (usize, usize),
     natural_width: f64,
+    indent: f64,
     space_count: usize,
+    /// Stretch spaces only after the last anchored tab column.
+    stretch_from: usize,
     /// Justification never stretches a line ended by `\n` or end of text.
     hard_break: bool,
 }
 
-fn item_width(item: &ShapedItem) -> f64 {
+fn advance(x: f64, item: &ShapedItem) -> f64 {
     match item {
-        ShapedItem::Glyph(g) => g.kern + g.advance,
-        ShapedItem::Space { width, .. } => *width,
-        ShapedItem::Newline { .. } => 0.0,
+        ShapedItem::Glyph(g) => x + (g.kern + g.advance),
+        ShapedItem::Space { width, .. } => x + width,
+        ShapedItem::Tab { interval, .. } if *interval > 0.0 => {
+            ((x / interval).floor() + 1.0) * interval
+        }
+        ShapedItem::Tab { .. } | ShapedItem::Newline { .. } => x,
     }
 }
 
@@ -302,20 +308,27 @@ fn break_paragraph(
     out: &mut Vec<LineSpec>,
 ) {
     let items = &text.shaped;
+    let indent = if out.is_empty() { req.indent } else { 0.0 };
     let measure = req.width;
     let Some(measure) = measure else {
-        out.push(line_spec(text, start, end, true, 0.0));
+        out.push(line_spec(text, start, end, true, indent));
         return;
     };
     // Word extents: (first item, one-past-last item, width).
     let words = split_words(text, start, end);
     if words.is_empty() {
-        out.push(line_spec(text, start, end, true, 0.0));
+        out.push(line_spec(text, start, end, true, indent));
         return;
     }
+    // Only the whitespace consumed at a soft line break disappears. The
+    // first word retains its author's spaces and tabs, including in Code.
+    let first_x = items[start..words[0].0].iter().fold(indent, advance);
     let breaks = match req.breaker {
-        LineBreaker::Greedy => greedy_breaks(items, &words, measure, req.indent),
-        LineBreaker::LeastBadness => least_badness_breaks(items, &words, measure, req.indent),
+        LineBreaker::Greedy => greedy_breaks(items, &words, measure, first_x),
+        LineBreaker::LeastBadness => {
+            let has_tabs = items[start..end].iter().any(|item| matches!(item, ShapedItem::Tab { .. }));
+            least_badness_breaks(items, &words, measure, first_x, has_tabs)
+        }
     };
     let mut word_ix = 0;
     for (bi, &break_after) in breaks.iter().enumerate() {
@@ -324,10 +337,10 @@ fn break_paragraph(
         let is_last = bi == breaks.len() - 1;
         out.push(line_spec(
             text,
-            first_word.0,
+            if bi == 0 { start } else { first_word.0 },
             last_word.1,
             is_last,
-            if bi == 0 { req.indent } else { 0.0 },
+            if bi == 0 { indent } else { 0.0 },
         ));
         word_ix = break_after + 1;
     }
@@ -343,16 +356,28 @@ fn line_spec(
     let items = &text.shaped;
     let mut width = indent;
     let mut space_count = 0;
-    for item in &items[start..end] {
-        width += item_width(item);
-        if text.breakable(item) {
+    let mut stretch_from = start;
+    let mut has_word = false;
+    for (offset, item) in items[start..end].iter().enumerate() {
+        width = advance(width, item);
+        if matches!(item, ShapedItem::Tab { .. }) {
+            space_count = 0;
+            has_word = false;
+            stretch_from = start + offset + 1;
+        } else if !text.breakable(item) {
+            has_word = true;
+        } else if has_word {
             space_count += 1;
+        } else {
+            stretch_from = start + offset + 1;
         }
     }
     LineSpec {
         items: (start, end),
         natural_width: width,
+        indent,
         space_count,
+        stretch_from,
         hard_break,
     }
 }
@@ -371,7 +396,7 @@ fn split_words(text: &ParagraphItems, start: usize, end: usize) -> Vec<(usize, u
         let word_start = ix;
         let mut width = 0.0;
         while ix < end && !text.breakable(&items[ix]) {
-            width += item_width(&items[ix]);
+            width = advance(width, &items[ix]);
             ix += 1;
         }
         words.push((word_start, ix, width));
@@ -379,10 +404,24 @@ fn split_words(text: &ParagraphItems, start: usize, end: usize) -> Vec<(usize, u
     words
 }
 
-fn inter_word_space(items: &[ShapedItem], words: &[(usize, usize, f64)], a: usize) -> f64 {
-    // The spaces between word a and word a+1.
-    let gap = (words[a].1, words[a + 1].0);
-    items[gap.0..gap.1].iter().map(item_width).sum()
+/// Advance through interword space, anchoring tabs to the current line.
+/// Accumulate consecutive spaces before adding them to the pen position,
+/// preserving the established reduction order of ordinary paragraphs.
+fn advance_gap(items: &[ShapedItem], mut x: f64) -> f64 {
+    let mut spaces = 0.0;
+    for item in items {
+        if let ShapedItem::Space { width, .. } = item {
+            spaces += width;
+        } else {
+            x = advance(x + spaces, item);
+            spaces = 0.0;
+        }
+    }
+    x + spaces
+}
+
+fn append_word(items: &[ShapedItem], words: &[(usize, usize, f64)], w: usize, x: f64) -> f64 {
+    advance_gap(&items[words[w - 1].1..words[w].0], x) + words[w].2
 }
 
 /// Greedy: last word index of each line.
@@ -395,7 +434,7 @@ fn greedy_breaks(
     let mut breaks = Vec::new();
     let mut line_width = indent + words[0].2;
     for w in 1..words.len() {
-        let candidate = line_width + inter_word_space(items, words, w - 1) + words[w].2;
+        let candidate = append_word(items, words, w, line_width);
         if candidate > measure && line_width > 0.0 {
             breaks.push(w - 1);
             line_width = words[w].2;
@@ -407,6 +446,13 @@ fn greedy_breaks(
     breaks
 }
 
+fn line_cost(measure: f64, width: f64, last: bool) -> f64 {
+    let slack = (measure - width).max(0.0);
+    let badness = if last { 0.0 } else { slack * slack };
+    let over_penalty = (width - measure).max(0.0) * 1e6;
+    badness + over_penalty
+}
+
 /// Least-badness over the same break points: minimize Σ slack² for every
 /// line but the last (the Knuth–Plass criterion restricted to word
 /// boundaries, computed by DP).
@@ -415,34 +461,51 @@ fn least_badness_breaks(
     words: &[(usize, usize, f64)],
     measure: f64,
     indent: f64,
+    has_tabs: bool,
 ) -> Vec<usize> {
     let n = words.len();
-    // width(i..=j): indent (first line only, resolved by caller position)
-    // is approximated into line 0 via the DP start.
-    let mut best: Vec<(f64, usize)> = vec![(f64::INFINITY, 0); n + 1];
+    let mut best = vec![(f64::INFINITY, 0); n + 1];
     best[0] = (0.0, 0);
-    for j in 1..=n {
-        // Try a line of words i..j (1-based end).
-        let mut width = 0.0;
-        for i in (1..=j).rev() {
-            width += words[i - 1].2;
-            if i < j {
-                width += inter_word_space(items, words, i - 1);
+    if has_tabs {
+        // Extend each candidate line left-to-right. Tabs depend on the
+        // distance already laid out on that line, so widths cannot be added
+        // in reverse. A single overwide word remains a legal line.
+        for first in 0..n {
+            let mut width = if first == 0 { indent } else { 0.0 } + words[first].2;
+            for last in first..n {
+                if last != first {
+                    width = append_word(items, words, last, width);
+                    if width > measure {
+                        break;
+                    }
+                }
+                let cost = best[first].0 + line_cost(measure, width, last + 1 == n);
+                // Preserve the latest predecessor on a tie.
+                if cost <= best[last + 1].0 {
+                    best[last + 1] = (cost, first);
+                }
             }
-            let line_width = if i == 1 { width + indent } else { width };
-            if line_width > measure && i < j {
-                break;
-            }
-            let slack = (measure - line_width).max(0.0);
-            let badness = if j == n { 0.0 } else { slack * slack };
-            let over_penalty = if line_width > measure {
-                (line_width - measure) * 1e6
-            } else {
-                0.0
-            };
-            let total = best[i - 1].0 + badness + over_penalty;
-            if total < best[j].0 {
-                best[j] = (total, i - 1);
+        }
+    } else {
+        // Ordinary paragraphs retain the original right-to-left summation and
+        // tie order, even for non-binary font sizes very close to a break.
+        for j in 1..=n {
+            // Try a line of words i..j (1-based end).
+            let mut width = 0.0;
+            for i in (1..=j).rev() {
+                width += words[i - 1].2;
+                if i < j {
+                    let gap = &items[words[i - 1].1..words[i].0];
+                    width += advance_gap(gap, 0.0);
+                }
+                let line_width = if i == 1 { width + indent } else { width };
+                if line_width > measure && i < j {
+                    break;
+                }
+                let total = best[i - 1].0 + line_cost(measure, line_width, j == n);
+                if total < best[j].0 {
+                    best[j] = (total, i - 1);
+                }
             }
         }
     }
@@ -493,7 +556,7 @@ fn place(
             baseline -= skip;
         }
         let extra = (frame - spec.natural_width).max(0.0);
-        let (mut x, space_stretch) = if req.justify && !spec.hard_break && spec.space_count > 0 {
+        let (origin, space_stretch) = if req.justify && !spec.hard_break && spec.space_count > 0 {
             (0.0, extra / spec.space_count as f64)
         } else {
             let x0 = match req.align {
@@ -503,24 +566,26 @@ fn place(
             };
             (x0, 0.0)
         };
-        if line_ix == 0 {
-            x += req.indent;
-        }
+        let mut x = origin + spec.indent;
         let glyph_start = layout.glyphs.len();
         let mut underline: Option<DecoRun> = None;
         let mut strike: Option<DecoRun> = None;
-        for item in &items[spec.items.0..spec.items.1] {
+        for (offset, item) in items[spec.items.0..spec.items.1].iter().enumerate() {
             match item {
                 ShapedItem::Newline { .. } => {}
-                ShapedItem::Space { width, .. } => {
+                ShapedItem::Tab { .. } | ShapedItem::Space { .. } => {
                     flush_deco(&mut layout, &mut underline, x, false);
                     flush_deco(&mut layout, &mut strike, x, true);
-                    x += width
-                        + if text.breakable(item) {
+                    if let ShapedItem::Space { width, .. } = item {
+                        let stretch = if spec.items.0 + offset >= spec.stretch_from && text.breakable(item) {
                             space_stretch
                         } else {
                             0.0
                         };
+                        x += width + stretch;
+                    } else {
+                        x = origin + advance(x - origin, item);
+                    }
                 }
                 ShapedItem::Glyph(g) => {
                     x += g.kern;
