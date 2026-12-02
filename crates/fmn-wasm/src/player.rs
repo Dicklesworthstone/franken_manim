@@ -39,7 +39,7 @@ use fmn_hash::serial::{Limits, Reader, UnknownPolicy};
 #[cfg(test)]
 use fmn_scene::{TIMELINE_BUNDLE_SCHEMA, bundle_engine_version};
 
-use crate::{render_stage_rgba8, render_stage_rgba8_into, rgba8_output_len};
+use crate::rgba8_output_len;
 
 #[path = "audio_player.rs"]
 pub mod audio_player;
@@ -200,9 +200,8 @@ pub(crate) struct PlayerCore {
     width: u32,
     height: u32,
     cursor: u32,
-    // Planar players allocate no camera resources; a camera recording shares
-    // one viewport-bound surface between both public rendering methods.
-    camera_surface: std::cell::RefCell<Option<Box<camera_player::CameraSurface>>>,
+    // Both rendering methods share one lazily allocated, viewport-bound raster.
+    surface: std::cell::RefCell<Option<Box<camera_player::PlayerSurface>>>,
 }
 
 impl PlayerCore {
@@ -225,7 +224,7 @@ impl PlayerCore {
             width: 0,
             height: 0,
             cursor: 0,
-            camera_surface: Default::default(),
+            surface: Default::default(),
         }
     }
 
@@ -238,7 +237,7 @@ impl PlayerCore {
             return Err(PlayerError::Viewport("each dimension must be in 1..=4096"));
         }
         if (self.width, self.height) != (width, height) {
-            *self.camera_surface.get_mut() = None;
+            *self.surface.get_mut() = None;
             self.width = width;
             self.height = height;
         }
@@ -271,31 +270,25 @@ impl PlayerCore {
         if self.width == 0 || self.height == 0 {
             return Err(PlayerError::Viewport("set_viewport before rendering"));
         }
-        if self.needs_projection {
-            if index >= self.frame_count() {
-                return Err(PlayerError::FrameOutOfRange {
-                    index,
-                    total: self.frame_count(),
-                });
-            }
-            let len = rgba8_output_len(self.width, self.height)
-                .map_err(|e| PlayerError::Render(e.to_string()))?;
-            let mut rgba8 = Vec::new();
-            rgba8
-                .try_reserve_exact(len)
-                .map_err(|_| PlayerError::AllocationFailed {
-                    context: "camera RGBA8 output",
-                    requested: len,
-                })?;
-            rgba8.resize(len, 0);
-            crate::note_owned_rgba8_output_allocation();
-            self.render_index_into(index, &mut rgba8)?;
-            return Ok(rgba8);
+        if index >= self.frame_count() {
+            return Err(PlayerError::FrameOutOfRange {
+                index,
+                total: self.frame_count(),
+            });
         }
-        let stage = self.stage_at(index)?;
-        let revision = u64::from(index) + 1;
-        render_stage_rgba8(&stage, self.width, self.height, revision)
-            .map_err(|e| PlayerError::Render(e.to_string()))
+        let len = rgba8_output_len(self.width, self.height)
+            .map_err(|e| PlayerError::Render(e.to_string()))?;
+        let mut rgba8 = Vec::new();
+        rgba8
+            .try_reserve_exact(len)
+            .map_err(|_| PlayerError::AllocationFailed {
+                context: "RGBA8 output",
+                requested: len,
+            })?;
+        rgba8.resize(len, 0);
+        crate::note_owned_rgba8_output_allocation();
+        self.render_index_into(index, &mut rgba8)?;
+        Ok(rgba8)
     }
 
     fn render_index_into(&self, index: u32, dst: &mut [u8]) -> Result<(), PlayerError> {
@@ -318,13 +311,7 @@ impl PlayerCore {
                 height: self.height,
             });
         }
-        if self.needs_projection {
-            return camera_player::render_into(self, index, dst);
-        }
-        let stage = self.stage_at(index)?;
-        let revision = u64::from(index) + 1;
-        render_stage_rgba8_into(&stage, self.width, self.height, revision, dst)
-            .map_err(|e| PlayerError::Render(e.to_string()))
+        camera_player::render_into(self, index, dst)
     }
 }
 
@@ -612,11 +599,45 @@ mod tests {
             legacy.render_index(69).unwrap()
         );
         for index in [69, 0, 63, 64, 32, 1, 0] {
+            let stage = legacy.stage_at(index).unwrap();
+            let fresh = crate::render_stage_rgba8(&stage, 48, 27, 0).unwrap();
+            assert_eq!(legacy.render_index(index).unwrap(), fresh, "legacy {index}");
             assert_eq!(
                 compact.render_index(index).unwrap(),
-                legacy.render_index(index).unwrap(),
-                "rendered frame {index}",
+                fresh,
+                "compact {index}"
             );
+        }
+    }
+
+    #[test]
+    fn recorded_replacements_with_equal_point_revisions_scrub_to_distinct_pixels() {
+        let mut writer = fmn_hash::serial::Writer::new(TIMELINE_BUNDLE_SCHEMA);
+        writer.put_str(&bundle_engine_version());
+        writer.put_u32(8);
+        writer.put_bytes(&encoded_single_wait_plan(8, 0.25, 2));
+        writer.put_u32(1).put_u8(1).put_u32(2);
+        for x in [-2.0, 2.0] {
+            let mut stage = Stage::new();
+            let mob = stage.add(crate::circle_mobject([x, 0.0, 0.0], 0.75));
+            stage.add_to_scene(mob).unwrap();
+            writer.put_bytes(&stage.snapshot().to_bytes().unwrap());
+        }
+        let mut core = PlayerCore::load(&writer.finish().unwrap()).unwrap();
+        core.set_viewport(64, 36).unwrap();
+        let first = core.stage_at(0).unwrap();
+        let second = core.stage_at(1).unwrap();
+        assert_eq!(first.roots(), second.roots());
+        let mob = first.roots()[0];
+        assert_eq!(
+            first.get(mob).unwrap().buffer.field_revision("point"),
+            second.get(mob).unwrap().buffer.field_revision("point")
+        );
+        let oracle =
+            [first, second].map(|stage| crate::render_stage_rgba8(&stage, 64, 36, 0).unwrap());
+        assert_ne!(oracle[0], oracle[1]);
+        for index in [1, 0, 1, 1, 0] {
+            assert_eq!(core.render_index(index).unwrap(), oracle[index as usize]);
         }
     }
 
@@ -632,9 +653,11 @@ mod tests {
         for index in [0, core.frame_count() / 2, core.frame_count() - 1] {
             let expected = core.render_index(index).expect("allocating render");
             let owned_after_expected = crate::owned_rgba8_output_allocations();
+            let rasters_after_expected = crate::rasterized_surface_count();
             core.render_index_into(index, &mut scratch)
                 .expect("caller render");
             assert_eq!(scratch, expected, "frame {index} differs by destination");
+            assert_eq!(crate::rasterized_surface_count(), rasters_after_expected);
             assert_eq!(scratch.as_ptr(), storage, "caller storage moved");
             assert_eq!(scratch.capacity(), capacity, "caller capacity changed");
             assert_eq!(
@@ -643,6 +666,15 @@ mod tests {
                 "render_into routed through an owned RGBA8 frame"
             );
         }
+
+        // Resizing invalidates the cached index and fits the affine map again.
+        let last = core.frame_count() - 1;
+        core.set_viewport(36, 64).unwrap();
+        let stage = core.stage_at(last).unwrap();
+        let fresh = crate::render_stage_rgba8(&stage, 36, 64, 0).unwrap();
+        core.render_index_into(last, &mut scratch).unwrap();
+        assert_eq!(scratch, fresh);
+        core.set_viewport(64, 36).unwrap();
 
         let mut short = vec![0; scratch.len() - 1];
         let renders_before = crate::rasterized_surface_count();

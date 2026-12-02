@@ -1,8 +1,8 @@
-//! Camera-bearing FMTL playback through the native Lumen composition seam.
+//! Retained FMTL playback through the native Lumen composition seam.
 //!
 //! The shared bundle reader owns camera reconstruction, aspect adaptation and
-//! frame-indexed revisions. This adapter only selects the camera-aware renderer
-//! and transfers its raw frame to canvas storage. It is single-threaded on Wasm;
+//! frame-indexed revisions. This adapter selects affine or projected rendering
+//! and transfers the retained raw frame to canvas storage. It is single-threaded on Wasm;
 //! using the certified CPU algorithm does not add Wasm to the certified matrix.
 
 use fmn_frame::convert::rgba16f_to_rgba8_slice;
@@ -12,7 +12,7 @@ use fmn_render::{
 
 use super::{PlayerCore, PlayerError};
 
-pub(super) struct CameraSurface {
+pub(super) struct PlayerSurface {
     renderer: RetainedFrameRenderer,
     fixed: Option<Camera>,
     // This player owns one immutable bundle; resizing drops the entire surface.
@@ -27,18 +27,21 @@ pub(super) fn render_into(
     index: u32,
     dst: &mut [u8],
 ) -> Result<(), PlayerError> {
-    let mut retained = core.camera_surface.borrow_mut();
+    let mut retained = core.surface.borrow_mut();
     if let Some(surface) = retained.as_ref()
         && surface.frame == Some(index)
     {
         return rgba16f_to_rgba8_slice(surface.renderer.frame(), dst)
             .map_err(|e| PlayerError::Render(e.to_string()));
     }
-    let (stage, camera) = core
-        .bundle
-        .stage_at_with_camera(index, (core.width, core.height))?;
+    let (stage, camera) = if core.needs_projection {
+        core.bundle
+            .stage_at_with_camera(index, (core.width, core.height))?
+    } else {
+        (core.stage_at(index)?, None)
+    };
     if retained.is_none() {
-        let fixed = if core.bundle.has_camera_track() {
+        let fixed = if !core.needs_projection || core.bundle.has_camera_track() {
             None
         } else {
             Some(
@@ -57,19 +60,26 @@ pub(super) fn render_into(
             threads: crate::RENDER_THREADS,
         })
         .map_err(|e| PlayerError::Render(e.to_string()))?;
-        *retained = Some(Box::new(CameraSurface {
+        *retained = Some(Box::new(PlayerSurface {
             renderer,
             fixed,
             frame: None,
         }));
     }
-    let surface = retained.as_mut().expect("initialized camera surface");
-    let camera = camera
-        .as_ref()
-        .or(surface.fixed.as_ref())
-        .ok_or(PlayerError::PlanInconsistent("missing camera track"))?;
+    let surface = retained.as_mut().expect("initialized playback surface");
     crate::note_rasterized_surface();
-    if let Err(error) = surface.renderer.render_with_camera(&stage, camera) {
+    let result = if core.needs_projection {
+        let camera = camera
+            .as_ref()
+            .or(surface.fixed.as_ref())
+            .ok_or(PlayerError::PlanInconsistent("missing camera track"))?;
+        surface.renderer.render_with_camera(&stage, camera)
+    } else {
+        // The affine map is fixed until resize. Scene revisions identify
+        // geometry and paint changes even for a backwards or repeated seek.
+        surface.renderer.render(&stage, 0).map(|_| ())
+    };
+    if let Err(error) = result {
         // The renderer may have partially written its raw target. A later
         // seek, even back to a previously successful frame, must rebuild it.
         *retained = None;
@@ -254,7 +264,7 @@ mod tests {
             core.seek_frame(index).unwrap();
             assert_eq!(core.render_index(index).unwrap(), expected[index as usize]);
             let native_surface = core
-                .camera_surface
+                .surface
                 .borrow()
                 .as_ref()
                 .unwrap()
@@ -276,7 +286,7 @@ mod tests {
             assert_eq!(core.cursor, index);
         }
         assert_eq!(
-            core.camera_surface
+            core.surface
                 .borrow()
                 .as_ref()
                 .unwrap()
