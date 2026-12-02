@@ -8,6 +8,19 @@ import manimlib as m
 
 
 class ScalarStyleRetentionTests(unittest.TestCase):
+    def test_legacy_lighting_styles_preserve_each_members_other_channels(self):
+        face = m.Rectangle().set_shading(0.2, 0.3, 0.4)
+        group = m.VGroup(face).set_shading(0.7, 0.8, 0.9, recurse=False)
+        self.assertIs(group.set_style(fill_opacity=0.5, gloss=0.0), group)
+        np.testing.assert_allclose(group.get_shading(), [0.7, 0.0, 0.9])
+        np.testing.assert_allclose(face.get_shading(), [0.2, 0.0, 0.4])
+        group.set_style(reflectiveness=0.3, gloss=0.1, shadow=0.5, recurse=False)
+        np.testing.assert_allclose(group.get_shading(), [0.3, 0.1, 0.5])
+        np.testing.assert_allclose(face.get_shading(), [0.2, 0.0, 0.4])
+        with self.assertRaisesRegex(TypeError, "either shading or individual"):
+            group.set_style(shading=(1, 1, 1), shadow=0)
+        np.testing.assert_allclose(group.get_shading(), [0.3, 0.1, 0.5])
+
     def test_live_column_aliases_observe_scalar_writes_without_point_changes(self):
         mob = m.Square().shift((0.5, -0.25, 0))
         data = mob.data

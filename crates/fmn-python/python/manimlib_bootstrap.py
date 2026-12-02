@@ -4486,7 +4486,17 @@ class VMobject(Mobject):
         flat_stroke=None,
         shading=None,
         recurse=True,
+        *,
+        reflectiveness=None,
+        gloss=None,
+        shadow=None,
     ):
+        # Historical scene style dictionaries name the three lighting channels
+        # individually. None preserves each family member's own channel value.
+        if reflectiveness is not None or gloss is not None or shadow is not None:
+            if shading is not None:
+                raise TypeError("set_style accepts either shading or individual lighting channels")
+            shading = (reflectiveness, gloss, shadow)
         for mob in _family_preorder(self) if recurse else [self]:
             if fill_rgba is not None:
                 data = mob._style_data()
