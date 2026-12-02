@@ -13,6 +13,45 @@ import manimlib as m
 
 
 class CameraConfigurationTests(unittest.TestCase):
+    def test_historical_scene_config_reaches_author_and_native_frame(self):
+        class Chart(m.Scene):
+            CONFIG = {
+                "camera_class": m.ThreeDCamera,
+                "camera_config": {"fps": 12, "frame_config": {"frame_shape": (8.0, 4.0)}},
+                "plot": {"labels": ["x"], "scale": 2},
+            }
+
+        class Detail(Chart):
+            CONFIG = {"plot": {"scale": 3}, "default_wait_time": 0.25}
+
+        detail = Detail(camera_config={"frame_config": {"center_point": (1, 0, 0)}},
+                        plot={"color": "blue"})
+        self.assertEqual(detail.plot, {"labels": ["x"], "scale": 3, "color": "blue"})
+        self.assertEqual(detail.default_wait_time, 0.25)
+        self.assertEqual(detail.camera_config["fps"], 12)
+        self.assertIsInstance(detail.camera, m.ThreeDCamera)
+        self.assertIs(detail.camera.frame, detail.frame)
+        np.testing.assert_allclose(detail.frame.get_center(), (1, 0, 0))
+        self.assertAlmostEqual(detail.frame.get_height(), 4)
+        detail.plot["labels"].append("y")
+        self.assertEqual(Detail().plot["labels"], ["x"])
+        self.assertEqual(Chart.CONFIG["plot"]["scale"], 2)
+
+    def test_historical_scene_config_preserves_prepared_and_explicit_values(self):
+        class Parameterized(m.Scene):
+            CONFIG = {"labels": {"base": 1}, "tracked": None}
+
+            def __init__(self, **kwargs):
+                self.labels = {"prepared": 2}
+                super().__init__(**kwargs)
+
+        marker = object()
+        scene = Parameterized(labels={"prepared": 3}, tracked=marker)
+        self.assertEqual(scene.labels, {"base": 1, "prepared": 3})
+        self.assertIs(scene.tracked, marker)
+        with self.assertRaisesRegex(TypeError, "Camera subclass"):
+            Parameterized(camera_class=object)
+
     def test_observed_camera_dictionary_preserves_live_owners_then_collects(self):
         class AuthoredCamera(m.Camera):
             def __setattr__(self, name, value):

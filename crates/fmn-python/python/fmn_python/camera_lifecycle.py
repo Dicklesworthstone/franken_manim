@@ -5,6 +5,8 @@ by Scene playback, not a default pose substituted after configuration.
 """
 from __future__ import annotations
 
+from .legacy_config import declared_config
+
 
 def _bind(cls, name, function):
     function.__name__ = name
@@ -22,6 +24,17 @@ def install_scene_camera_configuration(native):
     def __init__(self, *args, **kwargs):
         self.args = args
         self.kwargs = kwargs
+        configured = declared_config(self, kwargs, g["_FMN_ROOT"].merge_dicts_recursively)
+        if configured:
+            # Historical CONFIG describes both parameters read by construct()
+            # and live settings consumed below (clock, frame, writer and RNG).
+            vars(self).update(configured)
+            kwargs = {**kwargs, **configured}
+        if "camera_class" in kwargs:
+            camera_class = kwargs["camera_class"]
+            if not isinstance(camera_class, type) or not issubclass(camera_class, g["Camera"]):
+                raise TypeError("Scene camera_class must be a Camera subclass")
+            self.camera_class = camera_class
         # SceneSource installs the resolved project configuration before it
         # imports authored scenes. This is the production initializer (the
         # bootstrap initializer has already been superseded), so consume the
@@ -164,9 +177,14 @@ def install_scene_camera_configuration(native):
             # conversions and can observe caller-mutated arrays. The temporary
             # capture frame is discarded below; only capture options remain.
             config.pop("frame_config", None)
+            camera_class = getattr(self, "camera_class", g["Camera"])
             if "samples" not in config:
-                config["samples"] = int(getattr(self, "samples", 0))
-            camera = g["Camera"](**config)
+                # Respect a custom camera's own default (ThreeDCamera uses
+                # four samples) unless the scene has selected one itself.
+                sample_owner = next(cls for cls in type(self).__mro__ if "samples" in vars(cls))
+                if camera_class is g["Camera"] or "samples" in vars(self) or sample_owner is not Scene:
+                    config["samples"] = int(self.samples)
+            camera = camera_class(**config)
             # Retain edits made through scene.frame before capture was needed.
             # Apply Lumen's pixel-aspect policy to that actual frame, not to the
             # temporary constructor frame which is about to be discarded: the
