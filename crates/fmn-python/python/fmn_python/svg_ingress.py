@@ -12,6 +12,7 @@ from itertools import islice
 import math
 
 from .invocation import InvocationGuard
+from .legacy_materials import LIGHTING_CHANNELS, lighting_overrides
 
 _ROLE = "_fmn_svg_paint_role"
 _MAX_PARTS = 65_536
@@ -218,6 +219,7 @@ def install_svg_ingress(native):
             bound.apply_defaults()
             p = bound.arguments
             options = dict(p["kwargs"])
+            lighting = lighting_overrides(*(options.pop(name, None) for name in LIGHTING_CHANNELS))
             g["_preflight_vmobject_style_kwargs"](options)
             g["_refuse_unrouted"](type(self).__name__ + "()", [
                 ("svg_default", bool(p["svg_default"])
@@ -232,6 +234,8 @@ def install_svg_ingress(native):
             # and the exact input recipes; initialize the record schema only
             # once, through VMobject, after source resolution succeeds.
             g["_install_live_state"](self)
+            for name, value in lighting.items():
+                setattr(self, name, value)
             self.svg_default = dict(p["svg_default"]) if p["svg_default"] else dict.fromkeys((
                 "color", "opacity", "fill_color", "fill_opacity", "stroke_width",
                 "stroke_color", "stroke_opacity",
@@ -273,6 +277,8 @@ def install_svg_ingress(native):
                 stroke_opacity=p["stroke_opacity"],
             )
             g["_apply_vmobject_style_kwargs"](self, dict(options))
+            if lighting:
+                self.set_shading(**lighting)
             if p["should_center"]:
                 self.center()
             if height is not None:

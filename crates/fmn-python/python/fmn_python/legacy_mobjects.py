@@ -21,7 +21,8 @@ def install_legacy_mobject_config(native):
         accepted = {p.name for p in parameters if p.kind in (
             p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
         accepted.update(forwarded)
-        is_surface = issubclass(owner, g["Surface"])
+        is_svg = owner is g["SVGMobject"]
+        requires_detached = is_svg or issubclass(owner, g["Surface"])
         if owner is g["Mobject"]:
             positional = core_fields
 
@@ -29,8 +30,8 @@ def install_legacy_mobject_config(native):
         def initialize(self, *args, **kwargs):
             if not hasattr(type(self), "CONFIG") or id(self) in configuring:
                 return original(self, *args, **kwargs)
-            if is_surface and self._is_bound():
-                # Surface owns this refusal before any authored state changes.
+            if requires_detached and self._is_bound():
+                # The constructor owns this refusal before authored state changes.
                 return original(self, *args, **kwargs)
             # The first owning native constructor resolves the legacy fields.
             # Cooperative calls farther up the MRO use its normalized values.
@@ -43,6 +44,8 @@ def install_legacy_mobject_config(native):
             try:
                 for key, value in resolved.items():
                     if key in accepted:
+                        if is_svg and key in ("file_name", "height", "width"):
+                            setattr(self, key, value)
                         if key not in supplied:
                             kwargs[key] = value
                     else:
@@ -56,6 +59,8 @@ def install_legacy_mobject_config(native):
 
     install(g["Mobject"], *core_fields)
     vector_fields = install(g["VMobject"], *core_fields)
+    install(g["SVGMobject"], *g["_NATIVE_VMOBJECT_STYLE_KEYS"], "shading",
+            "reflectiveness", "gloss", "shadow")
     # Consume chart settings before Axes creates its NumberLines and before
     # NumberPlane budgets and constructs the grid from the resolved ranges.
     component_bounds = tuple(axis + "_" + part for axis in ("x", "y")

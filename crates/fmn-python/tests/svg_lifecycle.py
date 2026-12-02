@@ -22,6 +22,37 @@ def pixels(obj):
 
 
 class SvgLifecycleTests(unittest.TestCase):
+    def test_historical_svg_config_resolves_file_geometry_and_native_material(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "icon.svg"
+            path.write_text(SOURCE, encoding="utf-8")
+
+            class Icon(m.SVGMobject):
+                CONFIG = {"file_name": str(path), "height": 3, "fill_color": m.RED,
+                          "gloss": .5, "depth_test": True, "label": "key"}
+
+                def file_name_to_svg_string(self, name):
+                    self.resolved = (self.file_name, name, self.label)
+                    return super().file_name_to_svg_string(name)
+
+            icon = Icon(shading=(.15, .25, .35), gloss=0, fill_color=m.BLUE)
+            self.assertEqual(icon.resolved, (str(path), str(path), "key"))
+            self.assertAlmostEqual(icon.get_height(), 3.)
+            self.assertEqual(len(icon), 1)
+            scene = m.Scene()
+            scene.add(icon)
+            path_mob = icon[0]
+            self.assertTrue(path_mob._is_bound())
+            self.assertEqual(path_mob.get_fill_color(), m.BLUE)
+            self.assertEqual(icon.gloss, 0)
+            self.assertTrue(path_mob._get_uniform("depth_test"))
+            np.testing.assert_allclose(path_mob._get_uniform("shading"), (.15, 0, .35))
+            with self.assertRaises(RuntimeError):
+                icon.__init__(file_name="replacement.svg")
+            self.assertEqual(icon.file_name, str(path))
+            with self.assertRaises(TypeError):
+                Icon(undeclared=True)
+
     def test_string_classes_inherit_the_installed_svg_factory(self):
         factory = m.SVGMobject.mobjects_from_svg_string
         for cls in (m.StringMobject, m.Tex, m.Text):

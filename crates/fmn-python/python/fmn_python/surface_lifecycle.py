@@ -8,17 +8,8 @@ from __future__ import annotations
 
 from itertools import islice
 
-from .surface_admission import _finite, sampling_options
-
-
-_LIGHTING_CHANNELS = ("reflectiveness", "gloss", "shadow")
-
-
-def surface_lighting(reflectiveness, gloss, shadow):
-    """Normalize the individual material controls accepted by vintage surfaces."""
-    return {name: _finite(value, name, record=True)
-            for name, value in zip(_LIGHTING_CHANNELS, (reflectiveness, gloss, shadow))
-            if value is not None}
+from .legacy_materials import LIGHTING_CHANNELS, lighting_overrides
+from .surface_admission import sampling_options
 
 
 def install_surface_lifecycle(native):
@@ -59,14 +50,14 @@ def install_surface_lifecycle(native):
         options = sampling_options(dict(resolution=resolution, u_range=u_range,
             v_range=v_range, preferred_creation_axis=preferred_creation_axis,
             epsilon=epsilon, normal_nudge=normal_nudge, allow_undefined=allow_undefined))
-        lighting = surface_lighting(reflectiveness, gloss, shadow)
+        lighting = lighting_overrides(reflectiveness, gloss, shadow)
         shading = (.3, .2, .4) if shading is None else shading
         if lighting:
             channels = tuple(islice(iter(shading), 4))
             if len(channels) != 3:
                 raise ValueError("surface shading must have three components")
             shading = tuple(lighting.get(key, value)
-                            for key, value in zip(_LIGHTING_CHANNELS, channels))
+                            for key, value in zip(LIGHTING_CHANNELS, channels))
         seeds = dict(color=g["GREY"] if color is None else color,
                      opacity=1.0 if opacity is None else opacity,
                      shading=shading,

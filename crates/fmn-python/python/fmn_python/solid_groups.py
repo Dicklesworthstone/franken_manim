@@ -12,7 +12,7 @@ import math
 import sys
 
 from .copying import FamilyRefs
-from .surface_lifecycle import surface_lighting
+from .legacy_materials import lighting_overrides
 
 _MAX_FAMILY = 65_536
 _MAX_RECORDS = 16_777_216
@@ -111,7 +111,7 @@ def install_solid_groups(native):
         depth_test = bool(kwargs.pop("depth_test", True))
         z_index = int(kwargs.pop("z_index", 0))
         g["_refuse_surface_keywords"](type(self).__name__ + "()", kwargs)
-        lighting = surface_lighting(reflectiveness, gloss, shadow)
+        lighting = lighting_overrides(reflectiveness, gloss, shadow)
         shape = grid_shape(square_resolution, copies=6)
         side_length = _finite(side_length, "Cube side_length")
         opacity = _finite(1.0 if opacity is None else opacity, "Cube opacity")
