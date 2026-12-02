@@ -4472,6 +4472,7 @@ struct BackendAccumulator {
     readback_bytes: Option<u64>,
     elapsed_ns: Option<u128>,
     pipeline: Option<fmn_runtime::PipelineStats>,
+    tile_cache: Option<fmn::rendering::NativeTileStats>,
     dispatch: offline_cpu::DispatchStats,
 }
 
@@ -4486,6 +4487,7 @@ impl BackendAccumulator {
             readback_bytes: None,
             elapsed_ns: None,
             pipeline: None,
+            tile_cache: None,
             dispatch: offline_cpu::DispatchStats::default(),
         }
     }
@@ -4501,6 +4503,7 @@ impl BackendAccumulator {
             readback_bytes: Some(0),
             elapsed_ns: Some(0),
             pipeline: None,
+            tile_cache: None,
             dispatch: offline_cpu::DispatchStats::default(),
         }
     }
@@ -4590,6 +4593,7 @@ impl BackendAccumulator {
             readback_bytes: self.readback_bytes,
             elapsed_ns: self.elapsed_ns,
             pipeline: self.pipeline.clone(),
+            tile_cache: self.tile_cache,
             dispatch: self.dispatch,
         })
     }
@@ -4605,6 +4609,7 @@ struct RenderBackendReport {
     readback_bytes: Option<u64>,
     elapsed_ns: Option<u128>,
     pipeline: Option<fmn_runtime::PipelineStats>,
+    tile_cache: Option<fmn::rendering::NativeTileStats>,
     dispatch: offline_cpu::DispatchStats,
 }
 
@@ -4614,6 +4619,20 @@ struct FinishedRender {
     /// The exact source identities consumed by WAV or video composition.
     /// They enter the FMNP input closure as C1 byte inputs.
     cue_assets: Vec<SoundCueAssetInput>,
+}
+
+fn tile_cache_json(stats: fmn::rendering::NativeTileStats) -> String {
+    let dirty = stats.misses as f64 + stats.poisoned as f64;
+    let total = dirty + stats.hits as f64;
+    let dirty_percent = if total == 0.0 {
+        0.0
+    } else {
+        100.0 * dirty / total
+    };
+    format!(
+        "{{\"hits\":{},\"misses\":{},\"poisoned\":{},\"empty\":{},\"dirty_tile_percent\":{dirty_percent},\"reused_camera_frames\":{}}}",
+        stats.hits, stats.misses, stats.poisoned, stats.empty, stats.reused_camera_frames,
+    )
 }
 
 /// One sound-cue source retained for FMNP provenance. Memory cues share their
@@ -5251,7 +5270,7 @@ impl RenderSink {
         self.backend.dispatch.validate(self.backend.frames)?;
         match &mut self.renderer {
             OfflineFrameRenderer::Cpu(renderer) => {
-                let stats = renderer.finish()?;
+                let (stats, tile_cache) = renderer.finish()?;
                 if stats.emitted != self.backend.frames || stats.outstanding_slots != 0 {
                     return Err(CliError::new(
                         "render",
@@ -5259,6 +5278,7 @@ impl RenderSink {
                     ));
                 }
                 self.backend.pipeline = Some(stats);
+                self.backend.tile_cache = Some(tile_cache);
             }
             #[cfg(feature = "metal")]
             OfflineFrameRenderer::Metal { .. } => {}
@@ -5922,6 +5942,7 @@ fn composition_backend(config: &fmn_config::Config) -> RenderBackendReport {
         readback_bytes: None,
         elapsed_ns: None,
         pipeline: None,
+        tile_cache: None,
         dispatch: offline_cpu::DispatchStats::default(),
     }
 }
@@ -6624,8 +6645,12 @@ fn render_manifest(
     let c10 = ClosureItem::structural(
         10,
         format!(
-            "determinism mode and declared execution configuration; execution_dispatch={}",
+            "determinism mode and declared execution configuration; execution_dispatch={}{}",
             backend.dispatch.to_json(),
+            backend.tile_cache.map_or_else(String::new, |stats| format!(
+                "; tile_cache={}",
+                tile_cache_json(stats)
+            )),
         ),
         &[
             StructuralField::Text(mode.name()),
@@ -8295,6 +8320,9 @@ fn successful_render_output(command: &RenderCommand, reports: Vec<CompletedRende
                 .map_or_else(|| "null".to_owned(), |value| value.to_string()),
         );
         backend_json.push_str(&tuning_json);
+        if let Some(tiles) = backend.tile_cache {
+            backend_json.push_str(&format!(",\"tile_cache\":{}", tile_cache_json(tiles)));
+        }
         backend_json.push_str(&format!(
             ",\"execution_dispatch\":{}",
             backend.dispatch.to_json()

@@ -223,8 +223,47 @@ impl CameraCompiler {
     }
 }
 
+/// Tile decisions actually taken across a completed native CPU render.
+/// A whole camera-raster hit bypasses tile planning and is counted separately.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeTileStats {
+    /// Eligible tiles whose rasterization was skipped.
+    pub hits: u64,
+    /// Eligible tiles that needed rasterization.
+    pub misses: u64,
+    /// Tiles that could not be retained.
+    pub poisoned: u64,
+    /// Tiles that contained no commands.
+    pub empty: u64,
+    /// Camera frames served directly from an intact raw raster.
+    pub reused_camera_frames: u64,
+}
+
+impl NativeTileStats {
+    fn record(&mut self, stats: fmn_render::CacheStats) {
+        self.merge(Self {
+            hits: stats.hits as u64,
+            misses: stats.misses as u64,
+            poisoned: stats.poisoned as u64,
+            empty: stats.empty as u64,
+            reused_camera_frames: 0,
+        });
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.hits = self.hits.saturating_add(other.hits);
+        self.misses = self.misses.saturating_add(other.misses);
+        self.poisoned = self.poisoned.saturating_add(other.poisoned);
+        self.empty = self.empty.saturating_add(other.empty);
+        self.reused_camera_frames = self
+            .reused_camera_frames
+            .saturating_add(other.reused_camera_frames);
+    }
+}
+
 #[derive(Default)]
 struct RenderWorker {
+    tile_stats: NativeTileStats,
     arena: FrameArena,
     cache: PixelTileCache,
     // Keep raster workers alive for the entire render stream. Each team owns
@@ -302,7 +341,7 @@ impl RenderWorker {
             .ok_or(NativeFrameError::WorkerState(
                 "missing persistent raster team",
             ))?;
-        frame
+        let stats = frame
             .render_cached_into_with_team(
                 team,
                 &mut self.arena,
@@ -312,6 +351,7 @@ impl RenderWorker {
             )
             .map_err(NativeFrameError::Renderer)?;
         let raster = self.convert(raster, output, threads)?;
+        self.tile_stats.record(stats.cache);
         self.spare = Some((raster, Some(self.cache.serial())));
         Ok(())
     }
@@ -343,7 +383,9 @@ impl RenderWorker {
             }
             _ => (FrameBuffer::new(layout), false),
         };
-        if !reused {
+        let stats = if reused {
+            None
+        } else {
             if self
                 .raster_team
                 .as_ref()
@@ -352,19 +394,28 @@ impl RenderWorker {
                 self.raster_team =
                     Some(RasterTeam::new(threads).map_err(NativeFrameError::Renderer)?);
             }
-            frame
-                .render_cached_into_with_team(
-                    self.raster_team
-                        .as_mut()
-                        .ok_or(NativeFrameError::WorkerState(
-                            "missing persistent camera raster team",
-                        ))?,
-                    &mut self.cache,
-                    &mut raster,
-                )
-                .map_err(NativeFrameError::Renderer)?;
-        }
+            Some(
+                frame
+                    .render_cached_into_with_team(
+                        self.raster_team
+                            .as_mut()
+                            .ok_or(NativeFrameError::WorkerState(
+                                "missing persistent camera raster team",
+                            ))?,
+                        &mut self.cache,
+                        &mut raster,
+                    )
+                    .map_err(NativeFrameError::Renderer)?
+                    .cache,
+            )
+        };
         let raster = self.convert(raster, output, threads)?;
+        if let Some(stats) = stats {
+            self.tile_stats.record(stats);
+        } else {
+            self.tile_stats.reused_camera_frames =
+                self.tile_stats.reused_camera_frames.saturating_add(1);
+        }
         self.spare = Some((raster, None));
         self.camera_pixels = Arc::downgrade(frame);
         Ok(reused)
@@ -426,7 +477,7 @@ pub(super) struct NativeFrameStages {
     compiler: Mutex<NativeCompiler>,
     // One independent arena/cache per real render team. No global raster lock:
     // nonconsecutive frame contents and cache identities decide reuse.
-    workers: Vec<Mutex<RenderWorker>>,
+    workers: Arc<[Mutex<RenderWorker>]>,
     // The preparation compiler and each optional compiled-camera worker own
     // distinct projection caches; frozen packets share their compiler's cache.
     max_projection_bytes_per_compiler: usize,
@@ -792,6 +843,7 @@ fn convert_into(
 /// admitted pipeline slot. Worker camera-pixel identities are weak and retain
 /// no additional scene resources. Caller-retained replay packets have their own lifetime.
 pub struct NativeFramePipeline {
+    workers: Arc<[Mutex<RenderWorker>]>,
     camera: Option<Camera>,
     stream: Option<FrameStream<NativeFrameJob, NativeFrameError>>,
     output: EmitterHandle,
@@ -1142,17 +1194,19 @@ impl NativeFramePipeline {
             yuv_conversion,
         );
         stages.color_grade = color_grade;
-        for worker in &mut stages.workers {
+        for worker in stages.workers.iter() {
             worker
-                .get_mut()
+                .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .hdr_pq = hdr_pq;
         }
+        let workers = Arc::clone(&stages.workers);
         let stream = FrameStream::new(plan, stages, |_, output| {
             output.publish().map_err(NativeFrameError::Emitter)
         })
         .map_err(RenderError::Pipeline)?;
         Ok(Self {
+            workers,
             camera,
             stream: Some(stream),
             output,
@@ -1472,7 +1526,19 @@ impl NativeFramePipeline {
     ///
     /// # Errors
     /// Preserves the original stage failure and its final resource counters.
-    pub fn finish(mut self) -> Result<PipelineStats, RenderError> {
+    pub fn finish(self) -> Result<PipelineStats, RenderError> {
+        self.finish_with_tile_stats().map(|(pipeline, _)| pipeline)
+    }
+
+    /// Drain the pipeline and collect each team's final tile decisions.
+    /// Workers update private counters during rendering. Aggregation occurs
+    /// only after all render and output jobs have successfully joined.
+    ///
+    /// # Errors
+    /// As [Self::finish].
+    pub fn finish_with_tile_stats(
+        mut self,
+    ) -> Result<(PipelineStats, NativeTileStats), RenderError> {
         let stream = self
             .stream
             .take()
@@ -1481,7 +1547,17 @@ impl NativeFramePipeline {
         if result.is_err() {
             self.output.cancel();
         }
-        result
+        let pipeline = result?;
+        let mut tiles = NativeTileStats::default();
+        for worker in self.workers.iter() {
+            tiles.merge(
+                worker
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .tile_stats,
+            );
+        }
+        Ok((pipeline, tiles))
     }
 }
 
@@ -1572,7 +1648,7 @@ mod handoff_tests {
         use fmn_output::{EmitterConfig, OrderedEmitter, SinkBinding, SinkWrite};
 
         let (stage, config, camera) = camera_fixture();
-        let mut stages = NativeFrameStages::new(
+        let stages = NativeFrameStages::new(
             1,
             NativeCompiler::Camera(Box::new(CameraCompiler::new(config).unwrap())),
             0,
@@ -1580,7 +1656,7 @@ mod handoff_tests {
             0,
             YuvConversionPolicy::Scoped,
         );
-        stages.workers[0].get_mut().unwrap().hdr_pq = Some(HdrPqConfig::default());
+        stages.workers[0].lock().unwrap().hdr_pq = Some(HdrPqConfig::default());
         let emitter = OrderedEmitter::new(
             EmitterConfig::new(FrameLayout::tight(PixelFormat::P010, 16, 16).unwrap(), 1, 0)
                 .unwrap(),

@@ -36,6 +36,12 @@ are not inputs to the closure digest, renderer ABI or semantic identity. Existin
 frame-pipeline statistics continue to report joined worker output and outstanding
 slots. A failed render cannot return a successful dispatch receipt.
 
+CPU exports also report `tile_cache` in robot output and the FMNP C10 detail.
+`hits`, `misses`, `poisoned` (uncacheable) and `empty` count tile decisions
+across all render teams. `dirty_tile_percent` measures misses and uncacheable
+tiles as a percentage of nonempty decisions, with zero for an empty sample.
+`reused_camera_frames` counts whole-raster reuse, which bypasses tile planning.
+
 ```sh
 fmn --robot --reproducible --format png_sequence --resolution 32x24 \
   --fps 8 --threads 4 @builtin circle_shift.v1

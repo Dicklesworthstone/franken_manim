@@ -74,6 +74,7 @@ fn shipping_native_pure_segments_report_real_work_and_identical_certified_frames
         let output = invoke(&root, threads, &[]);
         assert!(output.contains("\"execution_dispatch\":{\"schema\":\"fmn.cli.dispatch\",\"version\":1,\"pure_segments\":2,\"serial_segments\":0,\"pure_frames\":3,\"compiled_frames\":0}"), "{output}");
         assert!(output.contains("\"outstanding_slots\":0"), "{output}");
+        assert!(output.contains("\"tile_cache\":{\"hits\":"), "{output}");
         let frames = pngs(&root.join("circle_shift.v1"));
         assert_eq!(frames.len(), 3);
         assert_ne!(frames[0], frames[1]);
@@ -92,6 +93,8 @@ fn shipping_native_pure_segments_report_real_work_and_identical_certified_frames
             .unwrap();
         assert!(c10.detail.contains("execution_dispatch="));
         assert!(c10.detail.contains("\"pure_frames\":3"));
+        let (_, tile_cache) = c10.detail.split_once("; tile_cache=").unwrap();
+        assert!(output.contains(&format!("\"tile_cache\":{tile_cache}")));
         let digest = manifest.closure_digest;
         let identity = manifest.identity.clone();
         // Receipts remain descriptive: changing them cannot change C1--C10.

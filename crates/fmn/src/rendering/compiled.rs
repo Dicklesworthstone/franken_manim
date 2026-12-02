@@ -275,6 +275,7 @@ fn render_prepared(
         emission: finished.emission,
         execution_plan: sink.plan.clone(),
         frame_pipeline: finished.frame_pipeline,
+        tile_cache: finished.tile_cache,
         typesetting: fmn_tex::TypesetSessionReport::default(),
     })
 }

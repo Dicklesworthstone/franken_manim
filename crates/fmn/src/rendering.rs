@@ -74,7 +74,7 @@ pub use ffmpeg_limits::{
 };
 pub use pipeline::{
     NativeAdaptiveCamera, NativeAdaptiveRoutes, NativeFrameError, NativeFramePipeline,
-    PlanarCapturePolicy, YuvConversionPolicy, planar_stage_refusal,
+    NativeTileStats, PlanarCapturePolicy, YuvConversionPolicy, planar_stage_refusal,
 };
 pub use soundtrack::{
     PreparedSceneSoundtrack, SoundtrackInput, SoundtrackPreparationLimits, SoundtrackRenderOptions,
@@ -544,6 +544,8 @@ pub struct RenderReport {
     pub execution_plan: ExecutionPlan,
     /// Final joined frame-pipeline counters for affine and camera captures.
     pub frame_pipeline: Option<PipelineStats>,
+    /// Actual tile reuse across joined CPU teams, outside artifact identity.
+    pub tile_cache: Option<NativeTileStats>,
     /// Actual typesetting/cache work, separate from certified artifact identity.
     /// Code-free bundle replay has no typesetting session and reports zero work.
     pub typesetting: TypesetSessionReport,
@@ -808,6 +810,7 @@ pub fn render_with_fs<P: SceneConstruct + ?Sized>(
         emission: finished.emission,
         execution_plan: sink.plan.clone(),
         frame_pipeline: finished.frame_pipeline,
+        tile_cache: finished.tile_cache,
         typesetting: completed.typesetting_report().clone(),
     })
 }
@@ -815,6 +818,7 @@ pub fn render_with_fs<P: SceneConstruct + ?Sized>(
 /// The joined pipeline, drained output and published artifact of one render.
 struct FinishedRender {
     frame_pipeline: Option<PipelineStats>,
+    tile_cache: Option<NativeTileStats>,
     emission: EmitterReport,
     artifact: RenderArtifact,
 }
@@ -1429,11 +1433,12 @@ impl RenderSink {
             ));
         }
         // Joining all raster/conversion work is a prerequisite to publication.
-        let frame_pipeline = self
+        let (frame_pipeline, tile_cache) = self
             .pipeline
             .take()
-            .map(NativeFramePipeline::finish)
-            .transpose()?;
+            .map(NativeFramePipeline::finish_with_tile_stats)
+            .transpose()?
+            .unzip();
         let mut soundtrack_result = Ok(());
         let soundtrack = match self.video.as_mut() {
             Some(video) => {
@@ -1500,6 +1505,7 @@ impl RenderSink {
         }
         Ok(FinishedRender {
             frame_pipeline,
+            tile_cache,
             emission,
             artifact,
         })

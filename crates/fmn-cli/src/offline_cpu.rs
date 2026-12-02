@@ -6,7 +6,7 @@
 mod pure;
 pub(super) use pure::DispatchStats;
 
-use fmn::rendering::{NativeFramePipeline, RenderError};
+use fmn::rendering::{NativeFramePipeline, NativeTileStats, RenderError};
 use fmn_output::EmitterHandle;
 use fmn_render::RetainedFrameRendererConfig;
 use fmn_runtime::{ExecutionPlan, PipelineStats};
@@ -97,11 +97,11 @@ impl CpuRenderer {
         Err(IntegrationError::new("lumen", error.to_string()))
     }
 
-    pub(super) fn finish(&mut self) -> Result<PipelineStats, CliError> {
+    pub(super) fn finish(&mut self) -> Result<(PipelineStats, NativeTileStats), CliError> {
         self.pipeline
             .take()
             .ok_or_else(|| CliError::new("render", "CPU frame pipeline was already finalized"))?
-            .finish()
+            .finish_with_tile_stats()
             .map_err(|error| CliError::new("render", error.to_string()))
     }
 
@@ -788,6 +788,7 @@ mod tests {
         }
         let finished = sink.finish(None).unwrap();
         assert_eq!(finished.backend.route, "compiled-cpu");
+        assert_eq!(finished.backend.dispatch.compiled_frames, 8);
         let stats = finished.backend.pipeline.unwrap();
         assert_eq!(
             (stats.submitted, stats.emitted, stats.outstanding_slots),
@@ -821,6 +822,35 @@ mod tests {
         sink.render_compiled(shared.frame_job(0).unwrap()).unwrap();
         assert!(sink.finish(None).is_err());
         assert!(!fs.exists(Path::new("/refused")));
+    }
+
+    #[test]
+    fn static_export_reports_actual_tile_reuse_across_both_render_teams() {
+        let plan = plan(OutputPixelFormat::Rgba8, 4);
+        assert_eq!(plan.render_teams.len(), 2);
+        let mut sink = RenderSink::new(
+            Arc::new(VirtualFs::new()),
+            &config(),
+            &plan,
+            &RenderTarget::Native(NativeFrameFormat::PngSequence),
+            PathBuf::from("/static"),
+        )
+        .unwrap();
+        let mut stage = Stage::new();
+        let mob = stage.add(shape());
+        stage.add_to_scene(mob).unwrap();
+        for index in 0..40 {
+            sink.render_stage(&stage, index).unwrap();
+        }
+        let backend = sink.finish(None).unwrap().backend;
+        let tiles = backend.tile_cache.unwrap();
+        // Both teams have one cold frame. Every later nonempty tile hits.
+        assert!(tiles.misses > 0);
+        assert_eq!(tiles.hits, 19 * tiles.misses);
+        assert_eq!((tiles.poisoned, tiles.reused_camera_frames), (0, 0));
+        let team_frames = backend.pipeline.unwrap().render_team_frames;
+        assert!(team_frames.iter().all(|frames| *frames > 0));
+        assert_eq!(team_frames.iter().sum::<u64>(), 40);
     }
 
     #[test]

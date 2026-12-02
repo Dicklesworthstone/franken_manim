@@ -108,6 +108,7 @@ where
         emission: finished.emission,
         execution_plan: sink.inner.plan.clone(),
         frame_pipeline: finished.frame_pipeline,
+        tile_cache: finished.tile_cache,
         typesetting: typesetting.report(),
     })
 }
