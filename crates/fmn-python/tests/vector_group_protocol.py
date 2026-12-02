@@ -19,6 +19,79 @@ import manimlib as m
 
 
 class VectorGroupProtocol(unittest.TestCase):
+    def test_authored_config_preserves_native_style_and_independent_defaults(self):
+        class Base(m.Group):
+            CONFIG = {"shape": (3, 4), "palette": {"base": [1], "child": []},
+                      "opacity": .4}
+        class Custom(Base):
+            CONFIG = {"palette": {"child": [2]}}
+            def __init__(self, **kwargs):
+                self.palette = {"before_super": [3]}
+                super().__init__(**kwargs)
+            def init_data(self):
+                self.shape_seen = self.shape
+                super().init_data()
+
+        first = Custom(shape=(2, 2), palette={"explicit": [4]})
+        second = Custom()
+        self.assertEqual(first.shape_seen, (2, 2))
+        self.assertEqual(second.shape_seen, (3, 4))
+        self.assertEqual(first.palette, {"base": [1], "child": [2],
+                                         "before_super": [3], "explicit": [4]})
+        first.palette["base"].append(7)
+        self.assertEqual(second.palette["base"], [1])
+        self.assertEqual(Base.CONFIG["palette"]["base"], [1])
+        self.assertEqual(first.opacity, .4)
+        with self.assertRaises(TypeError):
+            Custom(undeclared=True)
+
+        class Styled(m.VGroup):
+            CONFIG = {"stroke_width": 6}
+        styled = Styled()
+        self.assertAlmostEqual(styled.get_stroke_width(), 6)
+        self.assertAlmostEqual(Styled(stroke_width=2).get_stroke_width(), 2)
+
+    def test_configured_surface_group_builds_a_native_grid(self):
+        # _2020/chess.py builds an empty SGroup, then sizes and styles real
+        # Cube faces using subclass attributes seeded by its CONFIG.
+        class Board(m.SGroup):
+            CONFIG = {"shape": (2, 3), "height": 7, "depth": .25, "gloss": .2,
+                      "square_resolution": (3, 3), "top_square_resolution": (5, 5)}
+
+            def __init__(self, **kwargs):
+                super().__init__(**kwargs)
+                rows, cols = self.shape
+                cube = m.Cube(square_resolution=self.square_resolution)
+                top = m.Square3D(resolution=self.top_square_resolution)
+                top.replace(cube[0])
+                cube.replace_submobject(0, top)
+                self.add(*(cube.copy() for _ in range(rows * cols)))
+                self.arrange_in_grid(rows, cols, buff=0)
+                self.set_height(self.height)
+                self.set_depth(self.depth, stretch=True)
+                self.set_gloss(self.gloss)
+
+        board = Board(shape=(2, 2), height=4., top_square_resolution=(4, 4), gloss=.7)
+        self.assertEqual(len(board), 4)
+        self.assertAlmostEqual(board.get_width(), 4.)
+        self.assertAlmostEqual(board.get_height(), 4.)
+        self.assertAlmostEqual(board.get_depth(), .25)
+        scene = m.Scene()
+        scene.add(board)
+        for cube in board:
+            self.assertEqual(len(cube), 6)
+            self.assertEqual(tuple(cube[0].resolution), (4, 4))
+            for face in cube:
+                self.assertTrue(face._is_bound())
+                self.assertAlmostEqual(face._get_uniform("shading")[1], .7)
+        with self.assertRaisesRegex(RuntimeError, "detached"):
+            board.__init__(shape=(1, 1))
+        self.assertEqual(board.shape, (2, 2))
+        with self.assertRaises(TypeError):
+            Board(misspelled=True)
+        with self.assertRaises(TypeError):
+            m.Mobject(shape=(2, 2))
+
     def test_public_lineage_and_existing_library_subclasses(self):
         self.assertEqual(m.VGroup.__bases__, (m.Group, m.VMobject))
         self.assertEqual(m.VGroup.__mro__[:4], (m.VGroup, m.Group, m.VMobject, m.Mobject))
