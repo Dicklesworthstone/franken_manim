@@ -426,6 +426,52 @@ def scale_side_effects_keep_their_authored_camera_pose():
     assert frame.get_bounding_box()[2, 2] == 3.
 
 
+def vintage_scene_method_play_reaches_native_animation_and_output():
+    from manimlib import imports as old
+
+    assert issubclass(old.ThreeDScene, old.Scene)
+    assert issubclass(old.InteractiveScene, old.Scene)
+    assert issubclass(old.MovingCameraScene, old.Scene)
+    assert issubclass(old.ThreeDScene, m.ThreeDScene)
+    if hasattr(old, "BlankScene"):
+        assert issubclass(old.BlankScene, old.InteractiveScene)
+
+    class Legacy(old.Scene):
+        def construct(self):
+            self.square, self.circle = m.Square(), m.Circle()
+            self.add(self.square, self.circle)
+            self.play(self.square.shift, m.RIGHT, self.square.scale, .5,
+                      {"about_point": m.ORIGIN}, self.circle.animate.shift(m.UP),
+                      run_time=.5, rate_func=m.linear)
+
+    class Modern(m.Scene):
+        def construct(self):
+            self.square, self.circle = m.Square(), m.Circle()
+            self.add(self.square, self.circle)
+            self.play(self.square.animate.shift(m.RIGHT).scale(.5, about_point=m.ORIGIN),
+                      self.circle.animate.shift(m.UP), run_time=.5, rate_func=m.linear)
+
+    with tempfile.TemporaryDirectory() as directory:
+        rendered = []
+        for cls in (Legacy, Modern):
+            scene = cls(camera_config={"fps": 8})
+            path = Path(directory) / cls.__name__
+            scene.render(str(path), format="png_sequence", fps=8, resolution=(80, 48))
+            close(scene.square.get_center(), .5 * m.RIGHT)
+            close(scene.circle.get_center(), m.UP)
+            rendered.append([p.read_bytes() for p in sorted(path.glob("*.png"))])
+        assert len(rendered[0]) == 4 and len(set(rendered[0])) == 4
+        assert rendered[0] == rendered[1]
+
+    box = m.Square()
+    try:
+        m.Scene().play(box.shift, m.RIGHT)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("the modern import accepted vintage play syntax")
+
+
 def vintage_camera_play_matches_modern_camera():
     import importlib
     from manimlib.imports import MovingCameraScene
@@ -496,7 +542,8 @@ _CASES = (rotation_is_absolute_at_every_native_sample,
           affine_precision_survives_placement_copy_and_raw_control_edits,
           scale_side_effects_keep_their_authored_camera_pose,
           final_camera_motion_changes_real_native_pixels,
-          vintage_camera_play_matches_modern_camera)
+          vintage_camera_play_matches_modern_camera,
+          vintage_scene_method_play_reaches_native_animation_and_output)
 for _case in _CASES:
     _case()
 print(f"camera motion acceptance: {len(_CASES)} cases passed")

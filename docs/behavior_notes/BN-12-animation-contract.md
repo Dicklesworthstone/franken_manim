@@ -364,10 +364,13 @@ Evidence: `fmn-python/tests/test_camera_choreography_protocol.py` covers drawabl
 and camera leaves, raising hooks and cleanup methods, pre-existing suspension,
 nested mixed playback, exception identity, repeated abort, and successful retry.
 
-## Moving-camera scenes from older Manim projects
+## Scene playback from older Manim projects
 
-Use the historical import in a scene file or a project's shared imports module.
-The portal also exposes the class at `manimlib.scene.moving_camera_scene`.
+Scenes imported from `manimlib.imports` support the historical
+`self.play(mobject.method, argument)` syntax. This works on `Scene`,
+`ThreeDScene`, `InteractiveScene`, and `MovingCameraScene`. A project's shared
+imports module can select the historical scene base for its older scenes.
+The portal also exposes `MovingCameraScene` at `manimlib.scene.moving_camera_scene`.
 
 ```python
 from manimlib.imports import MovingCameraScene, RIGHT, Square

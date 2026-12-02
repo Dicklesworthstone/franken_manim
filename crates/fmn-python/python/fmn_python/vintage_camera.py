@@ -52,17 +52,19 @@ def install_vintage_camera(native):
 
         return animations
 
-    class MovingCameraScene(native.Scene):
-        """Expose the live camera frame under its historical name and play syntax."""
+    class Scene(native.Scene):
+        """Historical Scene.play method syntax over the native playback lifecycle."""
+
+        def play(self, *args, **kwargs):
+            return super().play(*_play_arguments(args), **kwargs)
+
+    class MovingCameraScene(Scene):
+        """Expose the live camera frame under its historical name."""
 
         def setup(self):
             native.Scene.setup(self)
             self.camera_frame = self.camera.frame
             return self
-
-        def play(self, *args, **kwargs):
-            """Accept the historical play(frame.shift, RIGHT, frame.scale, .5) form."""
-            return super().play(*_play_arguments(args), **kwargs)
 
     qualified_name = "manimlib.scene.moving_camera_scene"
     qualified = types.ModuleType(qualified_name)
@@ -76,6 +78,17 @@ def install_vintage_camera(native):
     for name, value in vars(native).items():
         if not name.startswith("_"):
             setattr(vintage, name, value)
+    Scene.__module__ = vintage.__name__
+    Scene.__qualname__ = "Scene"
+    vintage.Scene = Scene
+    # Keep native 3D and interactive initialization, add(), and event handling.
+    # The shared Scene base inserts legacy argument conversion once in each MRO.
+    for name, parent in (("ThreeDScene", "Scene"), ("InteractiveScene", "Scene"),
+                         ("BlankScene", "InteractiveScene")):
+        if hasattr(vintage, name):
+            base = getattr(vintage, name)
+            setattr(vintage, name, type(name, (base, getattr(vintage, parent)),
+                                        {"__module__": vintage.__name__, "__doc__": base.__doc__}))
     vintage.MovingCameraScene = MovingCameraScene
 
     # Both the extension and the wheel wrapper support qualified attribute
