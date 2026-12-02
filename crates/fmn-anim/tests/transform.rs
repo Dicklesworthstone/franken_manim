@@ -12,7 +12,7 @@ use fmn_anim::{
     classify_play,
 };
 use fmn_mobject::record::{RecordBuffer, RecordSchema};
-use fmn_mobject::{Mob, Mobject, Stage};
+use fmn_mobject::{Mob, Mobject, Placement, Stage};
 
 fn vmob(stage: &mut Stage, points: &[[f64; 3]], rgba: [f32; 4]) -> Mob {
     let mob = stage.add(Mobject::new());
@@ -335,6 +335,407 @@ fn updaters_disable_locking() {
     );
 }
 
+#[test]
+fn writable_target_views_keep_matching_geometry_and_style_live() {
+    for descendant in [false, true] {
+        for view_before_begin in [false, true] {
+            for detach_before_sample in [false, true] {
+                let mut stage = Stage::new();
+                let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+                let source_member = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+                let target_member = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+                let (source, target) = if descendant {
+                    let source = stage.add(Mobject::new());
+                    let target = stage.add(Mobject::new());
+                    stage.attach(source, source_member).unwrap();
+                    stage.attach(target, target_member).unwrap();
+                    (source, target)
+                } else {
+                    (source_member, target_member)
+                };
+                let mut view = view_before_begin.then(|| {
+                    stage
+                        .get_mut(target_member)
+                        .unwrap()
+                        .buffer
+                        .export_view(true)
+                });
+                let mut animation = Transform::new(source, target).with_config(AnimConfig {
+                    rate_func: RateFunc::linear(),
+                    ..AnimConfig::default()
+                });
+                animation.begin(&mut stage).unwrap();
+                assert_eq!(animation.target_copy(), Some(target));
+
+                for (alpha, target_x, target_fill, expected_x, expected_fill) in [
+                    (
+                        0.5,
+                        [2.0, 3.0, 4.0],
+                        [0.0, 1.0, 0.0, 1.0],
+                        [1.0, 2.0, 3.0],
+                        [0.5, 0.5, 0.0, 1.0],
+                    ),
+                    (
+                        0.75,
+                        [4.0, 5.0, 6.0],
+                        [0.0, 0.0, 1.0, 1.0],
+                        [3.0, 4.0, 5.0],
+                        [0.25, 0.0, 0.75, 1.0],
+                    ),
+                ] {
+                    let writer = view.get_or_insert_with(|| {
+                        stage
+                            .get_mut(target_member)
+                            .unwrap()
+                            .buffer
+                            .export_view(true)
+                    });
+                    for (index, x) in target_x.into_iter().enumerate() {
+                        assert!(writer.write_foreign(index, "point", &[x, 0.0, 0.0]));
+                        assert!(writer.write_foreign(index, "fill_rgba", &target_fill));
+                    }
+                    if detach_before_sample {
+                        drop(view.take());
+                    }
+                    animation.interpolate(&mut stage, alpha);
+                    assert_eq!(
+                        points_of(&stage, source_member),
+                        expected_x
+                            .into_iter()
+                            .flat_map(|x| [x, 0.0, 0.0])
+                            .collect::<Vec<_>>(),
+                        "descendant={descendant}, early_view={view_before_begin}, detached={detach_before_sample}"
+                    );
+                    assert_eq!(
+                        stage
+                            .get(source_member)
+                            .unwrap()
+                            .buffer
+                            .read_column("fill_rgba")
+                            .unwrap(),
+                        expected_fill.repeat(3)
+                    );
+                }
+                animation.finish(&mut stage);
+            }
+        }
+    }
+}
+
+#[test]
+fn late_field_views_on_starting_or_destination_records_do_not_freeze_style() {
+    for edit_starting in [false, true] {
+        let mut stage = Stage::new();
+        let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+        let source = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+        let target = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+        let mut animation = Transform::new(source, target).with_config(AnimConfig {
+            rate_func: RateFunc::linear(),
+            ..AnimConfig::default()
+        });
+        animation.begin(&mut stage).unwrap();
+        let edited = if edit_starting {
+            animation.state().starting_mobject().unwrap()
+        } else {
+            source
+        };
+        let view = stage
+            .get_mut(edited)
+            .unwrap()
+            .buffer
+            .export_field_view("fill_rgba", true)
+            .unwrap();
+        let point_revision = stage.get(source).unwrap().buffer.field_revision("point");
+        for (alpha, color, blended) in [
+            (0.25, [0.0, 1.0, 0.0, 1.0], [0.25, 0.75, 0.0, 1.0]),
+            (0.5, [0.0, 0.0, 1.0, 1.0], [0.5, 0.0, 0.5, 1.0]),
+        ] {
+            for index in 0..3 {
+                assert!(view.write_foreign(index, "fill_rgba", &color));
+            }
+            animation.interpolate(&mut stage, alpha);
+            let buffer = &stage.get(source).unwrap().buffer;
+            let expected = if edit_starting {
+                blended
+            } else {
+                [1.0, 0.0, 0.0, 1.0]
+            };
+            assert_eq!(buffer.read_column("fill_rgba").unwrap(), expected.repeat(3));
+            assert!(
+                buffer.is_locked("point"),
+                "an untouched field keeps its equality proof"
+            );
+            assert_eq!(buffer.field_revision("point"), point_revision);
+        }
+        animation.finish(&mut stage);
+    }
+}
+
+#[test]
+fn late_target_geometry_writes_use_world_endpoints_on_the_first_sample() {
+    let mut stage = Stage::new();
+    let points = [[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [3.0, 0.0, 0.0]];
+    let source = vmob(&mut stage, &points, [1.0; 4]);
+    let target = vmob(&mut stage, &points, [1.0; 4]);
+    stage.scale(target, 2.0);
+    let mut animation = Transform::new(source, target).with_config(AnimConfig {
+        rate_func: RateFunc::linear(),
+        ..AnimConfig::default()
+    });
+    animation.begin(&mut stage).unwrap();
+    assert_eq!(animation.target_copy(), Some(target));
+    let view = stage
+        .get_mut(target)
+        .unwrap()
+        .buffer
+        .export_field_view("point", true)
+        .unwrap();
+    for (index, x) in [2.0, 4.0, 6.0].into_iter().enumerate() {
+        assert!(view.write_foreign(index, "point", &[x, 0.0, 0.0]));
+    }
+    let target_points = stage.get_points(target).unwrap();
+    for alpha in [0.5, 0.25, 1.0] {
+        animation.interpolate(&mut stage, alpha);
+        let expected: Vec<_> = points
+            .iter()
+            .zip(&target_points)
+            .map(|(&from, &to)| PathFunc::Straight.eval(from, to, alpha))
+            .collect();
+        assert_eq!(stage.get_points(source).unwrap(), expected);
+        assert!(stage.placement(source).unwrap().is_identity());
+    }
+    animation.finish(&mut stage);
+}
+
+#[test]
+fn explicit_point_locks_only_yield_to_existing_record_materialization() {
+    for (live_source_view, bake_source) in [(false, false), (true, false), (false, true)] {
+        let mut stage = Stage::new();
+        let source = vmob(&mut stage, &[[1.0, 0.0, 0.0]], [1.0; 4]);
+        let target = vmob(&mut stage, &[[1.0, 0.0, 0.0]], [1.0; 4]);
+        stage
+            .set_placement(
+                target,
+                Placement::new(
+                    [[2.0, 0.0, 0.0], [0.0, 2.0, 0.0], [0.0, 0.0, 2.0]],
+                    [0.0; 3],
+                ),
+            )
+            .unwrap();
+        let mut animation = Transform::new(source, target).with_config(AnimConfig {
+            rate_func: RateFunc::linear(),
+            ..AnimConfig::default()
+        });
+        animation.begin(&mut stage).unwrap();
+        assert_eq!(animation.target_copy(), Some(target));
+        stage.get_mut(source).unwrap().buffer.lock_data(["point"]);
+        let source_view = live_source_view.then(|| {
+            stage
+                .get_mut(source)
+                .unwrap()
+                .buffer
+                .export_field_view("point", false)
+                .unwrap()
+        });
+        if bake_source {
+            animation.interpolate(&mut stage, 0.25);
+            assert!(stage.bake_placement(source).unwrap());
+        }
+        let target_view = stage
+            .get_mut(target)
+            .unwrap()
+            .buffer
+            .export_field_view("point", true)
+            .unwrap();
+        assert!(target_view.write_foreign(0, "point", &[2.0, 0.0, 0.0]));
+        for alpha in [0.5, 0.75] {
+            animation.interpolate(&mut stage, alpha);
+            let materialized = live_source_view || bake_source;
+            let expected_x = if materialized {
+                1.0 + 3.0 * alpha
+            } else {
+                1.0 + alpha
+            };
+            assert_eq!(
+                stage.get_points(source).unwrap(),
+                vec![[expected_x, 0.0, 0.0]],
+                "live_source_view={live_source_view}, bake_source={bake_source}"
+            );
+            let buffer = &stage.get(source).unwrap().buffer;
+            assert!(buffer.is_locked("point"));
+            assert!(!buffer.has_automatic_locks());
+            if materialized {
+                assert!(stage.placement(source).unwrap().is_identity());
+                if let Some(view) = &source_view {
+                    assert_eq!(view.read(0, "point"), buffer.read(0, "point"));
+                }
+            } else {
+                assert_eq!(buffer.read(0, "point"), Some(vec![1.0, 0.0, 0.0]));
+                assert!(!stage.placement(source).unwrap().is_identity());
+            }
+        }
+        animation.finish(&mut stage);
+    }
+}
+
+#[test]
+fn explicit_relocking_after_begin_is_not_owned_by_transform() {
+    let mut stage = Stage::new();
+    let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+    let source = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+    let target = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+    let mut animation = Transform::new(source, target);
+    animation.begin(&mut stage).unwrap();
+    let buffer = &mut stage.get_mut(source).unwrap().buffer;
+    let keys: Vec<_> = buffer
+        .locked_keys()
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    buffer.lock_data(keys.iter().map(String::as_str));
+    let view = stage
+        .get_mut(target)
+        .unwrap()
+        .buffer
+        .export_field_view("fill_rgba", true)
+        .unwrap();
+    for index in 0..3 {
+        assert!(view.write_foreign(index, "fill_rgba", &[0.0, 1.0, 0.0, 1.0]));
+    }
+    animation.interpolate(&mut stage, 0.5);
+    let buffer = &stage.get(source).unwrap().buffer;
+    assert!(buffer.is_locked("fill_rgba"));
+    assert_eq!(
+        buffer.read_column("fill_rgba").unwrap(),
+        [1.0, 0.0, 0.0, 1.0].repeat(3)
+    );
+    animation.finish(&mut stage);
+}
+
+#[test]
+fn matching_style_defaults_are_rechecked_without_a_record_revision() {
+    let mut stage = Stage::new();
+    let source = stage.add(Mobject::new());
+    let target = stage.add(Mobject::new());
+    for mob in [source, target] {
+        stage
+            .get_mut(mob)
+            .unwrap()
+            .buffer
+            .write_default_record("rgba", &[1.0, 0.0, 0.0, 1.0]);
+    }
+    let mut animation = Transform::new(source, target).with_config(AnimConfig {
+        rate_func: RateFunc::linear(),
+        ..AnimConfig::default()
+    });
+    animation.begin(&mut stage).unwrap();
+    let buffer = &mut stage.get_mut(target).unwrap().buffer;
+    let revision = buffer.field_revision("rgba");
+    buffer.write_default_record("rgba", &[0.0, 1.0, 0.0, 1.0]);
+    assert_eq!(buffer.field_revision("rgba"), revision);
+    animation.interpolate(&mut stage, 0.5);
+    assert_eq!(
+        stage.get(source).unwrap().buffer.default_record("rgba"),
+        Some(vec![0.5, 0.5, 0.0, 1.0])
+    );
+    animation.finish(&mut stage);
+}
+
+#[test]
+fn explicit_partial_lock_keeps_other_fields_live_after_begin() {
+    let mut stage = Stage::new();
+    let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+    let source = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+    let target = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+    stage
+        .get_mut(source)
+        .unwrap()
+        .buffer
+        .write_range("stroke_width", 0, &[2.0; 3]);
+    stage
+        .get_mut(target)
+        .unwrap()
+        .buffer
+        .write_range("stroke_width", 0, &[8.0; 3]);
+    let mut animation = Transform::new(source, target).with_config(AnimConfig {
+        rate_func: RateFunc::linear(),
+        ..AnimConfig::default()
+    });
+    animation.begin(&mut stage).unwrap();
+    let buffer = &mut stage.get_mut(source).unwrap().buffer;
+    assert!(buffer.has_automatic_locks());
+    buffer.lock_data(["stroke_width"]);
+    assert!(!buffer.has_automatic_locks());
+    assert!(!buffer.is_locked("point"));
+    assert!(!buffer.is_locked("fill_rgba"));
+    let view = stage.get_mut(target).unwrap().buffer.export_view(true);
+    for (index, x) in [2.0, 3.0, 4.0].into_iter().enumerate() {
+        assert!(view.write_foreign(index, "point", &[x, 0.0, 0.0]));
+        assert!(view.write_foreign(index, "fill_rgba", &[0.0, 1.0, 0.0, 1.0]));
+    }
+    animation.interpolate(&mut stage, 0.5);
+    assert_eq!(
+        points_of(&stage, source),
+        vec![1.0, 0.0, 0.0, 2.0, 0.0, 0.0, 3.0, 0.0, 0.0]
+    );
+    let buffer = &stage.get(source).unwrap().buffer;
+    assert_eq!(
+        buffer.read_column("fill_rgba").unwrap(),
+        [0.5, 0.5, 0.0, 1.0].repeat(3)
+    );
+    assert_eq!(buffer.read_column("stroke_width").unwrap(), vec![2.0; 3]);
+    animation.finish(&mut stage);
+}
+
+#[test]
+fn cloned_transform_revalidates_matching_locks_in_a_viewed_snapshot() {
+    let mut stage = Stage::new();
+    let points = [[0.0; 3], [1.0, 0.0, 0.0], [2.0, 0.0, 0.0]];
+    let source = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+    let target = vmob(&mut stage, &points, [1.0, 0.0, 0.0, 1.0]);
+    let mut animation = Transform::new(source, target).with_config(AnimConfig {
+        rate_func: RateFunc::linear(),
+        ..AnimConfig::default()
+    });
+    animation.begin(&mut stage).unwrap();
+    let view = stage
+        .get_mut(target)
+        .unwrap()
+        .buffer
+        .export_field_view("fill_rgba", true)
+        .unwrap();
+    for index in 0..3 {
+        assert!(view.write_foreign(index, "fill_rgba", &[0.0, 1.0, 0.0, 1.0]));
+    }
+    let mut frozen_stage = stage.snapshot().materialize();
+    let mut frozen_animation = animation.clone();
+    for index in 0..3 {
+        assert!(view.write_foreign(index, "fill_rgba", &[0.0, 0.0, 1.0, 1.0]));
+    }
+    frozen_animation.interpolate(&mut frozen_stage, 0.5);
+    animation.interpolate(&mut stage, 0.5);
+    assert_eq!(
+        frozen_stage
+            .get(source)
+            .unwrap()
+            .buffer
+            .read_column("fill_rgba")
+            .unwrap(),
+        [0.5, 0.5, 0.0, 1.0].repeat(3)
+    );
+    assert_eq!(
+        stage
+            .get(source)
+            .unwrap()
+            .buffer
+            .read_column("fill_rgba")
+            .unwrap(),
+        [0.5, 0.0, 0.5, 1.0].repeat(3)
+    );
+    frozen_animation.finish(&mut frozen_stage);
+    animation.finish(&mut stage);
+}
+
 #[allow(clippy::cast_possible_truncation)]
 fn moving_target(stage: &mut Stage, target: Mob, calls: Rc<RefCell<Vec<(Mob, f64)>>>) {
     stage
@@ -345,10 +746,10 @@ fn moving_target(stage: &mut Stage, target: Mob, calls: Rc<RefCell<Vec<(Mob, f64
                 let buffer = &mut stage.get_mut(current).unwrap().buffer;
                 let mut points = buffer.read_column("point").unwrap();
                 let mut fill = buffer.read_column("fill_rgba").unwrap();
-                for point in points.chunks_exact_mut(3) {
+                for point in points.as_chunks_mut::<3>().0 {
                     point[0] += (2.0 * dt) as f32;
                 }
-                for color in fill.chunks_exact_mut(4) {
+                for color in fill.as_chunks_mut::<4>().0 {
                     color[0] -= dt as f32;
                     color[1] += dt as f32;
                 }

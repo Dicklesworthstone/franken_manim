@@ -12070,17 +12070,90 @@ fn lifecycle_transform_target_updaters_run(ctx: &mut RunCtx) -> Result<RunOutcom
             )));
         }
     }
+    // Live foreign writes can appear after begin, without an updater and
+    // without incrementing revisions until the view is released. Initially
+    // matching fields must stop being skipped as soon as that equality fails.
+    let mut live_stage = initial.materialize();
+    let target = live_stage
+        .copy_family(source)
+        .map_err(|error| fail(format!("copy live-view target: {error}")))?;
+    let mut animation =
+        fmn_anim::Transform::new(source, target).with_config(fmn_anim::AnimConfig {
+            rate_func: RateFunc::linear(),
+            ..fmn_anim::AnimConfig::default()
+        });
+    animation
+        .begin(&mut live_stage)
+        .map_err(|error| fail(format!("begin live-view transform: {error}")))?;
+    let actual_target = animation
+        .target_copy()
+        .ok_or_else(|| fail("live-view transform did not retain a target"))?;
+    let buffer = &mut live_stage
+        .get_mut(actual_target)
+        .ok_or_else(|| fail("live-view transform target disappeared"))?
+        .buffer;
+    let base_points = buffer
+        .read_column("point")
+        .ok_or_else(|| fail("live-view target has no points"))?;
+    let base_fill = buffer
+        .read_column("fill_rgba")
+        .ok_or_else(|| fail("live-view target has no fill"))?;
+    let view = buffer.export_view(true);
+    let mut live_frames = Vec::new();
+    for (alpha, shift, opacity) in [(0.5, 2.0_f32, 0.75_f32), (0.75, 4.0, 1.0)] {
+        for (index, point) in base_points.as_chunks::<3>().0.iter().enumerate() {
+            if !view.write_foreign(index, "point", &[point[0] + shift, point[1], point[2]]) {
+                return Err(fail("live-view target point write was refused"));
+            }
+        }
+        for (index, fill) in base_fill.as_chunks::<4>().0.iter().enumerate() {
+            if !view.write_foreign(index, "fill_rgba", &[fill[0], fill[1], fill[2], opacity]) {
+                return Err(fail("live-view target style write was refused"));
+            }
+        }
+        animation.interpolate(&mut live_stage, alpha);
+        let mut expected = initial.materialize();
+        expected.shift(source, [alpha * f64::from(shift), 0.0, 0.0]);
+        expected.set_fill(
+            source,
+            None,
+            Some(0.25 + alpha * (f64::from(opacity) - 0.25)),
+            None,
+            true,
+        );
+        if live_stage.get_points(source) != expected.get_points(source) {
+            return Err(fail("automatic matching locks hid live target geometry"));
+        }
+        let expected_frame = render_certified_doc(&expected);
+        if render_certified_doc(&live_stage) != expected_frame {
+            return Err(fail(
+                "live-view transform differs from its independent render",
+            ));
+        }
+        live_frames.push((live_stage.snapshot(), expected_frame));
+    }
+    drop(view);
+    animation.finish(&mut live_stage);
+    for (frozen, expected_frame) in &live_frames {
+        if render_certified_doc(&frozen.materialize()) != *expected_frame {
+            return Err(fail(
+                "later live-view writes changed an already captured transform",
+            ));
+        }
+    }
     ctx.event(
         LogEvent::new("e2e.lifecycle.transform_target_updaters")
             .field("frames", 4_u64)
             .field("target_ticks", program.calls.get())
             .field("render_matches", 4_u64)
+            .field("live_view_frames", live_frames.len() as u64)
             .field("source_resumed", truth(resumed)),
     );
     Ok(RunOutcome::ok()
         .with_counter("target_updater_frames", 4)
         .with_counter("target_updater_ticks", program.calls.get())
         .with_counter("target_updater_render_matches", 4)
+        .with_counter("target_live_view_frames", live_frames.len() as u64)
         .with_counter("target_updater_source_resumed", u64::from(resumed)))
 }
 
@@ -24907,6 +24980,7 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             counter_eq("target_updater_frames", 4),
             counter_eq("target_updater_ticks", 4),
             counter_eq("target_updater_render_matches", 4),
+            counter_eq("target_live_view_frames", 2),
             counter_eq("target_updater_source_resumed", 1),
         ],
         vec![LogExpect::span_present(
@@ -24915,6 +24989,7 @@ pub fn catalog() -> Vec<ScenarioSpec> {
                 FieldPred::u64_eq("frames", 4),
                 FieldPred::u64_eq("target_ticks", 4),
                 FieldPred::u64_eq("render_matches", 4),
+                FieldPred::u64_eq("live_view_frames", 2),
                 FieldPred::str_eq("source_resumed", "true"),
             ],
         )],

@@ -98,7 +98,7 @@ pub fn with_surface_validity(
     }
     result.write_default_record(SURFACE_VALIDITY_FIELD, &[1.0]);
     result.write_range(SURFACE_VALIDITY_FIELD, 0, validity);
-    result.lock_data(buffer.locked_keys());
+    result.inherit_locks_from(buffer);
     result.face_order.clone_from(&buffer.face_order);
     Ok(result)
 }
@@ -330,7 +330,7 @@ fn prepare_with_validity(
                 buffer.write_default_record(&field.name, value);
             }
         }
-        buffer.lock_data(source.locked_keys());
+        buffer.inherit_locks_from(source);
     }
     Ok(Some(SurfaceGridUpdate {
         before: entry.buffer.snapshot_clone(),
@@ -591,7 +591,10 @@ impl Stage {
         // An equal-size regrid edits in place, so live views stay attached;
         // a different size swaps in a fresh generation and detaches them.
         if entry.buffer.set_data(&update.buffer) {
-            entry.buffer.face_order.clone_from(&update.buffer.face_order);
+            entry
+                .buffer
+                .face_order
+                .clone_from(&update.buffer.face_order);
         } else {
             if !compatible_surface_schemas(entry.buffer.schema(), update.buffer.schema()) {
                 return Err(StageError::SchemaMismatch);

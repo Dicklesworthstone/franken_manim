@@ -26,8 +26,11 @@
 //! a copy. The remaining catalog (partial-reveal, fade/grow, indication,
 //! functional maps) lands in later fm-cye slices.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use fmn_core::types::Vec3;
-use fmn_mobject::record::FieldSpec;
+use fmn_mobject::record::{FieldSpec, RecordBuffer, RecordLockIdentity};
 use fmn_mobject::{Mob, Placement, Stage, Tracker};
 
 use crate::animation::{
@@ -131,6 +134,11 @@ pub(crate) fn interpolate_fields_with_scratch(
     let is_pointlike = |field: &FieldSpec| {
         field.width == 3 && (field.name == "point" || schema.pointlike_keys().contains(&field.name))
     };
+    let geometry_locked_explicitly = !entry.buffer.has_automatic_locks()
+        && schema
+            .fields()
+            .iter()
+            .any(|field| is_pointlike(field) && entry.buffer.is_locked(&field.name));
     // A host read can bake all geometric fields into this buffer, including
     // while no view remains live. Return to the frozen endpoints rather than
     // compounding that intermediate representation on the next sample.
@@ -143,7 +151,18 @@ pub(crate) fn interpolate_fields_with_scratch(
     });
     let sync_world = !entry.buffer.is_empty()
         && schema.fields().iter().any(is_pointlike)
-        && (entry.buffer.live_view_count() > 0 || representation_drifted);
+        && (entry.buffer.live_view_count() > 0
+            || representation_drifted
+            // An endpoint can change through a live view after setup chose
+            // placement-only interpolation. Materialize the world endpoints
+            // immediately: separately lerping changed geometry and placement
+            // would multiply two interpolations and produce the wrong path.
+            // This new reason must respect explicit object-space geometry
+            // locks; only the existing live-view/baked-record reasons above
+            // can override those locks to keep one coordinate representation.
+            || ((!from_placement.is_identity() || !to_placement.is_identity())
+                && !geometry_locked_explicitly
+                && !same_pointlike_geometry(stage, from, to)));
     if sync_world {
         // Never drop placement after materializing only part of a surface. A
         // foreign resize/schema edit mid-play must not create mixed coordinates.
@@ -312,44 +331,212 @@ pub(crate) fn interpolate_fields_with_scratch(
     }
 }
 
+/// The proof for one participant in an automatically locked field. Default
+/// records are separate from storage and do not advance field revisions.
+#[derive(Debug, Clone)]
+struct LockedFieldObservation {
+    generation: u64,
+    revision: Option<u64>,
+    len: usize,
+    default_record: Option<Vec<f32>>,
+}
+
+impl LockedFieldObservation {
+    fn capture(buffer: &RecordBuffer, field: &str) -> Self {
+        Self {
+            generation: buffer.storage_generation(),
+            revision: buffer.field_revision(field),
+            len: buffer.len(),
+            default_record: if buffer.is_empty() {
+                buffer.default_record(field)
+            } else {
+                None
+            },
+        }
+    }
+
+    fn unchanged(&self, buffer: &RecordBuffer, field: &str) -> bool {
+        !buffer.writable_view_affects(field)
+            && self.generation == buffer.storage_generation()
+            && self.revision == buffer.field_revision(field)
+            && self.len == buffer.len()
+            && (!buffer.is_empty()
+                || self.default_record.as_deref() == buffer.default_record_slice(field))
+    }
+}
+
+fn field_matches(a: &RecordBuffer, b: &RecordBuffer, field: &str) -> bool {
+    a.column_eq(b, field)
+        && (!a.is_empty() || a.default_record_slice(field) == b.default_record_slice(field))
+}
+
+#[derive(Debug, Clone)]
+struct MatchingFieldLock {
+    name: String,
+    observations: Option<[LockedFieldObservation; 3]>,
+}
+
+impl MatchingFieldLock {
+    fn unchanged(&self, buffers: [&RecordBuffer; 3]) -> bool {
+        self.observations.as_ref().is_some_and(|observations| {
+            observations
+                .iter()
+                .zip(buffers)
+                .all(|(observation, buffer)| observation.unchanged(buffer, &self.name))
+        })
+    }
+
+    fn still_matches(&mut self, buffers: [&RecordBuffer; 3]) -> bool {
+        if self.unchanged(buffers) {
+            return true;
+        }
+        // Writable foreign views cannot advance revisions on assignment, so
+        // they require fresh equality at every sample. A dropped view advances
+        // revisions; replacement storage and phantom styles have their own
+        // witnesses. CoW of an unrelated field can retain a valid match here.
+        if !field_matches(buffers[0], buffers[1], &self.name)
+            || !field_matches(buffers[1], buffers[2], &self.name)
+        {
+            return false;
+        }
+        self.observations =
+            Some(buffers.map(|buffer| LockedFieldObservation::capture(buffer, &self.name)));
+        true
+    }
+}
+
+#[derive(Debug, Clone)]
+struct MatchingDataLocks {
+    identity: RecordLockIdentity,
+    fields: Vec<MatchingFieldLock>,
+}
+
+impl MatchingDataLocks {
+    fn rebind(buffer: &RecordBuffer) -> Self {
+        Self {
+            identity: buffer.lock_identity(),
+            fields: buffer
+                .locked_keys()
+                .into_iter()
+                .map(|name| MatchingFieldLock {
+                    name: name.to_owned(),
+                    // An in-memory continuation or Succession rewind can restore
+                    // automatic markers without this carrier's old cache. Never
+                    // trust their equality before observing all three buffers.
+                    observations: None,
+                })
+                .collect(),
+        }
+    }
+
+    fn needs_refresh(&self, stage: &Stage, submob: Mob, from: Mob, to: Mob) -> bool {
+        let (Some(destination), Some(starting), Some(target)) =
+            (stage.get(submob), stage.get(from), stage.get(to))
+        else {
+            return true;
+        };
+        !self.identity.matches(&destination.buffer)
+            || self.fields.iter().any(|field| {
+                !field.unchanged([&destination.buffer, &starting.buffer, &target.buffer])
+            })
+    }
+
+    fn refresh(&mut self, stage: &mut Stage, submob: Mob, from: Mob, to: Mob) {
+        let Some(destination) = stage.get(submob) else {
+            return;
+        };
+        if self.fields.is_empty() {
+            return;
+        }
+        if !self.identity.matches(&destination.buffer) {
+            // A subsequent explicit lock_data/unlock_data owns the current
+            // policy, including a manual re-lock of exactly the same keys.
+            self.fields.clear();
+            return;
+        }
+        let count = self.fields.len();
+        if let (Some(starting), Some(target)) = (stage.get(from), stage.get(to)) {
+            self.fields.retain_mut(|field| {
+                field.still_matches([&destination.buffer, &starting.buffer, &target.buffer])
+            });
+        } else {
+            self.fields.clear();
+        }
+        if self.fields.len() != count
+            && let Some(destination) = stage.get_mut(submob)
+        {
+            destination
+                .buffer
+                .lock_automatic_data(self.fields.iter().map(|field| field.name.as_str()));
+            self.identity = destination.buffer.lock_identity();
+        }
+    }
+}
+
 /// Reference `lock_matching_data` (mobject.py:1871): over the zipped
 /// families, lock every record field whose columns are identical in the
 /// start and target. Equality at begin only stays constant when neither
 /// endpoint can change: starting/target updaters run before interpolation,
-/// even while the animated source is suspended. See BN-12.
-fn lock_matching_data(stage: &mut Stage, mobject: Mob, m1: Mob, m2: Mob) {
+/// even while the animated source is suspended. Writable views can also appear
+/// after begin; the returned proofs revalidate those locks at every sample.
+/// See BN-12 and the V4 view protocol.
+fn lock_matching_data(
+    stage: &mut Stage,
+    mobject: Mob,
+    m1: Mob,
+    m2: Mob,
+) -> HashMap<Mob, MatchingDataLocks> {
+    let mut locks = HashMap::new();
     if [mobject, m1, m2]
         .into_iter()
         .any(|mob| stage.has_updaters_in_family(mob))
     {
-        return;
+        return locks;
     }
     let family = stage.family(mobject);
     let f1 = stage.family(m1);
     let f2 = stage.family(m2);
     for ((&sub, &a), &b) in family.iter().zip(f1.iter()).zip(f2.iter()) {
-        let (Some(ea), Some(eb)) = (stage.get(a), stage.get(b)) else {
+        let (Some(destination), Some(ea), Some(eb)) = (stage.get(sub), stage.get(a), stage.get(b))
+        else {
             continue;
         };
         if ea.buffer.schema() != eb.buffer.schema() {
             continue; // Reference: skip on dtype mismatch
         }
-        let matching: Vec<String> = ea
+        let matching: Vec<MatchingFieldLock> = ea
             .buffer
             .schema()
             .fields()
             .iter()
-            .map(|f| f.name.clone())
-            .filter(|name| {
-                ea.buffer.column_eq(&eb.buffer, name)
-                    && (!ea.buffer.is_empty()
-                        || ea.buffer.default_record(name) == eb.buffer.default_record(name))
+            .filter(|field| {
+                field_matches(&destination.buffer, &ea.buffer, &field.name)
+                    && field_matches(&ea.buffer, &eb.buffer, &field.name)
+            })
+            .map(|field| MatchingFieldLock {
+                name: field.name.clone(),
+                observations: Some(
+                    [&destination.buffer, &ea.buffer, &eb.buffer]
+                        .map(|buffer| LockedFieldObservation::capture(buffer, &field.name)),
+                ),
             })
             .collect();
         if let Some(entry) = stage.get_mut(sub) {
-            entry.buffer.lock_data(matching.iter().map(String::as_str));
+            entry
+                .buffer
+                .lock_automatic_data(matching.iter().map(|field| field.name.as_str()));
+            if !matching.is_empty() {
+                locks.insert(
+                    sub,
+                    MatchingDataLocks {
+                        identity: entry.buffer.lock_identity(),
+                        fields: matching,
+                    },
+                );
+            }
         }
     }
+    locks
 }
 
 fn unlock_family_data(stage: &mut Stage, mobject: Mob) {
@@ -493,6 +680,9 @@ pub struct Transform {
     pub(crate) replace_in_scene: bool,
     pub(crate) start_prep: Option<StartPrep>,
     pub(crate) target_prep: Option<TargetPrep>,
+    // Frozen-frame clones share unchanged proofs; only an actual refresh needs
+    // a private map. This avoids copying every field name for every frame.
+    matching_locks: Arc<HashMap<Mob, MatchingDataLocks>>,
     interpolation_scratch: FieldInterpolationScratch,
 }
 
@@ -512,6 +702,7 @@ impl Transform {
             replace_in_scene: false,
             start_prep: None,
             target_prep: None,
+            matching_locks: Arc::default(),
             interpolation_scratch: FieldInterpolationScratch::default(),
         }
     }
@@ -569,6 +760,32 @@ impl Transform {
     #[must_use]
     pub fn target_copy(&self) -> Option<Mob> {
         self.target_copy
+    }
+
+    fn refresh_matching_data(&mut self, stage: &mut Stage, submob: Mob, from: Mob, to: Mob) {
+        let Some(destination) = stage.get(submob) else {
+            return;
+        };
+        if !destination.buffer.has_automatic_locks() {
+            // Explicit lock_data replaces the whole set and owns that policy.
+            // A durable restore omits automatic locks altogether.
+            return;
+        }
+        let needs_rebind = self.matching_locks.get(&submob).is_none_or(|locks| {
+            locks.fields.is_empty() || !locks.identity.matches(&destination.buffer)
+        });
+        if needs_rebind {
+            let locks = MatchingDataLocks::rebind(&destination.buffer);
+            Arc::make_mut(&mut self.matching_locks).insert(submob, locks);
+        }
+        if self
+            .matching_locks
+            .get(&submob)
+            .is_some_and(|locks| locks.needs_refresh(stage, submob, from, to))
+            && let Some(locks) = Arc::make_mut(&mut self.matching_locks).get_mut(&submob)
+        {
+            locks.refresh(stage, submob, from, to);
+        }
     }
 }
 
@@ -665,13 +882,15 @@ impl Animation for Transform {
         if let (Some(starting), Some(target_copy)) =
             (self.state.starting_mobject(), self.target_copy)
         {
-            lock_matching_data(stage, mobject, starting, target_copy);
+            self.matching_locks =
+                Arc::new(lock_matching_data(stage, mobject, starting, target_copy));
         }
     }
 
     /// transform.py:74 — unlock in `finish`.
     fn teardown(&mut self, stage: &mut Stage) {
         unlock_family_data(stage, self.state.mobject());
+        self.matching_locks = Arc::default();
     }
 
     /// transform.py:89 — first apply the base remover rule, then replace the
@@ -730,6 +949,7 @@ impl Animation for Transform {
         let [submob, starting, target] = *mobs else {
             return; // rows are triples once begin has run
         };
+        self.refresh_matching_data(stage, submob, starting, target);
         interpolate_fields_with_scratch(
             stage,
             submob,

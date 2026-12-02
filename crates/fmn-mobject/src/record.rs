@@ -384,6 +384,9 @@ pub struct RecordBuffer {
     /// animation engine consults (`lock_matching_data` skips these in
     /// `interpolate`, fm-cye). State only — locking never gates access.
     locked: Arc<HashSet<usize>>,
+    /// Matching-field locks are derived interpolation state. Explicit locks
+    /// remain durable; automatic locks must be revalidated after a restore.
+    automatic_locks: bool,
 }
 
 impl RecordBuffer {
@@ -403,6 +406,7 @@ impl RecordBuffer {
             defaults: None,
             face_order: None,
             locked: empty_locked_set(),
+            automatic_locks: false,
         })
     }
 
@@ -953,6 +957,7 @@ impl RecordBuffer {
     /// state — access is never gated. (The `has_updaters` guard lives at
     /// the mobject layer with fm-yra, as in the Reference.)
     pub fn lock_data<'k>(&mut self, keys: impl IntoIterator<Item = &'k str>) {
+        self.automatic_locks = false;
         let set: HashSet<usize> = keys
             .into_iter()
             .filter_map(|k| self.schema.index_of(k))
@@ -966,6 +971,7 @@ impl RecordBuffer {
 
     /// `unlock_data`.
     pub fn unlock_data(&mut self) {
+        self.automatic_locks = false;
         if !self.locked.is_empty() {
             self.locked = empty_locked_set();
         }
@@ -989,6 +995,52 @@ impl RecordBuffer {
             .filter(|(i, _)| self.locked.contains(i))
             .map(|(_, f)| f.name.as_str())
             .collect()
+    }
+
+    /// A non-owning witness of the current copy-elision lock set.
+    ///
+    /// An animation can use this to relinquish its own automatic locks without
+    /// changing a later explicit `lock_data` request, even if that request names
+    /// exactly the same fields. Snapshots preserve the witness; replacing a
+    /// nonempty lock set creates a different identity. Empty sets have no locks
+    /// to own and may share an identity.
+    #[must_use]
+    pub fn lock_identity(&self) -> RecordLockIdentity {
+        RecordLockIdentity(Arc::downgrade(&self.locked))
+    }
+
+    /// Install transient equality locks owned by an interpolation optimization.
+    /// Unlike explicit `lock_data` requests, these locks are omitted from durable
+    /// records because their equality proof belongs to the running animation.
+    pub fn lock_automatic_data<'k>(&mut self, keys: impl IntoIterator<Item = &'k str>) {
+        self.lock_data(keys);
+        self.automatic_locks = !self.locked.is_empty();
+    }
+
+    /// Whether the current nonempty lock set is derived interpolation state.
+    #[must_use]
+    pub fn has_automatic_locks(&self) -> bool {
+        self.automatic_locks
+    }
+
+    /// Preserve lock origin when a schema/grid operation replaces records.
+    pub(crate) fn inherit_locks_from(&mut self, source: &Self) {
+        if source.has_automatic_locks() {
+            self.lock_automatic_data(source.locked_keys());
+        } else {
+            self.lock_data(source.locked_keys());
+        }
+    }
+
+    /// Only explicit lock requests are durable. The encoded key-list layout is
+    /// unchanged; decoded automatic locks are simply absent and interpolation
+    /// reads those fields normally until a future begin proves a new match.
+    pub(crate) fn persistent_locked_keys(&self) -> Vec<&str> {
+        if self.has_automatic_locks() {
+            Vec::new()
+        } else {
+            self.locked_keys()
+        }
     }
 
     // ------------------------------------------------------------- resize
@@ -1192,6 +1244,7 @@ impl RecordBuffer {
                 defaults: self.defaults.clone(),
                 face_order: self.face_order.clone(),
                 locked: self.locked.clone(),
+                automatic_locks: self.automatic_locks,
             }
         } else {
             Self {
@@ -1201,6 +1254,7 @@ impl RecordBuffer {
                 defaults: self.defaults.clone(),
                 face_order: self.face_order.clone(),
                 locked: self.locked.clone(),
+                automatic_locks: self.automatic_locks,
             }
         }
     }
@@ -1215,6 +1269,7 @@ impl RecordBuffer {
             defaults: self.defaults.clone(),
             face_order: self.face_order.clone(),
             locked: self.locked.clone(),
+            automatic_locks: self.automatic_locks,
         }
     }
 
@@ -1540,6 +1595,20 @@ impl StorageIdentity {
     #[must_use]
     pub fn matches(&self, buffer: &RecordBuffer) -> bool {
         std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&buffer.storage))
+    }
+}
+
+/// A witness of an immutable record lock set, independent of its field names.
+/// Keeping a weak reference prevents allocation-address reuse without retaining
+/// record storage or changing copy-on-write ownership.
+#[derive(Debug, Clone)]
+pub struct RecordLockIdentity(Weak<HashSet<usize>>);
+
+impl RecordLockIdentity {
+    /// Whether `buffer` still carries this exact lock set.
+    #[must_use]
+    pub fn matches(&self, buffer: &RecordBuffer) -> bool {
+        std::ptr::eq(self.0.as_ptr(), Arc::as_ptr(&buffer.locked))
     }
 }
 

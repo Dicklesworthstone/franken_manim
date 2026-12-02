@@ -505,7 +505,9 @@ fn get_face_order(
         RenderPrimitive::SurfaceGrid { .. } | RenderPrimitive::TriangleMesh
     ) || primitive.surface_face_count(buffer.len()) != Some(count)
     {
-        return Err(PersistError::Malformed("face order disagrees with topology"));
+        return Err(PersistError::Malformed(
+            "face order disagrees with topology",
+        ));
     }
     // Staged u32 ordinals, the retained Arc<[u32]>, and the validator's
     // bitmap are all live during installation.
@@ -520,7 +522,9 @@ fn get_face_order(
         .set_surface_face_order(primitive, &faces)
         .map_err(|_| PersistError::Malformed("invalid surface face permutation"))?;
     if buffer.surface_face_order().is_none() {
-        return Err(PersistError::Malformed("redundant identity face permutation"));
+        return Err(PersistError::Malformed(
+            "redundant identity face permutation",
+        ));
     }
     Ok(())
 }
@@ -613,7 +617,7 @@ fn put_buffer(w: &mut Writer, buffer: &RecordBuffer) -> Result<(), SerialError> 
             }
         }
     }
-    let locked = buffer.locked_keys();
+    let locked = buffer.persistent_locked_keys();
     w.put_u16(count_u16(locked.len())?);
     for name in locked {
         w.put_str(name);
@@ -1279,7 +1283,10 @@ impl Snapshot {
         });
         let has_face_order = self.slots.iter().any(|(_, entry)| {
             entry.as_ref().is_some_and(|entry| {
-                entry.buffer.surface_face_order_for(entry.render_primitive).is_some()
+                entry
+                    .buffer
+                    .surface_face_order_for(entry.render_primitive)
+                    .is_some()
             })
         });
         let has_padding_table = has_padding_sources || has_sorted_mesh || has_face_order;
@@ -1835,7 +1842,12 @@ impl Snapshot {
         if r.version().1 >= 13 {
             for (_, entry) in &mut slots {
                 if let Some(entry) = entry {
-                    get_face_order(&mut r, &mut budget, entry.render_primitive, &mut entry.buffer)?;
+                    get_face_order(
+                        &mut r,
+                        &mut budget,
+                        entry.render_primitive,
+                        &mut entry.buffer,
+                    )?;
                 }
             }
         }
@@ -2142,17 +2154,21 @@ impl FamilyCheckpoint {
             max_field: limits.max_field.min(Limits::DEFAULT.max_field),
         };
         let has_face_order = self.entries.iter().any(|(_, entry)| {
-            entry.buffer.surface_face_order_for(entry.render_primitive).is_some()
+            entry
+                .buffer
+                .surface_face_order_for(entry.render_primitive)
+                .is_some()
         });
-        let schema = if has_face_order {
-            FAMILY_CHECKPOINT_SCHEMA
-        } else if self.entries.iter().any(|(_, entry)| {
-            entry.render_primitive == RenderPrimitive::CameraSortedTriangleMesh
-        }) {
-            FAMILY_CHECKPOINT_WITH_SORTED_MESH
-        } else {
-            FAMILY_CHECKPOINT_WITHOUT_SORTED_MESH
-        };
+        let schema =
+            if has_face_order {
+                FAMILY_CHECKPOINT_SCHEMA
+            } else if self.entries.iter().any(|(_, entry)| {
+                entry.render_primitive == RenderPrimitive::CameraSortedTriangleMesh
+            }) {
+                FAMILY_CHECKPOINT_WITH_SORTED_MESH
+            } else {
+                FAMILY_CHECKPOINT_WITHOUT_SORTED_MESH
+            };
         let mut writer = Writer::with_limits(schema, limits);
         writer.put_u32(count_u32(self.entries.len())?);
         for (member, entry) in &self.entries {
@@ -2242,7 +2258,12 @@ impl FamilyCheckpoint {
         }
         if reader.version().1 >= 2 {
             for (_, entry) in &mut entries {
-                get_face_order(&mut reader, &mut budget, entry.render_primitive, &mut entry.buffer)?;
+                get_face_order(
+                    &mut reader,
+                    &mut budget,
+                    entry.render_primitive,
+                    &mut entry.buffer,
+                )?;
             }
         }
         reader.finish()?;

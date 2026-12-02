@@ -3155,6 +3155,179 @@ mod tests {
     use fmn_core::rng::RngRoot;
     use fmn_mobject::{Mobject, Snapshot};
 
+    fn matching_transform_endpoints(stage: &mut Stage) -> (Mob, Mob) {
+        let source = stage.add(Mobject::vector_from_points(&[
+            [0.0, 0.0, 0.0],
+            [0.5, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+        ]));
+        stage.get_mut(source).unwrap().buffer.write_range(
+            "fill_rgba",
+            0,
+            &[1.0, 0.0, 0.0, 1.0].repeat(3),
+        );
+        stage.add_to_scene(source).unwrap();
+        let target = stage.copy_family(source).unwrap();
+        (source, target)
+    }
+
+    #[test]
+    fn resumed_transforms_recheck_automatic_locks_and_preserve_explicit_locks() {
+        for persisted_stage in [false, true] {
+            for explicit_lock in [false, true] {
+                let mut stage = Stage::new();
+                let (source, target) = matching_transform_endpoints(&mut stage);
+                let source_handle = stage.snapshot_handle(source).unwrap();
+                let target_handle = stage.snapshot_handle(target).unwrap();
+                let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(
+                    Transform::new(source, target).with_config(AnimConfig {
+                        run_time_frames: Some(4),
+                        rate_func: RateFunc::linear(),
+                        ..AnimConfig::default()
+                    }),
+                )];
+                let mut clock = RationalFrameClock::new(4).unwrap();
+                let mut open = crate::open_play(&mut stage, &clock, &mut animations).unwrap();
+                crate::advance_play(
+                    &mut stage,
+                    &mut clock,
+                    &RngRoot::from_seed(21),
+                    &mut animations,
+                    &mut open,
+                    2,
+                    &mut |_| {},
+                )
+                .unwrap();
+                assert!(stage.get(source).unwrap().buffer.is_locked("fill_rgba"));
+                if explicit_lock {
+                    let buffer = &mut stage.get_mut(source).unwrap().buffer;
+                    let keys: Vec<_> = buffer
+                        .locked_keys()
+                        .into_iter()
+                        .map(str::to_owned)
+                        .collect();
+                    // An identical explicit request takes ownership of the
+                    // whole set, including across durable continuation.
+                    buffer.lock_data(keys.iter().map(String::as_str));
+                }
+                let bytes = capture(&stage, &clock, &animations, &open, MAX_BYTES)
+                    .unwrap()
+                    .unwrap();
+                let mut resumed_stage = if persisted_stage {
+                    let mut restored = Stage::new();
+                    let snapshot =
+                        Snapshot::from_bytes(&stage.snapshot_bytes().unwrap(), &restored).unwrap();
+                    restored.restore(&snapshot.snapshot);
+                    restored.set_time_from_clock(clock.now().to_f64());
+                    restored
+                } else {
+                    // Reusing the live Stage keeps its automatic lock set;
+                    // decoding the animation does not retain its old proofs.
+                    stage
+                };
+                let source = resumed_stage
+                    .resolve_snapshot_handle(source_handle.0, source_handle.1)
+                    .unwrap();
+                let target = resumed_stage
+                    .resolve_snapshot_handle(target_handle.0, target_handle.1)
+                    .unwrap();
+                assert_eq!(
+                    resumed_stage
+                        .get(source)
+                        .unwrap()
+                        .buffer
+                        .is_locked("fill_rgba"),
+                    !persisted_stage || explicit_lock,
+                    "only automatic locks are omitted from durable snapshots"
+                );
+                let (mut resumed, resumed_open) = restore(&resumed_stage, &clock, &bytes).unwrap();
+                let view = resumed_stage
+                    .get_mut(target)
+                    .unwrap()
+                    .buffer
+                    .export_field_view("fill_rgba", true)
+                    .unwrap();
+                for (alpha, color, blended) in [
+                    (0.5, [0.0, 1.0, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0]),
+                    (0.75, [0.0, 0.0, 1.0, 1.0], [0.25, 0.0, 0.75, 1.0]),
+                ] {
+                    for index in 0..3 {
+                        assert!(view.write_foreign(index, "fill_rgba", &color));
+                    }
+                    resumed[0].interpolate(&mut resumed_stage, alpha);
+                    let expected = if explicit_lock {
+                        [1.0, 0.0, 0.0, 1.0]
+                    } else {
+                        blended
+                    };
+                    assert_eq!(
+                        resumed_stage
+                            .get(source)
+                            .unwrap()
+                            .buffer
+                            .read_column("fill_rgba")
+                            .unwrap(),
+                        expected.repeat(3),
+                        "persisted_stage={persisted_stage}, explicit_lock={explicit_lock}"
+                    );
+                }
+                crate::finish_open_play(&mut resumed_stage, &mut resumed, resumed_open).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn rewound_succession_rechecks_matching_locks_after_transform_finish() {
+        let mut stage = Stage::new();
+        let (source, target) = matching_transform_endpoints(&mut stage);
+        let last_target = stage.copy_family(source).unwrap();
+        let member = |target| {
+            Box::new(Transform::new(source, target).with_config(AnimConfig {
+                rate_func: RateFunc::linear(),
+                ..AnimConfig::default()
+            })) as Box<dyn Animation>
+        };
+        let mut sequence = Succession::new(&mut stage, vec![member(target), member(last_target)])
+            .unwrap()
+            .with_rate_func(RateFunc::linear());
+        sequence.prepare_timing(4).unwrap();
+        sequence.begin(&mut stage).unwrap();
+        sequence.interpolate(&mut stage, 0.75);
+        assert!(sequence.playback[0].finished);
+        assert!(sequence.deferred_error().is_none());
+        let view = stage
+            .get_mut(target)
+            .unwrap()
+            .buffer
+            .export_field_view("fill_rgba", true)
+            .unwrap();
+        for (alpha, color, expected) in [
+            (0.25, [0.0, 1.0, 0.0, 1.0], [0.5, 0.5, 0.0, 1.0]),
+            (0.125, [0.0, 0.0, 1.0, 1.0], [0.75, 0.0, 0.25, 1.0]),
+        ] {
+            for index in 0..3 {
+                assert!(view.write_foreign(index, "fill_rgba", &color));
+            }
+            // Replay restores the member's prepared buffer and locks without
+            // calling begin again. Its previous finish already released the
+            // animation's matching-field proofs.
+            sequence.interpolate(&mut stage, alpha);
+            assert!(sequence.deferred_error().is_none());
+            assert_eq!(
+                stage
+                    .get(source)
+                    .unwrap()
+                    .buffer
+                    .read_column("fill_rgba")
+                    .unwrap(),
+                expected.repeat(3)
+            );
+            assert!(sequence.playback[0].finished);
+        }
+        sequence.finish(&mut stage);
+        assert!(sequence.deferred_error().is_none());
+    }
+
     #[test]
     fn succession_retains_exact_cursor_when_its_seconds_projection_overflows() {
         let mut stage = Stage::new();

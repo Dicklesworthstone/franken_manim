@@ -515,6 +515,45 @@ fn data_locking_is_copy_elision_state() {
     assert!(buffer.locked_keys().is_empty());
 }
 
+#[test]
+fn lock_identity_preserves_clones_but_distinguishes_explicit_relocking() {
+    let mut buffer = RecordBuffer::new(RecordSchema::vmobject(), 2).unwrap();
+    buffer.lock_data(["point", "fill_rgba"]);
+    let identity = buffer.lock_identity();
+    assert!(!buffer.has_automatic_locks());
+    assert!(identity.matches(&buffer));
+    assert!(identity.matches(&buffer.snapshot_clone()));
+    assert!(identity.matches(&buffer.deep_clone()));
+    assert!(buffer.write(0, "point", &[1.0, 2.0, 3.0]));
+    assert!(
+        identity.matches(&buffer),
+        "record edits do not transfer lock ownership"
+    );
+
+    buffer.lock_data(["point", "fill_rgba"]);
+    assert!(
+        !identity.matches(&buffer),
+        "the same explicit keys are a new request"
+    );
+    let replacement = buffer.lock_identity();
+    let snapshot = buffer.snapshot_clone();
+    buffer.unlock_data();
+    assert!(!replacement.matches(&buffer));
+    assert!(
+        replacement.matches(&snapshot),
+        "snapshots keep their own lock state"
+    );
+
+    buffer.lock_automatic_data(["point", "fill_rgba"]);
+    assert!(buffer.has_automatic_locks());
+    assert!(buffer.snapshot_clone().has_automatic_locks());
+    assert!(buffer.deep_clone().has_automatic_locks());
+    let automatic = buffer.lock_identity();
+    buffer.lock_data(["point", "fill_rgba"]);
+    assert!(!buffer.has_automatic_locks());
+    assert!(!automatic.matches(&buffer));
+}
+
 // -------------------------------------------- resize-with-interpolation
 
 #[test]
