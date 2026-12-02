@@ -289,6 +289,11 @@ fn infix_over<'a>(text: &'a str, token_at: &dyn Fn(usize) -> Option<&'a str>) ->
     let bytes = text.as_bytes();
     while index < bytes.len() {
         match bytes[index] {
+            b'%' => {
+                // The native lexer discards the entire comment, including
+                // braces and control words that would otherwise claim ink.
+                index += bytes[index..].iter().position(|&b| b == b'\n')?;
+            }
             b'{' => depth += 1,
             b'}' => depth -= 1,
             b'\\' => {

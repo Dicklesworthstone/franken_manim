@@ -385,3 +385,19 @@ fn alignment_is_text_only_and_body_errors_keep_body_coordinates() {
         assert_eq!(error.to_string(), expected, "{align:?}");
     }
 }
+
+#[test]
+fn a_final_comment_cannot_consume_the_alignment_environment() {
+    let engine = engine();
+    let body = r"quoted \%, then $x$";
+    for align in [LineAlign::Center, LineAlign::Right] {
+        let expected = engine.typeset_aligned(Mode::Text, body, "", align).unwrap();
+        let source = format!("{body}% hidden $ and unclosed {{ α");
+        let actual = engine
+            .typeset_aligned(Mode::Text, &source, "", align)
+            .unwrap();
+        assert_eq!(actual.source, source);
+        assert_eq!(actual.layout, expected.layout);
+        assert_eq!(actual.subs, expected.subs);
+    }
+}

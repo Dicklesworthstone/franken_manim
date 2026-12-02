@@ -241,6 +241,20 @@ fn a_command_keyword_selects_the_ink_it_draws() {
     assert_eq!(kinds(&grouped, r"\over"), ["rule"]);
     assert_eq!(kinds(&grouped, r"\sqrt").len(), 2);
 
+    // Only the real infix owns the bar. A comment may contain a false
+    // infix or an unmatched grouping brace, including after UTF-8 text.
+    for comment in [r"\over", "{", "α }"] {
+        let source = format!("a % {comment}\n \\over b");
+        let t = math(&source);
+        let start = source.rfind(r"\over").unwrap();
+        let bar = t
+            .subs
+            .iter()
+            .find(|s| matches!(s.prim, fmn_tex::Prim::Rule(_)))
+            .unwrap();
+        assert_eq!(bar.span, fmn_tex::Span::new(start, start + 5));
+    }
+
     // Keyword boundaries: \over never matches \overline's rule.
     let line = math(r"\overline{AB}");
     assert!(kinds(&line, r"\over").is_empty());

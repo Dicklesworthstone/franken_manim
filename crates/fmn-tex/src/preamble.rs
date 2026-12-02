@@ -35,6 +35,24 @@ impl LineAlign {
     }
 }
 
+/// A final comment would consume a generated environment closer. The native
+/// lexer ends comments at LF and treats a backslash plus a nonletter (including
+/// another backslash or a percent sign) as a single control symbol.
+fn ends_in_comment(source: &str) -> bool {
+    let last_line = source.rsplit('\n').next().unwrap_or_default();
+    let mut chars = last_line.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '%' => return true,
+            '\\' => {
+                chars.next();
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 impl TexEngine {
     /// Typeset with native inline declarations, exposing only formula spans.
     ///
@@ -88,8 +106,15 @@ impl TexEngine {
         if preamble.len() > TEX_PREAMBLE_MAX_BYTES {
             return Err(invalid("source exceeds 65536 UTF-8 bytes"));
         }
+        if source.len() > TEX_PREAMBLE_SOURCE_MAX_BYTES {
+            return Err(invalid("combined source exceeds 262144 UTF-8 bytes"));
+        }
         let (open, close) = environment.map_or((String::new(), String::new()), |name| {
-            (format!("\\begin{{{name}}}"), format!("\\end{{{name}}}"))
+            let separator = if ends_in_comment(source) { "\n" } else { "" };
+            (
+                format!("\\begin{{{name}}}"),
+                format!("{separator}\\end{{{name}}}"),
+            )
         });
         // The preamble and its newline, then the environment opener: the
         // body's first byte sits at `offset` in the effective source.

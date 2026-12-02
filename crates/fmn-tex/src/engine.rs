@@ -997,7 +997,7 @@ fn fingerprint_with_identity(
     material.extend_from_slice(&macros.canonical_bytes());
     // Typeset::new re-spans keyword ink after layout, so the probes above
     // cannot see that policy; fold it in so a change cold-starts the cache.
-    material.extend_from_slice(b"keyword-ink:");
+    material.extend_from_slice(b"keyword-ink:comment-aware-v2:");
     material.extend_from_slice(KEYWORD_INK_COMMANDS.join(",").as_bytes());
     material.push(0x1e);
     material.extend_from_slice(identity);
