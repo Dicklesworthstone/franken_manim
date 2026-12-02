@@ -310,6 +310,8 @@ def install_scene_execution(native: Any) -> None:
                 leave(scene, owner)
 
     def prepare_play(scene, animations, kwargs):
+        path = {key: kwargs.pop(key) for key in ("path_arc", "path_arc_axis") if key in kwargs}
+        remover = kwargs.pop("remover", _MISSING)
         unknown = set(kwargs) - {"run_time", "run_time_frames", "rate_func", "lag_ratio"}
         if unknown:
             raise TypeError("Scene.play unexpected keyword(s): " + ", ".join(sorted(unknown)))
@@ -347,6 +349,29 @@ def install_scene_execution(native: Any) -> None:
         rate = kwargs.get("rate_func")
         if rate is not None and not isinstance(rate, str) and not callable(rate):
             raise TypeError("rate_func must be a callable or a catalog name")
+        # Older scenes pass one path for the transforms in a simultaneous
+        # play, sometimes alongside a creation animation with no path.
+        if path:
+            transforms = tuple(anim for anim in prepared if isinstance(anim, g["Transform"]))
+            if not transforms:
+                raise TypeError("Scene.play path options require a Transform")
+            if "path_arc" in path:
+                path["path_arc"] = float(path["path_arc"])
+                if not math.isfinite(path["path_arc"]):
+                    raise ValueError("Scene.play path_arc must be finite")
+            if "path_arc_axis" in path:
+                path["path_arc_axis"] = g["_vec3"](path["path_arc_axis"])
+                if not all(math.isfinite(v) for v in path["path_arc_axis"]):
+                    raise ValueError("Scene.play path_arc_axis must be finite")
+            for animation in transforms:
+                animation.update_config(
+                    path_arc=path.get("path_arc", animation.path_arc),
+                    path_arc_axis=path.get("path_arc_axis", animation.path_arc_axis),
+                )
+        if remover is not _MISSING:
+            remove = bool(remover)
+            for animation in prepared:
+                animation.remover = remove
         # Existing authored hooks retain their established keyword surface.
         # Bind the additive frame option after the hook so old explicit
         # signatures remain valid and cannot turn the count into seconds.

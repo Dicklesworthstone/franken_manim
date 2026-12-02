@@ -7,6 +7,47 @@ def close(actual, expected):
     assert np.allclose(actual, expected, atol=2e-5), (actual, expected)
 
 
+def shared_play_path_and_removal():
+    # Archival scenes give several transforms a common path at play scope.
+    # A simultaneous ShowCreation owns its own reveal, and a third-party
+    # observer samples the actual Stage geometry at each frame boundary.
+    scene = m.Scene()
+    left, right = m.Square(), m.Square().shift(3 * m.UP)
+    observer, samples = m.Mobject(), []
+    observer.add_updater(lambda _, dt: samples.append(
+        (left.get_center().copy(), right.get_center().copy())
+    ) if dt > 0 else None, call=False)
+    scene.add(left, right, observer)
+    scene.play(
+        left.animate.shift(2 * m.RIGHT),
+        m.Transform(right, right.copy().shift(2 * m.RIGHT)),
+        m.ShowCreation(m.Line()),
+        path_arc=m.PI, path_arc_axis=m.UP, run_time=0.25, rate_func=m.linear,
+    )
+    assert len(samples) >= 2
+    centers = np.asarray([pair[0] for pair in samples])
+    close(centers[:, 1], 0)
+    close((centers[:, 0] - 1) ** 2 + centers[:, 2] ** 2, 1)
+    assert max(centers[:, 2]) > 0.75
+    close([pair[1] - 3 * m.UP for pair in samples], centers)
+    close(left.get_center(), 2 * m.RIGHT)
+    scene.play(m.FadeIn(left), m.FadeIn(right), remover=True, run_time=0.125)
+    assert left not in scene.mobjects and right not in scene.mobjects
+
+    blocked = m.Transform(left, left.copy().shift(m.UP))
+    previous_arc = blocked.path_arc
+    try:
+        scene.play(blocked, path_arc=float("nan"))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("nonfinite play-level arc was accepted")
+    assert blocked.path_arc == previous_arc
+
+
+shared_play_path_and_removal()
+
+
 def authored_path():
     scene, square, samples, calls = m.Scene(), m.Square(), [], []
     scene.add(square)
