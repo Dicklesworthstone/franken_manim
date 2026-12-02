@@ -52,10 +52,15 @@ fn exact_limits(frames: u64) -> SinkLimits {
 }
 
 fn padded_frame(format: PixelFormat, seed: u8) -> (FrameBuffer, Vec<u8>) {
-    let width = 4;
-    let height = 2;
-    let layout = FrameLayout::with_row_alignment(format, width, height, 32).expect("padded layout");
-    let tight = FrameLayout::tight(format, width, height).expect("tight layout");
+    frame_with_layout(
+        FrameLayout::with_row_alignment(format, 4, 2, 32).expect("padded layout"),
+        seed,
+    )
+}
+
+fn frame_with_layout(layout: FrameLayout, seed: u8) -> (FrameBuffer, Vec<u8>) {
+    let format = layout.format();
+    let tight = FrameLayout::tight(format, layout.width(), layout.height()).expect("tight layout");
     let mut frame = FrameBuffer::new(layout.clone());
     frame.as_bytes_mut().fill(0xee);
     let mut expected = Vec::with_capacity(tight.total_bytes());
@@ -1530,6 +1535,7 @@ mod ffmpeg_boundary {
         runs: Arc<Mutex<Vec<ProcessSpec>>>,
         stdin_chunks: Arc<Mutex<Vec<usize>>>,
         fail_encode: AtomicBool,
+        stdin_chunk_cap: AtomicU64,
         stdin_total_cap: AtomicU64,
     }
 
@@ -1567,6 +1573,10 @@ mod ffmpeg_boundary {
                     cancellation,
                     stdin_limits,
                 );
+            }
+            let cap = self.stdin_chunk_cap.load(Ordering::Relaxed);
+            if cap > 0 {
+                stdin_limits.max_chunk_bytes = stdin_limits.max_chunk_bytes.min(cap);
             }
             let cap = self.stdin_total_cap.load(Ordering::Relaxed);
             if cap > 0 {
@@ -2117,6 +2127,108 @@ mod ffmpeg_boundary {
     }
 
     #[test]
+    fn ffmpeg_sink_batches_tight_planes_and_reuses_the_caller_frame() {
+        for (index, wire) in [
+            WireFormat::Rgba8,
+            WireFormat::Bgra8,
+            WireFormat::Nv12,
+            WireFormat::P010,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (root, tool, runner) = fake_tool(&format!("tight-wire-{index}"));
+            let destination = root.join("final.mp4");
+            let layout = FrameLayout::tight(wire.frame_format(), 6, 4).unwrap();
+            let (mut frame, mut expected) = frame_with_layout(layout, 19);
+            let frame_bytes = expected.len() as u64;
+            let plane_bytes: Vec<usize> = match wire {
+                WireFormat::Rgba8 | WireFormat::Bgra8 => vec![96],
+                WireFormat::Nv12 => vec![24, 12],
+                WireFormat::P010 => vec![48, 24],
+            };
+            let mut config = ffmpeg_config(tool, &root, wire, destination.clone(), None, None);
+            config.job.width = 6;
+            config.job.height = 4;
+            // The complete frame fits exactly. Plane batching must not need
+            // a second resident frame or exceed the process chunk allowance.
+            config.limits = SinkLimits::new(2, frame_bytes, 2 * frame_bytes, 1 << 20)
+                .unwrap()
+                .requiring_exact_frames(2)
+                .unwrap();
+            let mut sink = FfmpegSink::new(runner.clone(), config).unwrap();
+            let receipt = sink.receipt();
+            write_direct(&mut sink, 7, &frame);
+            assert_eq!(runner.stdin_chunks(), plane_bytes, "{wire:?}");
+
+            // Feed the same allocation with different contents. The first
+            // frame has already reached stdin; no borrowed payload is retained.
+            for byte in frame.as_bytes_mut() {
+                *byte = byte.wrapping_add(37);
+            }
+            expected.extend_from_slice(frame.as_bytes());
+            write_direct(&mut sink, 8, &frame);
+            assert_eq!(runner.stdin_chunks(), plane_bytes.repeat(2), "{wire:?}");
+            assert!(!destination.exists());
+            sink.prepare_finish().unwrap();
+            assert!(!destination.exists(), "preparation must not publish");
+            sink.commit_finish().unwrap();
+
+            let runs = runner.runs();
+            assert_eq!(
+                runs.last().unwrap().stdin.as_deref(),
+                Some(expected.as_slice()),
+                "{wire:?}"
+            );
+            let report = receipt.take().unwrap();
+            assert_eq!(report.frame_count, 2);
+            assert_eq!(report.input_bytes, 2 * frame_bytes);
+            assert_eq!(std::fs::read(destination).unwrap(), b"video-artifact");
+        }
+    }
+
+    #[test]
+    fn ffmpeg_sink_batches_each_plane_independently_and_excludes_padding() {
+        for (wire, padded_plane, chunks) in [
+            (WireFormat::Nv12, 0, vec![6, 6, 6, 6, 12]),
+            (WireFormat::Nv12, 1, vec![24, 6, 6]),
+            (WireFormat::P010, 0, vec![12, 12, 12, 12, 24]),
+            (WireFormat::P010, 1, vec![48, 12, 12]),
+        ] {
+            let (root, tool, runner) = fake_tool(&format!("mixed-stride-{wire:?}-{padded_plane}"));
+            let destination = root.join("final.mp4");
+            let tight = FrameLayout::tight(wire.frame_format(), 6, 4).unwrap();
+            let mut strides = [tight.stride(0), tight.stride(1)];
+            strides[padded_plane] += 8;
+            let layout = FrameLayout::with_strides(wire.frame_format(), 6, 4, &strides).unwrap();
+            // Every padding byte, including the final row's tail, is 0xee.
+            let (frame, expected) = frame_with_layout(layout, 23);
+            let frame_bytes = expected.len() as u64;
+            let mut config = ffmpeg_config(tool, &root, wire, destination.clone(), None, None);
+            config.job.width = 6;
+            config.job.height = 4;
+            config.limits = SinkLimits::new(1, frame_bytes, frame_bytes, 1 << 20)
+                .unwrap()
+                .requiring_exact_frames(1)
+                .unwrap();
+            let mut sink = FfmpegSink::new(runner.clone(), config).unwrap();
+            write_direct(&mut sink, 7, &frame);
+            sink.finish().unwrap();
+            assert_eq!(
+                runner.stdin_chunks(),
+                chunks,
+                "{wire:?}, plane {padded_plane}"
+            );
+            assert_eq!(
+                runner.runs().last().unwrap().stdin.as_deref(),
+                Some(expected.as_slice()),
+                "{wire:?}, plane {padded_plane}"
+            );
+            assert_eq!(std::fs::read(destination).unwrap(), b"video-artifact");
+        }
+    }
+
+    #[test]
     fn ffmpeg_audio_mux_is_two_stage_and_requires_an_absolute_audio_path() {
         let (root, tool, runner) = fake_tool("audio");
         let destination = root.join("final.mp4");
@@ -2394,6 +2506,140 @@ mod ffmpeg_boundary {
         assert_eq!(std::fs::read(destination).unwrap(), b"prior video");
         sink.abort();
         assert!(matches!(receipt.take(), Err(ReceiptError::Failed(cause)) if cause == error));
+    }
+
+    #[test]
+    fn ffmpeg_tight_plane_input_limit_preserves_the_cause_and_prior_destination() {
+        for wire in [
+            WireFormat::Rgba8,
+            WireFormat::Bgra8,
+            WireFormat::Nv12,
+            WireFormat::P010,
+        ] {
+            let (root, tool, runner) = fake_tool(&format!("tight-total-limit-{wire:?}"));
+            let destination = root.join("existing.mp4");
+            std::fs::write(&destination, b"prior video").unwrap();
+            let layout = FrameLayout::tight(wire.frame_format(), 4, 2).unwrap();
+            let plane_bytes: Vec<_> = (0..wire.frame_format().plane_count())
+                .map(|plane| layout.plane_bytes(plane))
+                .collect();
+            let (frame, bytes) = frame_with_layout(layout, 31);
+            let attempted = 2 * bytes.len();
+            let cap = attempted - 1;
+            // The sink admits both frames. The independent process limit
+            // refuses the last plane, after accepting Y for planar frames.
+            runner.stdin_total_cap.store(cap as u64, Ordering::Relaxed);
+            let mut config = ffmpeg_config(tool, &root, wire, destination.clone(), None, None);
+            config.limits = exact_limits(2);
+            let mut sink = FfmpegSink::new(runner.clone(), config).unwrap();
+            let cancellation = ProcessCancellation::new();
+            sink.set_cancellation(cancellation.clone());
+            let receipt = sink.receipt();
+            write_direct(&mut sink, 7, &frame);
+            let error = sink.write_frame(8, &frame).expect_err("stdin total limit");
+            assert!(cancellation.is_cancelled());
+            assert_eq!(error.code(), "sink.ffmpeg", "{wire:?}: {error}");
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("stdin total of {attempted} bytes")),
+                "{wire:?}: {error}"
+            );
+            assert!(
+                error.message().contains(&format!("exceeds limit {cap}")),
+                "{wire:?}: {error}"
+            );
+            let mut chunks = plane_bytes.repeat(2);
+            let refused = chunks.pop().unwrap();
+            assert_eq!(runner.stdin_chunks(), chunks, "{wire:?}");
+            let mut accepted = bytes.repeat(2);
+            accepted.truncate(attempted - refused);
+            assert_eq!(
+                runner.runs().last().unwrap().stdin.as_deref(),
+                Some(accepted.as_slice()),
+                "{wire:?}"
+            );
+            assert_eq!(std::fs::read(destination).unwrap(), b"prior video");
+            sink.abort();
+            assert!(matches!(receipt.take(), Err(ReceiptError::Failed(cause)) if cause == error));
+        }
+    }
+
+    #[test]
+    fn ffmpeg_tight_plane_chunk_limit_is_not_hidden_by_cancellation() {
+        for wire in [WireFormat::Rgba8, WireFormat::Nv12] {
+            let (root, tool, runner) = fake_tool(&format!("tight-chunk-limit-{wire:?}"));
+            let destination = root.join("existing.mp4");
+            std::fs::write(&destination, b"prior video").unwrap();
+            let layout = FrameLayout::tight(wire.frame_format(), 4, 2).unwrap();
+            let chunk = layout.plane_bytes(0);
+            let cap = chunk - 1;
+            let (frame, _) = frame_with_layout(layout, 41);
+            // An injected runner may impose a stricter mechanism bound.
+            // Batching must still pass through that guard and retain its error.
+            runner.stdin_chunk_cap.store(cap as u64, Ordering::Relaxed);
+            let mut sink = FfmpegSink::new(
+                runner.clone(),
+                ffmpeg_config(tool, &root, wire, destination.clone(), None, None),
+            )
+            .unwrap();
+            let cancellation = ProcessCancellation::new();
+            sink.set_cancellation(cancellation.clone());
+            let receipt = sink.receipt();
+            let error = sink.write_frame(7, &frame).expect_err("stdin chunk limit");
+            assert!(cancellation.is_cancelled());
+            assert_eq!(error.code(), "sink.ffmpeg");
+            assert!(
+                error
+                    .message()
+                    .contains(&format!("stdin chunk of {chunk} bytes")),
+                "{error}"
+            );
+            assert!(
+                error.message().contains(&format!("exceeds limit {cap}")),
+                "{error}"
+            );
+            assert!(runner.stdin_chunks().is_empty());
+            assert!(runner.runs().last().unwrap().stdin.is_none());
+            assert_eq!(std::fs::read(destination).unwrap(), b"prior video");
+            sink.abort();
+            assert!(matches!(receipt.take(), Err(ReceiptError::Failed(cause)) if cause == error));
+        }
+    }
+
+    #[test]
+    fn ffmpeg_tight_plane_cancellation_never_publishes_a_completed_frame() {
+        for wire in [
+            WireFormat::Rgba8,
+            WireFormat::Bgra8,
+            WireFormat::Nv12,
+            WireFormat::P010,
+        ] {
+            let (root, tool, runner) = fake_tool(&format!("tight-cancellation-{wire:?}"));
+            let destination = root.join("existing.mp4");
+            std::fs::write(&destination, b"prior video").unwrap();
+            let (frame, bytes) =
+                frame_with_layout(FrameLayout::tight(wire.frame_format(), 4, 2).unwrap(), 53);
+            let mut sink = FfmpegSink::new(
+                runner.clone(),
+                ffmpeg_config(tool, &root, wire, destination.clone(), None, None),
+            )
+            .unwrap();
+            let cancellation = ProcessCancellation::new();
+            sink.set_cancellation(cancellation.clone());
+            let receipt = sink.receipt();
+            write_direct(&mut sink, 7, &frame);
+            cancellation.cancel();
+            let error = sink.finish().expect_err("cancelled before publication");
+            assert_eq!(error.code(), "sink.cancelled", "{wire:?}: {error}");
+            assert!(matches!(receipt.take(), Err(ReceiptError::Aborted)));
+            assert_eq!(
+                runner.runs().last().unwrap().stdin.as_deref(),
+                Some(bytes.as_slice()),
+                "{wire:?}"
+            );
+            assert_eq!(std::fs::read(destination).unwrap(), b"prior video");
+        }
     }
 
     #[test]

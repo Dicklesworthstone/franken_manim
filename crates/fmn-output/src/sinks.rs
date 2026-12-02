@@ -2549,6 +2549,16 @@ fn feed_tight(
         let row_bytes = expected.stride(plane);
         let stride = layout.stride(plane);
         let source = frame.plane(plane);
+        if stride == row_bytes {
+            // The sink admits the whole tight frame against max_resident_bytes
+            // before starting the process, and uses that same bound for stdin
+            // chunks. Each borrowed plane therefore fits without a packing
+            // allocation. Only padded planes need separate row writes.
+            stream
+                .write_stdin(&source[..expected.plane_bytes(plane)])
+                .map_err(boundary_error)?;
+            continue;
+        }
         for row in 0..rows {
             let start = row * stride;
             stream
