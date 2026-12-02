@@ -7575,7 +7575,13 @@ class SVGMobject(VMobject):
         return self._read_svg_file(str(images.get_full_vector_image_path(str(file_name))))
 
     def generate_config_style_dict(self):
-        # Reference svg_mobject.py:193 verbatim over svg_default.
+        # Reference svg_mobject.py:193 channel precedence. Native strings also
+        # inherit this factory without constructing through SVGMobject; legacy
+        # TeX keeps a partial recipe. Read missing defaults as unset without
+        # adding SVG state to those live string objects.
+        defaults = getattr(self, "svg_default", None)
+        if defaults is None:
+            defaults = {}
         keys_converting_dict = {
             "fill": ("color", "fill_color"),
             "fill-opacity": ("opacity", "fill_opacity"),
@@ -7586,9 +7592,10 @@ class SVGMobject(VMobject):
         result = {}
         for svg_key, style_keys in keys_converting_dict.items():
             for style_key in style_keys:
-                if self.svg_default[style_key] is None:
+                value = defaults.get(style_key)
+                if value is None:
                     continue
-                result[svg_key] = str(self.svg_default[style_key])
+                result[svg_key] = str(value)
         return result
 
     def text_to_mobject(self, text):

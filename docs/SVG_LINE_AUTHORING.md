@@ -28,6 +28,43 @@ acquiring unintended fill during restyling. Calling `init_svg_mobject` again is
 additive, including on scene-bound objects; it is not an implicit source reload
 or replacement operation.
 
+## Inherited SVG defaults
+
+`svg_default` supplies inherited styles before the SVG's own attributes and CSS.
+The seven accepted recipe keys are `color`, `opacity`, `fill_color`,
+`fill_opacity`, `stroke_color`, `stroke_opacity`, and `stroke_width`. A partial
+dictionary is sufficient; it is copied without changing the caller's input.
+The general `color` and `opacity` values supply both channels, while a
+channel-specific value takes precedence within the recipe.
+
+```python
+asset = SVGMobject(
+    svg_string='<svg><rect width="8" height="5"/><circle cx="4" cy="2.5" '
+               'r="1" fill="gold"/></svg>',
+    svg_default={"color": "#88c0d0", "fill_opacity": 0.7, "stroke_width": 2},
+    stroke_width=None,
+)
+```
+
+Here the rectangle inherits the default fill and stroke; the circle's authored
+gold fill wins over the default color. Authored root/group/shape styles and CSS
+retain their ordinary cascade. Default channel opacity can be replaced by an
+authored channel opacity; group opacity and `rgba()` paint alpha still multiply
+the result. Explicit constructor styles apply after import. In particular,
+`stroke_width=None` preserves imported/default widths, whereas the constructor's
+ordinary `stroke_width=0` hides strokes.
+
+The public `generate_config_style_dict()` hook runs once per native import at
+assembly time, after source resolution. Its result is a dictionary of SVG
+property strings: `fill`, `fill-opacity`, `stroke`, `stroke-opacity`, and
+`stroke-width`, with at most five entries and 4,096 combined UTF-8 bytes. Native
+SVG parsing validates these values, including `none`, `currentColor`, alpha and
+length units. The same defaults reach detached parts, additive rebuilds, native
+fill/dash layers, and size-aware curve refinement. Invalid defaults fail before
+new geometry is installed; existing document admission limits still apply.
+
+## Assembly and line lifecycle
+
 The default assembler freezes a complete factory iterable before adoption.
 It rejects reused roots, references to its own existing family, foreign scene
 geometry, invalid types and nonfinite points. Shared descendants remain shared.

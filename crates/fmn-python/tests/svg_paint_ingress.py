@@ -165,7 +165,6 @@ class SvgPaintIngressTests(unittest.TestCase):
                        DASHED.replace('2 2','0 1'), DASHED.replace('2 2','1e-300 1e-300')):
             with self.assertRaises(ValueError):obj.mobjects_from_svg_string(source)
             np.testing.assert_array_equal(pixels(obj),before)
-        with self.assertRaisesRegex(NotImplementedError,'svg_default'):m.SVGMobject(svg_string=NESTED,svg_default={'color':m.RED})
 
     def test_rebuild_keeps_scene_owner_and_rejects_bad_source_before_publication(self):
         obj=m.SVGMobject(svg_string=NESTED);scene=m.Scene();scene.add(obj)
@@ -194,6 +193,260 @@ class SvgPaintIngressTests(unittest.TestCase):
         np.testing.assert_array_equal(pixels(actual),pixels(raw))
         self.assertIs(importlib.import_module('manimlib.mobject.svg.svg_mobject').SVGMobject,m.SVGMobject)
         self.assertIn('svg_default',inspect.signature(m.SVGMobject).parameters)
+
+    def test_import_defaults_yield_to_root_group_css_and_inline_styles(self):
+        source = '''<svg stroke="orange">
+          <style>.accent { fill: lime } #marked { fill: yellow }</style>
+          <rect width="2" height="2"/>
+          <g fill="blue"><rect x="3" width="2" height="2"/></g>
+          <rect class="accent" x="6" width="2" height="2"/>
+          <rect id="marked" style="fill:magenta" x="9" width="2" height="2"/>
+          <rect fill="none" x="12" width="2" height="2"/>
+        </svg>'''
+        obj = m.SVGMobject(
+            svg_string=source, stroke_width=None,
+            svg_default={'fill_color': '#FF0000', 'stroke_color': '#008000',
+                         'stroke_width': 3},
+        )
+        self.assertEqual(
+            [part.get_fill_color().upper() for part in obj.submobjects[:4]],
+            ['#FF0000', '#0000FF', '#00FF00', '#FF00FF'],
+        )
+        self.assertEqual(obj[4].get_fill_opacity(), 0)
+        for part in obj:
+            self.assertEqual(part.get_stroke_color().upper(), '#FFA500')
+            self.assertAlmostEqual(part.get_stroke_width(), 3, places=6)
+        self.assertEqual(obj.svg_string, source)
+
+    def test_general_defaults_channel_defaults_and_constructor_overrides(self):
+        source = '''<svg opacity="0.5">
+          <rect width="2" height="2"/>
+          <rect x="3" width="2" height="2" fill-opacity="0.6" stroke-opacity="0.2"/>
+        </svg>'''
+        defaults = {'color': '#FF0000', 'opacity': .8, 'fill_color': '#0000FF',
+                    'fill_opacity': .4, 'stroke_width': 5}
+        obj = m.SVGMobject(svg_string=source, svg_default=defaults, stroke_width=None)
+        for part in obj:
+            self.assertEqual(part.get_fill_color().upper(), '#0000FF')
+            self.assertEqual(part.get_stroke_color().upper(), '#FF0000')
+            self.assertAlmostEqual(part.get_stroke_width(), 5, places=6)
+        self.assertAlmostEqual(obj[0].get_fill_opacity(), .2, places=6)
+        self.assertAlmostEqual(obj[0].get_stroke_opacity(), .4, places=6)
+        self.assertAlmostEqual(obj[1].get_fill_opacity(), .3, places=6)
+        self.assertAlmostEqual(obj[1].get_stroke_opacity(), .1, places=6)
+
+        overridden = m.SVGMobject(
+            svg_string=source, svg_default=defaults,
+            fill_color=m.YELLOW, fill_opacity=.9,
+            stroke_color=m.GREEN, stroke_opacity=.7, stroke_width=6,
+        )
+        for part in overridden:
+            self.assertEqual(part.get_fill_color(), m.YELLOW)
+            self.assertEqual(part.get_stroke_color(), m.GREEN)
+            self.assertAlmostEqual(part.get_fill_opacity(), .9, places=6)
+            self.assertAlmostEqual(part.get_stroke_opacity(), .7, places=6)
+            self.assertAlmostEqual(part.get_stroke_width(), 6, places=6)
+
+    def test_partial_default_mapping_and_hash_seed_preserve_the_authored_recipe(self):
+        source = '<svg><rect width="4" height="3"/></svg>'
+        supplied = {'fill_color': '#123456'}
+        obj = m.SVGMobject(svg_string=source, svg_default=supplied)
+        expected = dict.fromkeys(('color', 'opacity', 'fill_color', 'fill_opacity',
+                                  'stroke_width', 'stroke_color', 'stroke_opacity'))
+        expected.update(supplied)
+        self.assertEqual(supplied, {'fill_color': '#123456'})
+        self.assertIsNot(obj.svg_default, supplied)
+        self.assertEqual(obj.svg_default, expected)
+        self.assertEqual(obj.generate_config_style_dict(), {'fill': '#123456'})
+        self.assertEqual(obj.hash_seed, ('SVGMobject', expected, {}, source))
+        supplied['fill_color'] = '#FFFFFF'
+        self.assertEqual(obj.svg_default['fill_color'], '#123456')
+        self.assertEqual(obj[0].get_fill_color().upper(), '#123456')
+
+    def test_default_paints_build_evenodd_holes_and_native_dash_layers(self):
+        source = '''<svg><path fill-rule="evenodd" stroke-dasharray="2 2"
+          d="M0 0H10V10H0Z M2 2H8V8H2Z"/></svg>'''
+        defaults = {'fill_color': '#FF0000', 'stroke_color': '#0000FF', 'stroke_width': 6}
+        actual = m.SVGMobject(svg_string=source, svg_default=defaults,
+                             height=4, stroke_width=None)
+        explicit = source.replace('<path ', '<path fill="red" stroke="blue" stroke-width="6" ')
+        expected = m.SVGMobject(svg_string=explicit, height=4, stroke_width=None)
+        np.testing.assert_array_equal(pixels(actual), pixels(expected))
+        np.testing.assert_array_equal(pixels(actual)[36, 64, :3], [0, 0, 0])
+        fill, *strokes = actual[0].submobjects
+        self.assertEqual(fill.get_stroke_opacity(), 0)
+        self.assertGreater(len(strokes), 1)
+        self.assertTrue(all(part.get_fill_opacity() == 0 for part in strokes))
+        self.assertTrue(all(part.get_stroke_color().upper() == '#0000FF' for part in strokes))
+
+    def test_authored_style_hook_runs_once_at_assembly_and_converts_values_once(self):
+        source = '<svg><rect width="4" height="3"/></svg>'
+        events = []
+        case = self
+
+        class PaintValue:
+            def __str__(self):
+                events.append('str')
+                return 'red'
+
+        class Hooked(m.SVGMobject):
+            def file_name_to_svg_string(self, name):
+                events.append('resolve')
+                case.assertEqual(name, 'authored.svg')
+                case.assertIn('stroke_color', self.svg_default)
+                self.get_points()
+                return source
+
+            def init_svg_mobject(self):
+                events.append('assembly')
+                return super().init_svg_mobject()
+
+            def generate_config_style_dict(self):
+                events.append('styles')
+                self.get_points()
+                result = super().generate_config_style_dict()
+                result['stroke'] = 'blue'
+                return result
+
+        value = PaintValue()
+        obj = Hooked('authored.svg', svg_default={'fill_color': value}, stroke_width=None)
+        self.assertEqual(events, ['resolve', 'assembly', 'styles', 'str'])
+        self.assertIs(obj.svg_default['fill_color'], value)
+        self.assertEqual(obj[0].get_fill_color().upper(), '#FF0000')
+        self.assertEqual(obj[0].get_stroke_color().upper(), '#0000FF')
+        self.assertEqual(obj.svg_string, source)
+        events.clear()
+        obj.mobjects_from_svg_string(source)
+        self.assertEqual(events, ['styles', 'str'])
+        events.clear()
+        obj.init_svg_mobject()
+        self.assertEqual(events, ['assembly', 'styles', 'str'])
+        self.assertFalse(any(name.startswith('_fmn_svg') for name in vars(obj)))
+
+    def test_live_parts_and_rebuild_use_changed_defaults_without_replacing_existing_children(self):
+        source = '<svg><rect width="4" height="3"/></svg>'
+        obj = m.SVGMobject(svg_string=source, svg_default={'fill_color': '#FF0000'},
+                          stroke_width=None)
+        scene = m.Scene()
+        scene.add(obj)
+        kept = tuple(obj.submobjects)
+        before = geometry(obj)
+        calls = []
+        obj.add_updater(lambda mob, dt: calls.append(dt), call=False)
+        obj.svg_default.update(fill_color='#0000FF', stroke_color='#008000', stroke_width=4)
+        parts = obj.mobjects_from_svg_string(source)
+        self.assertEqual(tuple(obj.submobjects), kept)
+        self.assertEqual(parts[0].parents, [])
+        self.assertFalse(parts[0]._is_bound())
+        self.assertEqual(parts[0].get_fill_color().upper(), '#0000FF')
+        self.assertEqual(parts[0].get_stroke_color().upper(), '#008000')
+        self.assertEqual(obj[0].get_fill_color().upper(), '#FF0000')
+        for left, right in zip(before, geometry(obj)):
+            np.testing.assert_array_equal(left, right)
+        self.assertIsNone(obj.init_svg_mobject())
+        self.assertTrue(obj._is_bound())
+        self.assertEqual(tuple(obj.submobjects[:len(kept)]), kept)
+        self.assertEqual(len(obj.submobjects), len(kept) + 1)
+        self.assertEqual(obj[-1].get_fill_color().upper(), '#0000FF')
+        self.assertAlmostEqual(obj[-1].get_stroke_width(), 4, places=6)
+        self.assertFalse(parts[0]._is_bound())
+        scene.wait(.125)
+        self.assertTrue(calls)
+
+    def test_invalid_default_mapping_fails_before_the_authored_resolver(self):
+        calls = []
+
+        class Resolved(m.SVGMobject):
+            def file_name_to_svg_string(self, name):
+                calls.append(name)
+                return NESTED
+
+        for defaults in ([], (), '', 0, [('color', 'red')], {'unknown': 'red'}, {1: 'red'}):
+            with self.subTest(defaults=defaults), self.assertRaises((TypeError, ValueError)):
+                Resolved('authored.svg', svg_default=defaults)
+            self.assertEqual(calls, [])
+
+    def test_invalid_default_values_respect_resolver_then_assembly_order(self):
+        events = []
+
+        class Resolved(m.SVGMobject):
+            def file_name_to_svg_string(self, name):
+                events.append('resolve')
+                return '<svg><rect width="4" height="3"/></svg>'
+
+            def generate_config_style_dict(self):
+                events.append('styles')
+                return super().generate_config_style_dict()
+
+        with self.assertRaises((TypeError, ValueError)):
+            Resolved('authored.svg', svg_default={'fill_color': 'not-a-color'})
+        self.assertEqual(events, ['resolve', 'styles'])
+
+    def test_invalid_defaults_leave_live_parts_and_rebuild_receivers_unchanged(self):
+        source = '<svg><rect width="4" height="3"/></svg>'
+        obj = m.SVGMobject(svg_string=source)
+        scene = m.Scene()
+        scene.add(obj)
+        kept = tuple(obj.submobjects)
+        before = geometry(obj)
+        for name, value in (('fill_color', 'not-a-color'), ('fill_color', 'x' * 4097),
+                            ('stroke_width', -1), ('opacity', float('nan'))):
+            old = obj.svg_default[name]
+            obj.svg_default[name] = value
+            try:
+                for action in (lambda: obj.mobjects_from_svg_string(source), obj.init_svg_mobject):
+                    with self.subTest(name=name, action=action), self.assertRaises((TypeError, ValueError)):
+                        action()
+                    self.assertEqual(tuple(obj.submobjects), kept)
+                    self.assertTrue(obj._is_bound())
+                    for left, right in zip(before, geometry(obj)):
+                        np.testing.assert_array_equal(left, right)
+            finally:
+                obj.svg_default[name] = old
+
+    def test_defaults_copy_and_pickle_preserve_copy_rules_without_latent_admission_state(self):
+        source = '<svg><rect width="4" height="3"/></svg>'
+        original = m.SVGMobject(svg_string=source, svg_default={'fill_color': '#FF0000'})
+        ordinary = m.SVGMobject(svg_string=source)
+        self.assertEqual(set(vars(original)), set(vars(ordinary)))
+        shallow = original.copy()
+        self.assertIs(shallow.svg_default, original.svg_default)
+        self.assertIsNot(shallow[0], original[0])
+        self.assertFalse(any(name.startswith('_fmn_svg') for name in vars(shallow)))
+        before = np.asarray(original[0].get_points()).copy()
+        shallow[0].shift(m.RIGHT)
+        np.testing.assert_array_equal(original[0].get_points(), before)
+        self.assertFalse(np.array_equal(shallow[0].get_points(), before))
+        self.assertEqual(shallow.mobjects_from_svg_string(source)[0].get_fill_color().upper(), '#FF0000')
+
+        for clone in (copy.deepcopy(original), pickle.loads(pickle.dumps(original))):
+            self.assertEqual(clone.svg_default, original.svg_default)
+            self.assertIsNot(clone.svg_default, original.svg_default)
+            self.assertFalse(any(name.startswith('_fmn_svg') for name in vars(clone)))
+            clone.svg_default['fill_color'] = '#0000FF'
+            parts = clone.mobjects_from_svg_string(source)
+            self.assertEqual(parts[0].get_fill_color().upper(), '#0000FF')
+            self.assertEqual(original[0].get_fill_color().upper(), '#FF0000')
+            self.assertEqual(original.svg_default['fill_color'], '#FF0000')
+
+    def test_inherited_svg_factory_keeps_native_strings_and_partial_legacy_recipes_working(self):
+        source = '<svg><rect width="4" height="3"/></svg>'
+        legacy = importlib.import_module('manimlib.mobject.svg.old_tex_mobject').SingleStringTex
+        for obj in (m.Text('source'), m.Tex('x'), legacy('x')):
+            with self.subTest(kind=type(obj).__name__):
+                before = geometry(obj)
+                children = tuple(obj.submobjects)
+                previous = dict(getattr(obj, 'svg_default', {}))
+                parts = obj.mobjects_from_svg_string(source)
+                self.assertEqual(len(parts), 1)
+                self.assertFalse(parts[0]._is_bound())
+                self.assertEqual(parts[0].parents, [])
+                self.assertEqual(tuple(obj.submobjects), children)
+                self.assertEqual(dict(getattr(obj, 'svg_default', {})), previous)
+                for left, right in zip(before, geometry(obj)):
+                    np.testing.assert_array_equal(left, right)
+                if isinstance(obj, legacy):
+                    self.assertEqual(parts[0].get_fill_color().upper(), '#FFFFFF')
 
     def test_hole_pixels_are_identical_at_one_four_threads(self):
         class Imported(m.Scene):

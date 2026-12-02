@@ -17,6 +17,24 @@ from .legacy_materials import LIGHTING_CHANNELS, lighting_overrides
 _ROLE = "_fmn_svg_paint_role"
 _MAX_PARTS = 65_536
 _MAX_POINTS = 1_048_576  # Atlas's MAX_SVG_PAINT_POINTS, including paint layers.
+_DEFAULT_KEYS = ("color", "opacity", "fill_color", "fill_opacity", "stroke_width",
+                 "stroke_color", "stroke_opacity")
+
+
+def _default_recipe(value):
+    """Complete partial Reference recipes without changing the caller's dict."""
+    defaults = dict.fromkeys(_DEFAULT_KEYS)
+    if value is None:
+        return defaults
+    if not isinstance(value, dict):
+        raise TypeError("svg_default must be a dict or None")
+    if len(value) > len(_DEFAULT_KEYS):
+        raise ValueError("svg_default exceeds the seven supported style keys")
+    for key in value:
+        if key not in defaults:
+            raise TypeError("unsupported svg_default key: " + repr(key))
+    defaults.update(value)
+    return defaults
 
 
 def _dimension(value, name):
@@ -196,6 +214,15 @@ def install_svg_ingress(native):
 
     constructors = InvocationGuard()
 
+    def import_options(self):
+        options = dict(vars(self).get("_fmn_svg_import_size", {}))
+        # Dispatch the public Reference hook once per import, at assembly time.
+        # Native code freezes its property strings and applies them before the
+        # document cascade, without rewriting the original source or retaining
+        # a native token in copy/pickle/checkpoint state.
+        options["style_defaults"] = self.generate_config_style_dict()
+        return options
+
     def build(self, factory, file_name, svg_string):
         if svg_string is not None:
             source = svg_string
@@ -207,8 +234,7 @@ def install_svg_ingress(native):
             source = vars(self)["svg_string"]
         else:
             source = self.file_name_to_svg_string(file_name)
-        size = vars(self).get("_fmn_svg_import_size", {})
-        return _reclass_children(g, self, tag(builder(self, factory, source, size)))
+        return _reclass_children(g, self, tag(builder(self, factory, source, import_options(self))))
 
     old_init = Svg.__init__
     init_signature = inspect.signature(old_init)
@@ -222,10 +248,9 @@ def install_svg_ingress(native):
             lighting = lighting_overrides(*(options.pop(name, None) for name in LIGHTING_CHANNELS))
             g["_preflight_vmobject_style_kwargs"](options)
             g["_refuse_unrouted"](type(self).__name__ + "()", [
-                ("svg_default", bool(p["svg_default"])
-                 and any(value is not None for value in p["svg_default"].values())),
                 ("path_string_config", bool(p["path_string_config"])),
             ])
+            defaults = _default_recipe(p["svg_default"])
             height = _dimension(p["height"] if p["height"] is not None else type(self).height, "height")
             width = _dimension(p["width"] if p["width"] is not None else type(self).width, "width")
             if self._is_bound():
@@ -236,10 +261,7 @@ def install_svg_ingress(native):
             g["_install_live_state"](self)
             for name, value in lighting.items():
                 setattr(self, name, value)
-            self.svg_default = dict(p["svg_default"]) if p["svg_default"] else dict.fromkeys((
-                "color", "opacity", "fill_color", "fill_opacity", "stroke_width",
-                "stroke_color", "stroke_opacity",
-            ))
+            self.svg_default = defaults
             self.path_string_config = dict(p["path_string_config"] or {})
             if p["svg_string"]:
                 self.svg_string = p["svg_string"]
@@ -289,9 +311,9 @@ def install_svg_ingress(native):
     def parts(self, svg_string):
         # This API returns detached shapes; it must not replace the receiver's
         # nursery as the former native-builder call on self did.
+        options = import_options(self)
         root = VM()
-        size = vars(self).get("_fmn_svg_import_size", {})
-        specs = _reclass_children(g, root, tag(builder(root, g["_native_shell_factory"], svg_string, size)))
+        specs = _reclass_children(g, root, tag(builder(root, g["_native_shell_factory"], svg_string, options)))
         g["_hang_native_children"](root, specs)
         result = list(root.submobjects)
         root.remove(*result)

@@ -8,10 +8,13 @@ use pyo3::types::{PyBool, PyDict, PyList};
 use crate::{BridgeMobject, install_native_tree, native_error, srgb_from_py};
 use fmn_library::VMobject;
 use fmn_library::svg::{
-    DEFAULT_SVG_SCENE_TOLERANCE, SvgDocument, SvgPaintError, SvgPaintOverrides,
-    svg_document_for_size_with_tolerance, svg_document_with_paints,
+    DEFAULT_SVG_SCENE_TOLERANCE, SvgDocument, SvgPaintError, SvgPaintOverrides, SvgStyleDefaults,
+    svg_document_for_size_with_tolerance_and_defaults, svg_document_with_paints,
 };
 use fmn_mobject::Placement;
+
+#[path = "portal_svg_defaults.rs"]
+mod style_defaults;
 
 #[pyfunction]
 fn _build_svg_paints<'py>(
@@ -25,6 +28,7 @@ fn _build_svg_paints<'py>(
         return Err(PyValueError::new_err("SVG input exceeds 1048576 bytes"));
     }
     let mut overrides = SvgPaintOverrides::default();
+    let mut defaults = SvgStyleDefaults::default();
     let mut height = None;
     let mut width = None;
     let mut should_center = None;
@@ -36,6 +40,7 @@ fn _build_svg_paints<'py>(
             "fill_opacity" => overrides.fill_opacity = Some(value.extract()?),
             "stroke_opacity" => overrides.stroke_opacity = Some(value.extract()?),
             "stroke_width" => overrides.stroke_width = Some(value.extract()?),
+            "style_defaults" => defaults = style_defaults::from_py(&value)?,
             name @ ("height" | "width") => {
                 // The constructor supplies both keys, including None for an
                 // unsized class. Raw factory calls supply neither key and
@@ -73,17 +78,18 @@ fn _build_svg_paints<'py>(
         let document = if height.is_some() || width.is_some() {
             // Half the scene-space budget belongs to cubic conversion; the
             // other half covers native f32 records and their normalization.
-            svg_document_for_size_with_tolerance(
+            svg_document_for_size_with_tolerance_and_defaults(
                 source.as_bytes(),
                 height,
                 width,
                 0.5 * DEFAULT_SVG_SCENE_TOLERANCE,
+                &defaults,
             )
             .map_err(native_error)?
         } else {
             // An explicitly unsized import keeps the viewport-space parser
             // contract. There is no final scene-space size to bound.
-            SvgDocument::parse(source.as_bytes())
+            SvgDocument::parse_with_defaults(source.as_bytes(), &defaults)
                 .map_err(SvgPaintError::Document)
                 .map_err(native_error)?
         };
@@ -773,6 +779,7 @@ fn admit_native_precision(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fmn_library::svg::svg_document_for_size_with_tolerance;
 
     fn admit_constructor(
         family: &VMobject,
@@ -1118,6 +1125,38 @@ mod tests {
             py.run(source.as_c_str(), Some(globals), Some(globals))
                 .inspect_err(|error| error.print(py))
                 .expect("native SVG subclass lifecycle");
+        });
+    }
+
+    #[test]
+    fn production_svg_paint_defaults() {
+        crate::with_python_test_module("SVG paint defaults", |py, _module, globals| {
+            let source = std::ffi::CString::new(concat!(
+                include_str!("../tests/svg_paint_ingress.py"),
+                "\n_suite = unittest.defaultTestLoader.loadTestsFromTestCase(SvgPaintIngressTests)\n",
+                "_result = unittest.TextTestRunner(verbosity=2).run(_suite)\n",
+                "assert _result.wasSuccessful(), 'native SVG paint defaults acceptance failed'\n",
+            ))
+            .unwrap();
+            py.run(source.as_c_str(), Some(globals), Some(globals))
+                .inspect_err(|error| error.print(py))
+                .expect("native SVG paint defaults");
+        });
+    }
+
+    #[test]
+    fn production_svg_paint_admission() {
+        crate::with_python_test_module("SVG paint admission", |py, _module, globals| {
+            let source = std::ffi::CString::new(concat!(
+                include_str!("../tests/native_svg_paints.py"),
+                "\n_suite = unittest.defaultTestLoader.loadTestsFromTestCase(NativeSvgPaintTests)\n",
+                "_result = unittest.TextTestRunner(verbosity=2).run(_suite)\n",
+                "assert _result.wasSuccessful(), 'native SVG paint admission acceptance failed'\n",
+            ))
+            .unwrap();
+            py.run(source.as_c_str(), Some(globals), Some(globals))
+                .inspect_err(|error| error.print(py))
+                .expect("native SVG paint admission");
         });
     }
 }
