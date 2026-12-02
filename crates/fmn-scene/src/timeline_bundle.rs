@@ -568,6 +568,43 @@ impl TimelineBundle {
         })
     }
 
+    /// Whether a renderer at a fixed viewport may reuse the first frame's
+    /// finished pixels for the second frame. The picture includes every
+    /// recorded camera property. Playback clocks and audio remain frame-specific.
+    #[must_use]
+    pub fn shares_picture(&self, first: u32, second: u32) -> bool {
+        if first >= self.frame_count || second >= self.frame_count {
+            return false;
+        }
+        if first == second {
+            return true;
+        }
+        if self
+            .cameras
+            .as_ref()
+            .is_some_and(|samples| samples[first as usize] != samples[second as usize])
+        {
+            return false;
+        }
+        self.recorded_source_frame(first)
+            .is_some_and(|source| self.recorded_source_frame(second) == Some(source))
+    }
+
+    fn recorded_source_frame(&self, index: u32) -> Option<u32> {
+        let (segment, offset) = self.plan.locate(i64::from(index) + 1)?;
+        let frame = usize::try_from(offset - 1).ok()?;
+        let source = match self.segments.get(segment)? {
+            SegmentData::Pure { .. } => return None,
+            SegmentData::Stateful { runs } => recorded_run(runs, frame)?.first,
+            SegmentData::Compact(frames) => {
+                let (block, local) = frames.frame(frame)?;
+                frame - local + block.snapshot_index(local)?
+            }
+        };
+        // The source is always in this frame's own segment and never later.
+        index.checked_sub(u32::try_from(frame - source).ok()?)
+    }
+
     /// Whether any visible captured draw requires Lumen's perspective camera.
     ///
     /// Recorded segments inspect their captured geometry. A pure segment

@@ -29,7 +29,9 @@ pub(super) fn render_into(
 ) -> Result<(), PlayerError> {
     let mut retained = core.surface.borrow_mut();
     if let Some(surface) = retained.as_ref()
-        && surface.frame == Some(index)
+        && surface
+            .frame
+            .is_some_and(|painted| core.bundle.shares_picture(painted, index))
     {
         return rgba16f_to_rgba8_slice(surface.renderer.frame(), dst)
             .map_err(|e| PlayerError::Render(e.to_string()));
@@ -338,6 +340,75 @@ mod tests {
                     sink.observed[index as usize]
                 );
             }
+        }
+    }
+
+    #[test]
+    fn held_captures_reuse_pixels_until_the_recorded_camera_changes() {
+        struct CameraHold(Capture);
+        impl SceneSink for CameraHold {
+            fn event(&mut self, event: LifecycleEvent) -> Result<(), IntegrationError> {
+                self.0.event(event)
+            }
+
+            fn capture(
+                &mut self,
+                reason: CaptureReason,
+                packet: fmn_anim::FramePacket,
+            ) -> Result<(), IntegrationError> {
+                let background = if (2..5).contains(&self.0.observed.len()) {
+                    fmn_core::constants::BLUE
+                } else {
+                    fmn_core::constants::RED
+                };
+                self.0
+                    .camera
+                    .set_background(background.to_linear(1.0))
+                    .unwrap();
+                self.0.capture(reason, packet)
+            }
+        }
+        for recorder in [
+            SceneBundleRecorder::new_render_only_with_camera(8, BundleExportLimits::default())
+                .unwrap(),
+            SceneBundleRecorder::new_compact_with_camera(8, Default::default()).unwrap(),
+        ] {
+            let mut scene = Scene::new(
+                RuntimeConfig {
+                    fps: 8,
+                    ..Default::default()
+                },
+                0,
+            )
+            .unwrap();
+            scene
+                .add_mobject(crate::circle_mobject([1.0, 0.0, 0.0], 0.75))
+                .unwrap();
+            let mut sink = CameraHold(Capture {
+                recorder,
+                camera: Camera::new(CameraConfig {
+                    resolution: (WIDTH, HEIGHT),
+                    fps: 8,
+                    ..Default::default()
+                })
+                .unwrap(),
+                observed: Vec::new(),
+            });
+            scene.wait_frames(6, &mut sink).unwrap();
+            let Capture {
+                recorder, observed, ..
+            } = sink.0;
+            assert_ne!(observed[0], observed[2]);
+            let mut player = PlayerCore::load(&recorder.finish().unwrap().bytes).unwrap();
+            player.set_viewport(WIDTH, HEIGHT).unwrap();
+            let before = crate::rasterized_surface_count();
+            for index in [0, 1, 2, 3, 4, 5, 2, 0, 1] {
+                assert_eq!(
+                    player.render_index(index).unwrap(),
+                    observed[index as usize]
+                );
+            }
+            assert_eq!(crate::rasterized_surface_count() - before, 5);
         }
     }
 
