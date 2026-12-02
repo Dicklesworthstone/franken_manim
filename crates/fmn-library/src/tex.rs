@@ -1026,6 +1026,7 @@ fn fit_number_to_parts(
 #[derive(Debug, Clone)]
 pub struct Tex<'a> {
     source: &'a str,
+    arguments: Option<&'a [&'a str]>,
     preamble: &'a str,
     mode: Mode,
     font_size: f64,
@@ -1044,6 +1045,7 @@ impl<'a> Tex<'a> {
     pub fn new(source: &'a str) -> Self {
         Self {
             source,
+            arguments: None,
             preamble: "",
             mode: Mode::Math(MathStyle::Display),
             font_size: DEFAULT_FONT_SIZE,
@@ -1051,6 +1053,17 @@ impl<'a> Tex<'a> {
             style: text_style(),
             t2c: &[],
             align: LineAlign::Left,
+        }
+    }
+
+    /// Modern `Tex(*strings)`. Separate arguments with one space, trim the
+    /// outside of the joined source, and lay it out once in context. Children
+    /// stay in native emission order, including rules and drawn paths.
+    #[must_use]
+    pub fn from_parts(parts: &'a [&'a str]) -> Self {
+        Self {
+            arguments: Some(parts),
+            ..Self::new("")
         }
     }
 
@@ -1115,7 +1128,57 @@ impl<'a> Tex<'a> {
     /// silence, never garbage. [`TexMobjectError::Calibration`]: the
     /// math face roster maps no measurable "0".
     pub fn build(&self, engine: &TexEngine) -> Result<TexMobject, TexMobjectError> {
-        let typeset = engine.typeset_aligned(self.mode, self.source, self.preamble, self.align)?;
+        if let Some(parts) = self.arguments {
+            let joined = join_tex_arguments(parts)?;
+            return self.build_source(engine, modern_expression(&joined));
+        }
+        self.build_source(engine, self.source)
+    }
+
+    /// Build the flat family and return its child ordinals for each positional
+    /// argument. Repeated arguments are independent; empty or inkless arguments
+    /// have empty groups. Each group contains complete primitives in emission
+    /// order, with the same UTF-8 containment semantics as [Typeset::select].
+    ///
+    /// # Errors
+    ///
+    /// As [Self::build].
+    pub fn build_with_argument_groups(
+        &self,
+        engine: &TexEngine,
+    ) -> Result<(TexMobject, Vec<Vec<usize>>), TexMobjectError> {
+        let Some(parts) = self.arguments else {
+            let built = self.build(engine)?;
+            let group = (0..built.len()).collect();
+            return Ok((built, vec![group]));
+        };
+        let joined = join_tex_arguments(parts)?;
+        let trimmed = joined.trim();
+        let built = self.build_source(engine, modern_expression(&joined))?;
+        let leading = joined.len() - joined.trim_start().len();
+        let clip = |offset: usize| offset.saturating_sub(leading).min(trimmed.len());
+        let mut offset = 0;
+        let ranges = parts
+            .iter()
+            .map(|part| {
+                let start = offset;
+                offset += part.len();
+                let range = fmn_tex::Span::new(clip(start), clip(offset));
+                offset += 1; // separator before the next argument
+                range
+            })
+            .collect::<Vec<_>>();
+        let groups =
+            fmn_tex::select_source_ranges(built.typeset.subs.iter().map(|sub| sub.span), &ranges);
+        Ok((built, groups))
+    }
+
+    fn build_source(
+        &self,
+        engine: &TexEngine,
+        source: &str,
+    ) -> Result<TexMobject, TexMobjectError> {
+        let typeset = engine.typeset_aligned(self.mode, source, self.preamble, self.align)?;
         let scale = calibrate(engine, self.font_size, self.font_size_for_unit_height)?;
         // tex_to_color_map, resolved to child ordinals before
         // construction: later entries win (the Reference's dict-update).
@@ -1149,6 +1212,31 @@ impl<'a> Tex<'a> {
     }
 }
 
+// Match the Reference's modern constructor, including the inkless hard-break
+// sentinel for no arguments. Preflight the bytes before allocating the join.
+fn join_tex_arguments(parts: &[&str]) -> Result<String, TexMobjectError> {
+    let size = parts
+        .iter()
+        .try_fold(parts.len().saturating_sub(1), |n, part| {
+            n.checked_add(part.len())
+                .filter(|&size| size <= fmn_tex::TEX_PREAMBLE_SOURCE_MAX_BYTES)
+        });
+    if size.is_none() {
+        return Err(TexMobjectError::InvalidParameter {
+            name: "source",
+            reason: "joined TeX arguments exceed the native source-size budget",
+        });
+    }
+    Ok(parts.join(" "))
+}
+
+fn modern_expression(joined: &str) -> &str {
+    match joined.trim() {
+        "" => r"\\",
+        body => body,
+    }
+}
+
 /// `TexText` (Appendix A `mobject/svg/tex_mobject`): the text-mainland
 /// sibling of [`Tex`] — prose with `$…$` math islands.
 #[derive(Debug, Clone)]
@@ -1168,6 +1256,15 @@ impl<'a> TexText<'a> {
                 ..Tex::new(source)
             },
         }
+    }
+
+    /// Modern `TexText(*strings)`, with the same flat argument selection as
+    /// [Tex::from_parts] and the default centered text alignment.
+    #[must_use]
+    pub fn from_parts(parts: &'a [&'a str]) -> Self {
+        let mut text = Self::new("");
+        text.inner.arguments = Some(parts);
+        text
     }
 
     /// The `font_size=` surface.
@@ -1220,6 +1317,18 @@ impl<'a> TexText<'a> {
     /// As [`Tex::build`].
     pub fn build(&self, engine: &TexEngine) -> Result<TexMobject, TexMobjectError> {
         self.inner.build(engine)
+    }
+
+    /// Build grouped source selections over the flat text family.
+    ///
+    /// # Errors
+    ///
+    /// As [Tex::build_with_argument_groups].
+    pub fn build_with_argument_groups(
+        &self,
+        engine: &TexEngine,
+    ) -> Result<(TexMobject, Vec<Vec<usize>>), TexMobjectError> {
+        self.inner.build_with_argument_groups(engine)
     }
 }
 
@@ -1869,6 +1978,7 @@ impl<'a> OldTex<'a> {
         let joined = pieces.join(self.arg_separator);
         let tex = Tex {
             source: &joined,
+            arguments: None,
             preamble: self.preamble,
             mode: if self.math_mode {
                 Mode::Math(MathStyle::Display)
@@ -2557,6 +2667,82 @@ mod tests {
                 .layout,
             math.build(&engine).unwrap().typeset.layout,
         );
+    }
+
+    #[test]
+    fn modern_tex_arguments_select_in_context_without_reordering_children() {
+        let engine = engine();
+        // The Shadows scene splits an infix fraction across positional
+        // arguments. The second x must address a different glyph.
+        let parts = ["  P(", "x", ")", "=", "{x", r"\over", "y}  "];
+        let colors = [("x", BLUE)];
+        let request = Tex::from_parts(&parts).t2c(&colors);
+        let (built, groups) = request.build_with_argument_groups(&engine).unwrap();
+        assert_eq!(
+            dump_family(&built.vmob),
+            dump_family(&request.build(&engine).unwrap().vmob)
+        );
+        let flat = Tex::new(r"P( x ) = {x \over y}")
+            .t2c(&colors)
+            .build(&engine)
+            .unwrap();
+        assert_eq!(
+            built.typeset.to_bytes().unwrap(),
+            flat.typeset.to_bytes().unwrap()
+        );
+        assert_eq!(dump_family(&built.vmob), dump_family(&flat.vmob));
+        assert_eq!(groups.len(), parts.len());
+        assert_eq!(groups[1], built.occurrences("x")[0]);
+        assert_eq!(groups[4], built.occurrences("x")[1]);
+        assert_eq!(groups[5], built.occurrences(r"\over")[0]);
+        assert!(matches!(
+            built.typeset.subs[groups[5][0]].prim,
+            Prim::Rule(_)
+        ));
+        let mut selected: Vec<_> = groups.into_iter().flatten().collect();
+        selected.sort_unstable();
+        assert_eq!(selected, (0..built.len()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn modern_textext_arguments_preserve_byte_offsets_empty_parts_and_mode() {
+        let engine = engine();
+        let parts = ["", "  café", "", "$x$", r"\\", "café  ", ""];
+        let (built, groups) = TexText::from_parts(&parts)
+            .line_align(LineAlign::Right)
+            .build_with_argument_groups(&engine)
+            .unwrap();
+        let source = r"café  $x$ \\ café";
+        assert_eq!(built.typeset.source, source);
+        assert_eq!(
+            dump_family(&built.vmob),
+            dump_family(
+                &TexText::new(source)
+                    .line_align(LineAlign::Right)
+                    .build(&engine)
+                    .unwrap()
+                    .vmob
+            )
+        );
+        assert_eq!(groups[1], built.occurrences("café")[0]);
+        assert_eq!(groups[5], built.occurrences("café")[1]);
+        assert_eq!(groups[3], built.occurrences("x")[0]);
+        for index in [0, 2, 4, 6] {
+            assert!(groups[index].is_empty());
+        }
+        for parts in [&[][..], &[" ", ""][..]] {
+            let (built, groups) = Tex::from_parts(parts)
+                .build_with_argument_groups(&engine)
+                .unwrap();
+            assert_eq!(built.typeset.source, r"\\");
+            assert!(built.is_empty());
+            assert_eq!(groups, vec![Vec::<usize>::new(); parts.len()]);
+        }
+        let long = "x".repeat(fmn_tex::TEX_PREAMBLE_SOURCE_MAX_BYTES);
+        assert!(matches!(
+            Tex::from_parts(&[&long, "x"]).build(&engine),
+            Err(TexMobjectError::InvalidParameter { name: "source", .. })
+        ));
     }
 
     #[test]
