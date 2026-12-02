@@ -438,6 +438,119 @@ transform.finish()
 assert not source.is_changing()
 assert source.locked_data_keys == set()
 
+
+def _check_transform_late_record_writes():
+    # These are real exported NumPy views, attached only after begin-time
+    # matching locks were installed. They deliberately bypass revisions.
+    points = np.array([[0., 0., 0.], [1., 0., 0.], [2., 0., 0.]])
+    source = Mobject().set_points(points).set_shading(0., 0., 0.)
+    source.data["rgba"] = [1., 0., 0., 1.]
+    target = source.copy()
+    animation = Transform(source, target, rate_func=linear_rate)
+    animation.begin()
+    assert animation.target_copy is target
+    assert "point" in source.locked_data_keys
+    view = target.data
+    revision = target.revision()
+    view["point"] += np.array([4., 2., 0.])
+    view["rgba"][1] = [0., 0., 1., .5]
+    assert target.revision() == revision
+    target.set_shading(1., .5, .25)
+    animation.interpolate(.5)
+    np.testing.assert_allclose(source.get_points(), points + [2., 1., 0.], atol=1e-6)
+    np.testing.assert_allclose(source.data["rgba"],
+                               [[1., 0., 0., 1.], [.5, 0., .5, .75], [1., 0., 0., 1.]], atol=1e-6)
+    np.testing.assert_allclose(source.get_shading(), [.5, .25, .125], atol=1e-6)
+    animation.finish()
+    np.testing.assert_array_equal(source.data, target.data)
+    assert source._fmn_automatic_matching_locks is None
+
+    # A begin-time constant field can cease to be constant at a nonfirst row.
+    source = Mobject().set_points(points)
+    source.data["rgba"] = [1., 0., 0., 1.]
+    target = source.copy()
+    target.data["rgba"] = [0., 0., 1., 1.]
+    animation = Transform(source, target, rate_func=linear_rate)
+    animation.begin()
+    assert "rgba" in source.const_data_keys
+    target.data["rgba"][1] = [0., 1., 0., .5]
+    animation.interpolate(.5)
+    np.testing.assert_allclose(source.data["rgba"],
+                               [[.5, 0., .5, 1.], [.5, .5, 0., .75], [.5, 0., .5, 1.]], atol=1e-6)
+    animation.finish()
+    np.testing.assert_array_equal(source.data, target.data)
+
+    # Point-free roots carry real default records rather than fictitious points.
+    source = Mobject()
+    source._style_data()["rgba"] = [1., 0., 0., .25]
+    target = source.copy()
+    animation = Transform(source, target, rate_func=linear_rate)
+    animation.begin()
+    target._style_data()["rgba"] = [0., 0., 1., .75]
+    animation.interpolate(.5)
+    np.testing.assert_allclose(source._style_data()["rgba"], [[.5, 0., .5, .5]], atol=1e-6)
+    assert source.get_num_points() == 0
+    animation.finish()
+    np.testing.assert_array_equal(source._style_data(), target._style_data())
+
+    # Manual locks have the same meaning whether installed before begin or
+    # when replacing a Transform's automatic lock set after begin.
+    for lock_before in (False, True):
+        source = Mobject().set_points(points).set_shading(0., 0., 0.)
+        target = source.copy()
+        if lock_before:
+            target.shift(np.array([4., 0., 0.])).set_shading(1., .5, .25)
+            source.lock_data(["point"])
+            source.lock_uniforms(["shading"])
+        animation = Transform(source, target, rate_func=linear_rate)
+        animation.begin()
+        if not lock_before:
+            source.lock_data(["point"])
+            source.lock_uniforms(["shading"])
+            target.shift(np.array([4., 0., 0.])).set_shading(1., .5, .25)
+        animation.interpolate(.5)
+        np.testing.assert_array_equal(source.get_points(), points)
+        np.testing.assert_array_equal(source.get_shading(), [0., 0., 0.])
+        animation.finish()
+        assert source._fmn_automatic_matching_locks is None
+
+
+    # A copied active source retains optimization ownership, not manual locks.
+    source = Mobject().set_points(points)
+    first = Transform(source, source.copy(), rate_func=linear_rate)
+    first.begin()
+    copied = source.copy()
+    second = Transform(copied, copied.copy().shift(np.array([4., 0., 0.])),
+                       rate_func=linear_rate)
+    second.begin()
+    second.interpolate(.5)
+    np.testing.assert_allclose(copied.get_points(), points + [2., 0., 0.], atol=1e-6)
+    first.interpolate(.5)
+    np.testing.assert_array_equal(source.get_points(), points)
+    second.finish()
+    first.finish()
+
+    # SceneState restores lock sets and Python attributes independently.
+    # Restored automatic locks must still observe a later target-view edit.
+    scene = Scene()
+    source = Mobject().set_points(points)
+    target = source.copy()
+    scene.add(source, target)
+    animation = Transform(source, target, rate_func=linear_rate)
+    animation.begin()
+    checkpoint = _style_runtime.SceneState(scene)
+    target.data["point"] += np.array([8., 0., 0.])
+    animation.interpolate(.5)
+    checkpoint.restore_scene(scene)
+    target.data["point"] += np.array([4., 0., 0.])
+    animation.interpolate(.5)
+    np.testing.assert_allclose(source.get_points(), points + [2., 0., 0.], atol=1e-6)
+    animation.finish()
+
+
+
+_check_transform_late_record_writes()
+
 arc_source = Mobject().set_points([[1.0, 0.0, 0.0]])
 arc_target = Mobject().set_points([[-1.0, 0.0, 0.0]])
 arc_source.set_color("#000000")

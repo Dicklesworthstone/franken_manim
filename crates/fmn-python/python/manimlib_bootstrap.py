@@ -2982,6 +2982,9 @@ class Mobject(_BridgeMobject):
         if self.has_updaters():
             return self
         self.locked_uniform_keys = set(keys)
+        automatic = getattr(self, "_fmn_automatic_matching_locks", None)
+        if automatic is not None:
+            self._fmn_automatic_matching_locks = (automatic[0], (), automatic[2])
         return self
 
     def get_shading(self):
@@ -3179,6 +3182,9 @@ class Mobject(_BridgeMobject):
         if self.has_updaters():
             return self
         self.locked_data_keys = set(keys)
+        automatic = getattr(self, "_fmn_automatic_matching_locks", None)
+        if automatic is not None:
+            self._fmn_automatic_matching_locks = ((), automatic[1], automatic[2])
         return self
 
     def lock_matching_data(self, mobject1, mobject2):
@@ -3220,6 +3226,7 @@ class Mobject(_BridgeMobject):
             mob.locked_data_keys = set()
             mob.const_data_keys = set()
             mob.locked_uniform_keys = set()
+            mob._fmn_automatic_matching_locks = None
         return self
 
     def looks_identical(self, mobject):

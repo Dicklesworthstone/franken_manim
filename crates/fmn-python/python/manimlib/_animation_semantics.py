@@ -320,6 +320,19 @@ def install(native, subsystems=True):
             # their position, and authored paths must not see a fabricated row.
             data = self._style_data()
             start_data, end_data = mobject1._style_data(), mobject2._style_data()
+        matching_locks = getattr(self, "_fmn_automatic_matching_locks", None)
+        if matching_locks is not None:
+            # NumPy writes need not advance a native revision. Reuse the
+            # views above to prove that skipping a Transform-owned field is
+            # still safe, including when both endpoints or the source change.
+            # Public lock_data() disowns its automatic keys before installing
+            # manual locks. Immutable ownership survives copying and SceneState.
+            locked_data.difference_update(
+                key for key in matching_locks[0]
+                if key in locked_data
+                and (not np.array_equal(start_data[key], end_data[key])
+                     or not np.array_equal(data[key], start_data[key]))
+            )
         data_keys = [
             key for key in data.dtype.names
             if key not in locked_data and (not point_free or key not in pointlike)
@@ -331,6 +344,14 @@ def install(native, subsystems=True):
         for key in data_keys:
             start = start_data[key]
             end = end_data[key]
+            if (key in constant_data and matching_locks is not None
+                    and key in matching_locks[2]
+                    and (len(start) == 0 or len(end) == 0
+                         or not np.all(start == start[0])
+                         or not np.all(end == end[0]))):
+                # A later write to any row invalidates the begin-time
+                # first-row broadcast, even if that first row is unchanged.
+                constant_data.discard(key)
             if key in constant_data:
                 start = start[0]
                 end = end[0]
@@ -342,6 +363,16 @@ def install(native, subsystems=True):
                 value = interpolate_value(start, end, alpha)
             data[key][:] = value
         locked_uniforms = getattr(self, "locked_uniform_keys", ())
+        if matching_locks is not None:
+            locked_uniforms.difference_update(
+                key for key in matching_locks[1]
+                if key in locked_uniforms
+                and (key not in self.uniforms
+                     or key not in mobject1.uniforms
+                     or key not in mobject2.uniforms
+                     or not np.array_equal(mobject1.uniforms[key], mobject2.uniforms[key])
+                     or not np.array_equal(self.uniforms[key], mobject1.uniforms[key]))
+            )
         for key in tuple(self.uniforms):
             if key in locked_uniforms:
                 continue
@@ -756,15 +787,36 @@ def install(native, subsystems=True):
         # arrays must not lock the animated center and dimensions.
         # Helper copies and explicit targets can change initially equal data
         # during update_mobjects even when the displayed source has no updater.
-        # Only static endpoint families are safe for automatic matching locks.
+        # Updater-free families may initially elide matching fields, but live
+        # NumPy views or unrelated scene callbacks can change them later.
+        # Keep automatic ownership separate so interpolation can invalidate
+        # those proofs without clearing explicit user locks.
         if (not any(mobject.has_updaters() for mobject in (
                 self.mobject, self.starting_mobject, self.target_mobject, self.target_copy,
             )) and not uses_python_path(self)
                 and not isinstance(self.mobject, g["CameraFrame"])):
+            explicit_locks = []
+            for member in self.mobject.get_family():
+                prior = getattr(member, "_fmn_automatic_matching_locks", None) or ((), (), ())
+                explicit_locks.append((
+                    member, set(getattr(member, "locked_data_keys", ())).difference(prior[0]),
+                    set(getattr(member, "locked_uniform_keys", ())).difference(prior[1]),
+                ))
             self.mobject.lock_matching_data(
                 self.starting_mobject,
                 self.target_copy,
             )
+            for member, explicit_data, explicit_uniforms in explicit_locks:
+                data_locks = member.locked_data_keys
+                uniform_locks = member.locked_uniform_keys
+                automatic_data = data_locks - explicit_data
+                automatic_uniforms = uniform_locks - explicit_uniforms
+                data_locks.update(explicit_data)
+                uniform_locks.update(explicit_uniforms)
+                member._fmn_automatic_matching_locks = (
+                    tuple(sorted(automatic_data)), tuple(sorted(automatic_uniforms)),
+                    tuple(sorted(member.const_data_keys)),
+                )
 
     def animation_align_starting_mobject(self):
         # A plain Animation interpolates nothing pointwise from its start.

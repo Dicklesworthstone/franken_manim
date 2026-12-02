@@ -211,6 +211,20 @@ def excursion(start, end, alpha):
     return (1 - alpha) * start + alpha * end + np.array([0, 12 * alpha * (1 - alpha), 0])
 
 
+def install_production_matching_locks(native):
+    bootstrap = SOURCE.parent.parent / "manimlib_bootstrap.py"
+    tree = ast.parse(bootstrap.read_text())
+    owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Mobject")
+    methods = [node for node in owner.body if isinstance(node, ast.FunctionDef)
+               and node.name in ("lock_data", "lock_uniforms", "lock_matching_data", "unlock_data")]
+    helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+               and node.name in ("_arrays_match", "_array_is_constant")]
+    scope = {"_np": np, "_listify": lambda value: value}
+    exec(compile(ast.Module(body=helpers + methods, type_ignores=[]), str(bootstrap), "exec"), scope)  # ubs:ignore[py.security.eval-exec-usage,py.eval-exec] -- only named helper/method ASTs from this repository's checked-in bootstrap fixture.
+    for method in methods:
+        setattr(native.Mobject, method.name, scope[method.name])
+
+
 class TransformPathProtocolTests(unittest.TestCase):
     def test_omitted_path_and_rate_keep_their_installed_bindings(self):
         native = fixture()
@@ -267,17 +281,7 @@ class TransformPathProtocolTests(unittest.TestCase):
         np.testing.assert_array_equal(source._style_data()["rgba"], [[.5, 0., .5, .5]])
 
     def test_production_matching_locks_compare_point_free_style_defaults(self):
-        bootstrap = SOURCE.parent.parent / "manimlib_bootstrap.py"
-        tree = ast.parse(bootstrap.read_text())
-        owner = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "Mobject")
-        methods = [node for node in owner.body if isinstance(node, ast.FunctionDef)
-                   and node.name in ("lock_data", "lock_uniforms", "lock_matching_data")]
-        helpers = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                   and node.name in ("_arrays_match", "_array_is_constant")]
-        scope = {"_np": np, "_listify": lambda value: value}
-        exec(compile(ast.Module(body=helpers + methods, type_ignores=[]), str(bootstrap), "exec"), scope)  # ubs:ignore[py.security.eval-exec-usage,py.eval-exec] -- only named helper/method ASTs from this repository's checked-in bootstrap fixture.
-        for method in methods:
-            setattr(self.n.Mobject, method.name, scope[method.name])
+        install_production_matching_locks(self.n)
         source, target = self.source, self.target
         for mob in (source, target):
             mob.data = mob.data[:0].copy()
@@ -290,6 +294,149 @@ class TransformPathProtocolTests(unittest.TestCase):
         np.testing.assert_array_equal(source._style_data()["rgba"], [[.5, 0., .5, .5]])
         animation.finish()
         np.testing.assert_array_equal(source._style_data()["rgba"], [[0., 0., 1., .75]])
+
+    def test_matching_locks_refresh_after_late_target_view_writes(self):
+        install_production_matching_locks(self.n)
+        source = self.n.Mobject()
+        source.data["rgba"] = [1., 0., 0., 1.]
+        target = source.copy()
+        animation = self.n.Transform(source, target)
+        animation.begin()
+        self.assertIs(animation.target_copy, target)
+        self.assertIn("point", source.locked_data_keys)
+        view = target.data
+        view["point"] = [4., 2., 0.]
+        view["rgba"] = [0., 0., 1., .5]
+        target.uniforms["opacity"] = .25
+        animation.interpolate(.5)
+        np.testing.assert_array_equal(source.data["point"], [[2., 1., 0.]])
+        np.testing.assert_array_equal(source.data["rgba"], [[.5, 0., .5, .75]])
+        self.assertEqual(source.uniforms["opacity"], .625)
+        animation.finish()
+        np.testing.assert_array_equal(source.data, target.data)
+        self.assertEqual(source.uniforms["opacity"], .25)
+        self.assertIsNone(source._fmn_automatic_matching_locks)
+
+    def test_matching_locks_refresh_source_and_equal_endpoint_writes(self):
+        install_production_matching_locks(self.n)
+        for change_endpoints in (False, True):
+            with self.subTest(change_endpoints=change_endpoints):
+                source = self.n.Mobject()
+                target = source.copy()
+                animation = self.n.Transform(source, target)
+                animation.begin()
+                if change_endpoints:
+                    for endpoint in (animation.starting_mobject, target):
+                        endpoint.data["point"] = [6., 0., 0.]
+                    expected = [[6., 0., 0.]]
+                else:
+                    source.data["point"] = [6., 0., 0.]
+                    expected = [[0., 0., 0.]]
+                animation.interpolate(.5)
+                np.testing.assert_array_equal(source.data["point"], expected)
+                animation.finish()
+
+    def test_matching_locks_refresh_point_free_defaults(self):
+        install_production_matching_locks(self.n)
+        source = self.n.Mobject()
+        source.data = source.data[:0].copy()
+        source._style_data()["rgba"] = [1., 0., 0., .25]
+        target = source.copy()
+        animation = self.n.Transform(source, target)
+        animation.begin()
+        self.assertIn("rgba", source.locked_data_keys)
+        target._style_data()["rgba"] = [0., 0., 1., .75]
+        animation.interpolate(.5)
+        np.testing.assert_array_equal(source._style_data()["rgba"], [[.5, 0., .5, .5]])
+        self.assertEqual(len(source.data), 0)
+        animation.finish()
+        np.testing.assert_array_equal(source._style_data()["rgba"], [[0., 0., 1., .75]])
+
+    def test_constant_columns_refresh_after_nonfirst_row_changes(self):
+        install_production_matching_locks(self.n)
+        source = self.n.Mobject()
+        source.data = np.repeat(source.data, 3)
+        target = source.copy()
+        target.data["rgba"] = [0., 0., 1., 1.]
+        animation = self.n.Transform(source, target)
+        animation.begin()
+        self.assertIn("rgba", source.const_data_keys)
+        target.data["rgba"][1] = [1., 0., 0., .5]
+        animation.interpolate(.5)
+        np.testing.assert_array_equal(source.data["rgba"],
+                                      [[0., 0., .5, .5], [.5, 0., 0., .25], [0., 0., .5, .5]])
+        animation.finish()
+        np.testing.assert_array_equal(source.data, target.data)
+
+    def test_matching_locks_preserve_explicit_locks_before_and_after_begin(self):
+        install_production_matching_locks(self.n)
+        for lock_before in (False, True):
+            with self.subTest(lock_before=lock_before):
+                source = self.n.Mobject()
+                target = source.copy()
+                target.data["point"] = [4., 0., 0.] if lock_before else [0., 0., 0.]
+                target.uniforms["opacity"] = .25 if lock_before else 1.
+                animation = self.n.Transform(source, target)
+                if lock_before:
+                    source.lock_data(["point"])
+                    source.lock_uniforms(["opacity"])
+                animation.begin()
+                if not lock_before:
+                    source.lock_data(["point"])
+                    source.lock_uniforms(["opacity"])
+                    target.data["point"] = [4., 0., 0.]
+                    target.uniforms["opacity"] = .25
+                target.data["rgba"] = [1., 0., 0., 1.]
+                animation.interpolate(.5)
+                np.testing.assert_array_equal(source.data["point"], [[0., 0., 0.]])
+                np.testing.assert_array_equal(source.data["rgba"], [[.5, 0., 0., .5]])
+                self.assertEqual(source.uniforms["opacity"], 1.)
+                animation.finish()
+                self.assertIsNone(source._fmn_automatic_matching_locks)
+
+    def test_copied_automatic_locks_do_not_become_manual_locks(self):
+        install_production_matching_locks(self.n)
+        source = self.n.Mobject()
+        first = self.n.Transform(source, source.copy())
+        first.begin()
+        copied = source.copy()
+        target = copied.copy()
+        target.data["point"] = [4., 0., 0.]
+        second = self.n.Transform(copied, target)
+        second.begin()
+        second.interpolate(.5)
+        np.testing.assert_array_equal(copied.data["point"], [[2., 0., 0.]])
+        first.interpolate(.5)
+        np.testing.assert_array_equal(source.data["point"], [[0., 0., 0.]])
+        second.finish()
+        first.finish()
+
+    def test_matching_locks_survive_scene_state_projection(self):
+        install_production_matching_locks(self.n)
+        path = SOURCE.parent.parent / "fmn_python/scene_attributes.py"
+        spec = importlib.util.spec_from_file_location("matching_lock_scene_attributes", path)
+        attributes = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(attributes)
+        source = self.n.Mobject()
+        target = source.copy()
+        animation = self.n.Transform(source, target)
+        animation.begin()
+        snapshot = attributes.capture([source], np)
+        names = ("locked_data_keys", "const_data_keys", "locked_uniform_keys")
+        locks = {name: set(getattr(source, name)) for name in names}
+        source.unlock_data()
+        # SceneState restores the lock projections independently before
+        # restoring arbitrary attributes with this production adapter.
+        for name, values in locks.items():
+            setattr(source, name, set(values))
+        attributes.restore([source], attributes.prepare_restore(snapshot, np, [source]))
+        target.data["point"] = [6., 0., 0.]
+        target.uniforms["opacity"] = .25
+        animation.interpolate(.5)
+        np.testing.assert_array_equal(source.data["point"], [[3., 0., 0.]])
+        self.assertEqual(source.uniforms["opacity"], .625)
+        animation.finish()
+
 
     def test_analytic_midpoint_and_nonpoint_fields(self):
         self.target.data["rgba"] = 1
