@@ -45,7 +45,10 @@ class ScalarStyleRetentionTests(unittest.TestCase):
         self.assertEqual(disk.radius, 2.)
         self.assertEqual(tuple(sphere.resolution), (5, 7))
         self.assertEqual(sphere.radius, 3.)
-        self.assertAlmostEqual(np.linalg.norm(disk.get_points(), axis=1).max(), 2., places=5)
+        disk_points = disk.get_points()
+        # u=0 is the disk center, including any shift from scaling a sampled grid.
+        self.assertAlmostEqual(np.linalg.norm(disk_points - disk_points[0], axis=1).max(),
+                               2., places=5)
         np.testing.assert_allclose(np.linalg.norm(sphere.get_points(), axis=1), 3., rtol=1e-5)
         for mob, expected in [(disk, (.11, 0, .33)), (sphere, (.8, .2, .6)),
                               (cube, (.3, .75, 0))]:

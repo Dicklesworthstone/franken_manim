@@ -95,6 +95,7 @@ _STEPS = (
     ("paired_output", "install_paired_output"),
     ("native_playback", "install_native_playback"),
     ("legacy_mobjects", "install_legacy_mobject_config"),
+    ("legacy_animations", "install_legacy_animation_config"),
     # Last, so it observes the completed runtime; a no-op unless FMN_SEGMENT_CENSUS is set.
     ("segment_census", "install_segment_census"),
 )

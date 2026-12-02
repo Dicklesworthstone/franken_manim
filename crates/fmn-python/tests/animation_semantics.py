@@ -35,6 +35,45 @@ from manimlib import (
 )
 
 
+def _check_historical_animation_configuration():
+    class Slide(Animation):
+        CONFIG = {"run_time": 2 / 30, "rate_func": linear, "distance": 1,
+                  "track": {"axis": [1, 0, 0], "marks": []}}
+
+        def interpolate_mobject(self, alpha):
+            self.mobject.match_points(self.starting_mobject)
+            self.mobject.shift(alpha * self.distance * np.array(self.track["axis"]))
+
+    class LongSlide(Slide):
+        CONFIG = {"distance": 2, "track": {"color": "yellow"}}
+
+        def __init__(self, *args, **kwargs):
+            self.track = {"prepared": True}
+            super().__init__(*args, **kwargs)
+
+    square = Square()
+    move = LongSlide(square, track={"label": "coin"})
+    assert move.mobject is square and move.rate_func is linear
+    assert move.run_time == 2 / 30 and move.distance == 2
+    assert move.track == {"axis": [1, 0, 0], "marks": [], "color": "yellow",
+                          "prepared": True, "label": "coin"}
+    move.track["marks"].append(1)
+    other = LongSlide(Square(), 1.5, distance=3)
+    assert other.run_time == 1.5 and other.distance == 3
+    assert other.track["marks"] == [] and Slide.CONFIG["track"]["marks"] == []
+    try:
+        LongSlide(square, 1., run_time=2.)
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("duplicate positional and named run_time was accepted")
+    Scene().play(move)
+    np.testing.assert_allclose(square.get_center(), [2., 0., 0.], atol=1e-6)
+
+
+_check_historical_animation_configuration()
+
+
 class AnimationProbe(Animation):
     def __init__(self, mobject, **kwargs):
         self.calls = []
