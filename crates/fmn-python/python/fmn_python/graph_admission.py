@@ -29,6 +29,18 @@ def _numbers(value, name, maximum, minimum=0):
     return values
 
 
+def _curve_domain(values, options, axis):
+    """ManimGL's scalar bounds override the corresponding tuple components."""
+    low = axis + "_min"
+    high = axis + "_max"
+    if not any(key in options for key in (low, high, "step_size")):
+        return values
+    terms = [options.pop(low, values[0]), options.pop(high, values[1])]
+    if len(values) == 3 or "step_size" in options:
+        terms.append(options.pop("step_size", values[2] if len(values) == 3 else 1.0))
+    return _numbers(terms, axis + "_range", 3, 2)
+
+
 def _controls(values, implicit):
     # Native admission remains responsible for the aggregate sample, contour
     # depth and work budgets. In particular, finite non-positive curve steps
@@ -88,6 +100,15 @@ def install_graph_admission(native):
             for parameter in signature.parameters.values():
                 if parameter.kind == inspect.Parameter.VAR_KEYWORD and parameter.name in bound.arguments:
                     _controls(bound.arguments[parameter.name], implicit)
+            # A historical dt is the gap on either side of a discontinuity.
+            # Resolve it before defaults bind so explicit epsilon still wins.
+            extras = bound.arguments.get("kwargs", {})
+            if not implicit and "dt" in extras:
+                dt = extras.pop("dt")
+                if cls is g["ParametricCurve"]:
+                    bound.arguments.setdefault("epsilon", dt)
+                else:
+                    extras.setdefault("epsilon", dt)
             bound.apply_defaults()
             values = bound.arguments
             style = dict(values["kwargs"])
@@ -110,7 +131,7 @@ def install_graph_admission(native):
                 if not callable(function):
                     raise TypeError("t_func must be callable")
                 self.t_func = function
-                self.t_range = values["t_range"]
+                self.t_range = _curve_domain(values["t_range"], style, "t")
                 self.epsilon = float(values["epsilon"])
                 self.discontinuities = tuple(float(v) for v in values["discontinuities"])
                 self.use_smoothing = bool(values["use_smoothing"])
@@ -119,7 +140,7 @@ def install_graph_admission(native):
                 if not callable(function):
                     raise TypeError("function must be callable")
                 self.function = function
-                self.x_range = values["x_range"]
+                self.x_range = _curve_domain(values["x_range"], style, "x")
                 self.t_range = self.x_range
                 self.epsilon = float(style.pop("epsilon", 1e-8))
                 self.discontinuities = tuple(float(v) for v in style.pop("discontinuities", ()))

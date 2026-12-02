@@ -380,17 +380,24 @@ def install_implicit_regeneration(native):
     g["_FMN_IMPLICIT_REGENERATION_INSTALLED"] = True
 
 
-def _graph_range(values, density):
+def _graph_range(values, density, options):
     """Validate only the sampling request; native ParametricCurve samples it."""
     values = tuple(itertools.islice(iter(values), 4))
     if len(values) not in (2, 3):
         raise ValueError("graph x_range requires two or three values")
-    start, stop = (_finite(value, "graph range endpoint") for value in values[:2])
+    scalar_bounds = "x_min" in options or "x_max" in options
+    start = _finite(options.pop("x_min", values[0]), "graph range endpoint")
+    stop = _finite(options.pop("x_max", values[1]), "graph range endpoint")
     step = _finite(values[2] if len(values) == 3 else 1., "graph range step")
     density = _finite(density, "graph sampling density")
-    if start >= stop or step <= 0 or density <= 0:
+    # Historical drawing updaters often start with [0, 0]. Atlas samples
+    # that interval as a single point until the author advances its endpoint.
+    if start > stop or (start == stop and not scalar_bounds) or step <= 0 or density <= 0:
         raise ValueError("graph range must increase with positive step and sampling density")
     spacing = step / density
+    if "step_size" in options:
+        # This is actual parameter spacing, after chart tick subdivision.
+        spacing = options["step_size"] = _finite(options["step_size"], "graph step_size")
     if not math.isfinite(spacing) or spacing <= 0:
         raise ValueError("graph sample spacing must be positive and finite")
     count = (stop - start) / spacing
@@ -462,9 +469,9 @@ def _install_graph_queries(native):
             raise TypeError("graph bind must be bool")
         # Avoid NumPy's ambiguous truth test in the original x_range-or-default
         # expression, and stop invalid/huge requests before authored effects.
-        domain = _graph_range(self.x_range if x_range is None else x_range,
-                              self.num_sampled_graph_points_per_tick)
         options = dict(kwargs)
+        domain = _graph_range(self.x_range if x_range is None else x_range,
+                              self.num_sampled_graph_points_per_tick, options)
         if "discontinuities" in options:
             values = options["discontinuities"]
             options["discontinuities"] = tuple(_discontinuities(

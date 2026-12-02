@@ -49,6 +49,42 @@ def _raw_implicit(function, *, x_range=(-1, 1), y_range=(-1, 1), min_depth=1, ma
 
 
 class GraphAdmissionTests(unittest.TestCase):
+    def test_historical_curve_domains_sample_the_same_native_geometry(self):
+        calls = []
+        def vector(t):
+            calls.append(t)
+            return [t, t*t, 0]
+        old = m.ParametricCurve(vector, t_range=(-2, 9), t_min=.25, t_max=1.25,
+                                step_size=.125, dt=.01, discontinuities=[.75])
+        old_calls = list(calls)
+        calls.clear()
+        new = m.ParametricCurve(vector, t_range=(.25, 1.25, .125),
+                                epsilon=.01, discontinuities=[.75])
+        self.assertEqual(calls, old_calls)
+        self.assertEqual(old.t_range, new.t_range)
+        np.testing.assert_array_equal(old.get_points(), new.get_points())
+        old = m.FunctionGraph(lambda x: x*x, x_min=1, x_max=2, step_size=.25)
+        new = m.FunctionGraph(lambda x: x*x, x_range=(1, 2, .25))
+        np.testing.assert_array_equal(old.get_points(), new.get_points())
+
+    def test_historical_partial_graph_starts_at_a_point_and_stops_at_its_bound(self):
+        chart = m.Axes(x_range=(-2, 2), y_range=(-1, 2))
+        visited = []
+        def wave(x):
+            visited.append(x)
+            return x*x
+        start = chart.get_graph(wave, x_min=0, x_max=0, step_size=.125)
+        np.testing.assert_allclose(start.get_start(), chart.c2p(0, 0), atol=1e-6)
+        self.assertEqual(set(visited), {0})
+        visited.clear()
+        partial = chart.get_graph(wave, x_min=0, x_max=1, step_size=.125)
+        np.testing.assert_allclose(visited, np.arange(9) / 8, atol=1e-8)
+        np.testing.assert_allclose(partial.get_end(), chart.c2p(1, 1), atol=1e-6)
+        visited.clear()
+        with self.assertRaisesRegex(ValueError, "budget"):
+            chart.get_graph(wave, x_min=0, x_max=1, step_size=1e-9)
+        self.assertFalse(visited)
+
     def test_all_three_samplers_stop_at_first_callback_error(self):
         for cls, options in _REQUESTS:
             for stop in (1, 2, 5):
