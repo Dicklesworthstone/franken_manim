@@ -189,6 +189,65 @@ fn static_scene_has_one_replayable_still_without_advancing_scene_time() {
     assert!(!bundle.stage_at(0).unwrap().roots().is_empty());
 }
 
+#[test]
+fn explicit_zero_frame_segments_export_without_inventing_a_terminal_sample() {
+    struct ZeroFrames {
+        play: bool,
+    }
+    impl SceneConstruct for ZeroFrames {
+        fn construct(&mut self, stage: &mut Stage<'_>) -> fmn::Result<()> {
+            let circle = stage.add(Circle::new())?;
+            if self.play {
+                stage.play(
+                    circle
+                        .animate()
+                        .set_anim_args(AnimateArgs {
+                            run_time_frames: Some(0),
+                            ..AnimateArgs::default()
+                        })?
+                        .shift(RIGHT)?,
+                )?;
+            } else {
+                stage.wait_frames(0)?;
+            }
+            Ok(())
+        }
+    }
+
+    for play in [false, true] {
+        for storage in [
+            BundleStorage::Recorded,
+            BundleStorage::Compact(Default::default()),
+        ] {
+            let fs = Arc::new(VirtualFs::new());
+            let mut opts = options();
+            opts.storage = storage;
+            let config = opts.config.clone();
+            let receipt =
+                export_bundle_with_fs(&mut ZeroFrames { play }, "/zero.fmtl", opts, fs.clone())
+                    .unwrap();
+            assert_eq!(receipt.scene.time.frames(), 0);
+            assert_eq!(receipt.scene.play_count, 1);
+            assert_eq!(receipt.frame_count, 0);
+            let bytes = fs.read(Path::new("/zero.fmtl")).unwrap();
+            let bundle = TimelineBundle::from_bytes(&bytes).unwrap();
+            assert_eq!(bundle.frame_count(), 0);
+            assert!(bundle.stage_at(0).is_err());
+
+            let mut output = render_options("/zero.y4m", &config, 1);
+            output.format = RenderFormat::Y4m;
+            let replay = render_bundle_with_fs(&bytes, output.clone(), fs.clone()).unwrap_err();
+            assert!(
+                replay.to_string().contains("no frames to render"),
+                "{replay}"
+            );
+            let direct = render_with_fs(&mut ZeroFrames { play }, output, fs.clone()).unwrap_err();
+            assert!(direct.to_string().contains("empty"), "{direct}");
+            assert!(!fs.exists(Path::new("/zero.y4m")));
+        }
+    }
+}
+
 struct FailingScene;
 
 impl SceneConstruct for FailingScene {

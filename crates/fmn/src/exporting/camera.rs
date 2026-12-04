@@ -40,6 +40,7 @@ fn recording_error(error: RecordingError) -> BundleExportError {
 /// policy; its FPS must match the effective Scene FPS in `options`. The program
 /// animates pose, field of view and light via the rig's existing trackers. A
 /// static scene produces one terminal still without running updaters again.
+/// An explicit zero-frame play or wait instead preserves an empty recording.
 /// FMTL/1 minor 1 records the resulting cameras, not the process-local rig.
 /// Replay through `rendering::render_bundle` or the standalone CLI needs neither
 /// this factory nor the original scene program. It never reruns their code.
@@ -126,7 +127,7 @@ where
             "picture-only export refuses audio; use exporting::soundtrack or the audio-capable render path",
         ));
     }
-    if sink.recorder.frame_count() == 0 {
+    if sink.recorder.frame_count() == 0 && !scene.has_frame_duration_requests() {
         let camera = sink.sample(scene.stage())?;
         // The recorder retains a typed terminal-capture refusal through finish.
         let _ = sink

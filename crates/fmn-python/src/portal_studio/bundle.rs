@@ -589,7 +589,11 @@ fn finish_bundle(
             "soundtrack export cannot retime explicit show captures; use play/wait or a terminal still",
         ));
     }
-    if bundle.is_empty() {
+    // An authored exact zero-frame play/wait is an empty timeline, not a
+    // static scene awaiting its first capture. Preserve that distinction on
+    // export just as the ordinary movie renderer does; replay must not gain a
+    // frame that the source scene never emitted.
+    if bundle.is_empty() && !live.has_frame_duration_requests() {
         if bundle.camera_track {
             bundle
                 .recorder
@@ -875,6 +879,12 @@ mod tests {
     }
 
     #[pyfunction]
+    fn _test_bundle_counts(bytes: Vec<u8>) -> PyResult<(u32, usize)> {
+        let bundle = fmn_scene::TimelineBundle::from_bytes(&bytes).map_err(native_error)?;
+        Ok((bundle.frame_count(), bundle.segment_count()))
+    }
+
+    #[pyfunction]
     fn _test_bundle_frames(
         bytes: Vec<u8>,
         indices: Vec<u32>,
@@ -1077,6 +1087,12 @@ mod tests {
     #[test]
     fn native_python_scene_bundle_export() {
         crate::with_python_test_module("Python scene bundle export", |py, module, globals| {
+            globals
+                .set_item(
+                    "_test_bundle_counts",
+                    wrap_pyfunction!(_test_bundle_counts, module).unwrap(),
+                )
+                .unwrap();
             globals
                 .set_item(
                     "_test_bundle_frames",

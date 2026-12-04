@@ -3060,6 +3060,7 @@ fn native_exact_frame_duration_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scena
     options.config.determinism.seed = ctx.seed;
     options.config.render.threads = fmn_config::config::ThreadPolicy::Fixed(4);
     options.typeset_cache = false;
+    let config = options.config.clone();
     let report = fmn::render_with_fs(&mut ExactFrames, options, fs.clone())
         .map_err(|error| fail(format!("exact-frame render: {error}")))?;
     let bytes = fs
@@ -3092,17 +3093,90 @@ fn native_exact_frame_duration_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scena
             "the exact-frame animations produced no visible motion",
         ));
     }
+
+    // Empty frame-native requests are authored timelines, not static scenes.
+    // Neither the moving-camera renderer nor code-free export may pad them.
+    struct ZeroFrames;
+    impl fmn::SceneConstruct for ZeroFrames {
+        fn construct(&mut self, stage: &mut fmn::Stage<'_>) -> fmn::Result<()> {
+            stage.add(fmn_library::Circle::new())?;
+            stage.wait_frames(0)?;
+            Ok(())
+        }
+    }
+    let mut zero_options =
+        fmn::RenderOptions::with_format("/exact-zero.y4m", fmn::RenderFormat::Y4m)
+            .map_err(|error| fail(format!("zero-frame options: {error}")))?;
+    zero_options.config = config.clone();
+    zero_options.typeset_cache = false;
+    let camera = zero_options
+        .camera_config()
+        .map_err(|error| fail(format!("zero-frame camera: {error}")))?;
+    let zero_result = fmn::rendering::render_camera_with_fs(
+        |scene, camera| Ok((ZeroFrames, fmn_scene::CameraRig::new(scene, camera)?)),
+        zero_options.clone(),
+        fs.clone(),
+    );
+    if !matches!(zero_result, Err(ref error) if error.to_string().contains("empty"))
+        || fs.exists(std::path::Path::new("/exact-zero.y4m"))
+    {
+        return Err(fail("zero-frame camera movie gained an implicit frame"));
+    }
+    let mut empty_routes = 1;
+    for storage in [
+        fmn::BundleStorage::Recorded,
+        fmn::BundleStorage::Compact(Default::default()),
+    ] {
+        let mut export = fmn::BundleExportOptions::new()
+            .map_err(|error| fail(format!("zero-frame bundle options: {error}")))?;
+        export.config = config.clone();
+        export.storage = storage;
+        let artifacts = [
+            fmn::export_bundle_bytes(&mut ZeroFrames, export.clone()),
+            fmn::export_camera_bundle_bytes(
+                |scene, camera| Ok((ZeroFrames, fmn_scene::CameraRig::new(scene, camera)?)),
+                camera.clone(),
+                export,
+            ),
+        ];
+        for artifact in artifacts {
+            let artifact =
+                artifact.map_err(|error| fail(format!("zero-frame bundle export: {error}")))?;
+            let bundle = fmn_scene::TimelineBundle::from_bytes(&artifact.bundle.bytes)
+                .map_err(|error| fail(format!("zero-frame bundle decode: {error}")))?;
+            if artifact.scene.time.frames() != 0
+                || artifact.scene.play_count != 1
+                || artifact.bundle.frame_count != 0
+                || bundle.frame_count() != 0
+            {
+                return Err(fail("zero-frame bundle export invented a timeline sample"));
+            }
+            let replay = fmn::rendering::render_bundle_with_fs(
+                &artifact.bundle.bytes,
+                zero_options.clone(),
+                fs.clone(),
+            );
+            if !matches!(replay, Err(ref error) if error.to_string().contains("no frames to render"))
+                || fs.exists(std::path::Path::new("/exact-zero.y4m"))
+            {
+                return Err(fail("zero-frame bundle replay published a movie"));
+            }
+            empty_routes += 1;
+        }
+    }
     ctx.event(
         LogEvent::new("e2e.render_matrix.native_exact_frames")
             .field("segments", report.scene.play_count)
             .field("decoded_frames", decoded.frames.len() as u64)
-            .field("emitted_frames", pipeline.emitted),
+            .field("emitted_frames", pipeline.emitted)
+            .field("empty_routes", empty_routes),
     );
     Ok(RunOutcome::ok()
         .with_artifact("exact-frames.y4m", bytes)
         .with_counter("exact_frame_segments", report.scene.play_count)
         .with_counter("exact_frame_decoded_frames", decoded.frames.len() as u64)
-        .with_counter("exact_frame_emitted_frames", pipeline.emitted))
+        .with_counter("exact_frame_emitted_frames", pipeline.emitted)
+        .with_counter("exact_frame_empty_routes", empty_routes))
 }
 
 /// A complete shape replacement crosses the native authoring facade, runs
@@ -21210,6 +21284,7 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             counter_eq("exact_frame_segments", 20),
             counter_eq("exact_frame_decoded_frames", 864),
             counter_eq("exact_frame_emitted_frames", 864),
+            counter_eq("exact_frame_empty_routes", 5),
         ],
         vec![LogExpect::span_present(
             "e2e.render_matrix.native_exact_frames",
@@ -21217,6 +21292,7 @@ pub fn catalog() -> Vec<ScenarioSpec> {
                 FieldPred::u64_eq("segments", 20),
                 FieldPred::u64_eq("decoded_frames", 864),
                 FieldPred::u64_eq("emitted_frames", 864),
+                FieldPred::u64_eq("empty_routes", 5),
             ],
         )],
     ));

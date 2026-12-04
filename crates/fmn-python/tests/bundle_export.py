@@ -109,6 +109,40 @@ with tempfile.TemporaryDirectory(prefix="fmn-python-fmtl-") as temporary:
     static = export_bundle(Static, root / "static.fmtl", resolution=(96, 54), fps=30)
     assert static.frame_count == static.segment_count == 1
 
+    # Exact frame requests retain their authored empty timeline on every
+    # portable recording route. A static scene with no duration request still
+    # exports its terminal still.
+    for storage in ("recorded", "compact"):
+        for camera in (False, True):
+            for audio in (False, True):
+                for operation in ("wait", "play", "static"):
+                    scene = m.Scene()
+                    path = root / f"zero-{storage}-{camera}-{audio}-{operation}.fmtl"
+                    with BundleExportSession(scene, path, resolution=(96, 54), fps=24,
+                                             storage=storage, camera=camera, audio=audio) as session:
+                        square = m.Square(fill_opacity=1, stroke_width=0)
+                        scene.add(square)
+                        if operation == "play":
+                            scene.play(square.animate.shift(m.RIGHT), run_time_frames=0)
+                        elif operation == "wait":
+                            scene.wait_frames(0)
+                    receipt = session.result
+                    expected = 0 if operation in ("wait", "play") else 1
+                    assert receipt.frame_count == expected, (storage, camera, audio, operation)
+                    assert scene.get_frame_count() == 0, "terminal still advanced the scene clock"
+                    assert receipt.soundtrack is None, "a no-cue export gained audio"
+                    data = path.read_bytes()
+                    assert receipt.bytes == len(data)
+                    assert receipt.digest == hashlib.sha256(data).hexdigest()
+                    assert _test_bundle_counts(data) == (expected, receipt.segment_count)
+                    if not camera and expected == 0:
+                        try:
+                            _test_bundle_frames(data, [0], 96, 54, 1)
+                        except (ValueError, RuntimeError):
+                            pass
+                        else:
+                            raise AssertionError("empty bundle exposed a synthetic first frame")
+
     class Ends(m.Scene):
         def construct(self):
             self.add(m.Square())

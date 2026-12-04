@@ -14,6 +14,8 @@
 //! and background. Neither visual format serializes callbacks or audio. The explicit
 //! [`soundtrack`] APIs add mixed PCM with caller-provided asset capabilities.
 //! Picture-only entry points refuse sound rather than silently stripping it.
+//! Static scenes receive one terminal still; an explicitly requested zero-frame
+//! play or wait preserves an empty recording, which movie playback refuses.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -262,7 +264,7 @@ fn export_bundle_bytes_inner<P: SceneConstruct + ?Sized>(
             "picture-only export refuses audio; use exporting::soundtrack or the audio-capable render path",
         ));
     }
-    if recorder.frame_count() == 0 {
+    if recorder.frame_count() == 0 && !completed.scene().has_frame_duration_requests() {
         // A terminal still has no lifecycle event and does not rerun updaters.
         // The typed failure is retained by the recorder and returned by finish.
         let _ = recorder.capture_terminal_still(completed.scene().stage());

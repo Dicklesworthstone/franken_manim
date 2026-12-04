@@ -180,6 +180,91 @@ fn nondefault_static_camera_yields_one_still_without_clock_or_extra_updaters() {
 }
 
 #[test]
+fn explicit_zero_frame_camera_segments_stay_empty_in_render_and_bundle_export() {
+    struct ZeroFrames {
+        rig: CameraRig,
+        target: CameraConfig,
+        play: bool,
+    }
+    impl SceneConstruct for ZeroFrames {
+        fn construct(&mut self, stage: &mut Stage<'_>) -> fmn::Result<()> {
+            stage.add(Cube::new(1.0))?;
+            if self.play {
+                let animation = self.rig.animate_to(stage.scene_mut(), &self.target)?;
+                stage.play_prepared_with(
+                    vec![Box::new(animation)],
+                    PlayOverrides {
+                        run_time_frames: Some(0),
+                        ..PlayOverrides::default()
+                    },
+                )?;
+            } else {
+                stage.wait_frames(0)?;
+            }
+            Ok(())
+        }
+    }
+    fn zero_factory(
+        play: bool,
+    ) -> impl FnOnce(&mut Scene, &CameraConfig) -> fmn::Result<(ZeroFrames, CameraRig)> {
+        move |scene, base| {
+            let rig = CameraRig::new(scene, base)?;
+            let mut target = base.clone();
+            target.frame.set_center([0.5, 0.0, 0.0])?;
+            Ok((ZeroFrames { rig, target, play }, rig))
+        }
+    }
+
+    for play in [false, true] {
+        for threads in [1, 4] {
+            let fs = Arc::new(VirtualFs::new());
+            let mut movie = output("/zero.y4m", threads);
+            movie.format = RenderFormat::Y4m;
+            let error = render_camera_with_fs(zero_factory(play), movie, fs.clone()).unwrap_err();
+            assert!(error.to_string().contains("empty"), "{error}");
+            assert!(!fs.exists(Path::new("/zero.y4m")));
+
+            // An explicitly selected PNG still captures the completed pose.
+            let mut still = output("/zero.png", threads);
+            still.format = RenderFormat::Png;
+            let report = render_camera_with_fs(zero_factory(play), still, fs.clone()).unwrap();
+            assert_eq!(report.scene.time.frames(), 0);
+            assert_eq!(report.scene.play_count, 1);
+            assert_eq!(report.artifact.frame_count, 1);
+            assert!(fs.exists(Path::new("/zero.png")));
+        }
+        for storage in [
+            BundleStorage::Recorded,
+            BundleStorage::Compact(Default::default()),
+        ] {
+            let fs = Arc::new(VirtualFs::new());
+            let mut opts = options();
+            opts.storage = storage;
+            let receipt = export_camera_bundle_with_fs(
+                zero_factory(play),
+                "/zero.fmtl",
+                camera(),
+                opts,
+                fs.clone(),
+            )
+            .unwrap();
+            assert_eq!(receipt.scene.time.frames(), 0);
+            assert_eq!(receipt.scene.play_count, 1);
+            assert_eq!(receipt.frame_count, 0);
+            let bytes = fs.read(Path::new("/zero.fmtl")).unwrap();
+            let bundle = TimelineBundle::from_bytes(&bytes).unwrap();
+            assert_eq!(bundle.frame_count(), 0);
+            assert!(bundle.has_camera_track());
+            assert!(bundle.stage_at_with_camera(0, (48, 32)).is_err());
+            let error =
+                render_bundle_with_fs(&bytes, output("/replay", 1), fs.clone()).unwrap_err();
+            assert!(error.to_string().contains("no frames to render"), "{error}");
+            assert!(!fs.exists(Path::new("/replay")));
+        }
+    }
+}
+
+#[test]
 fn preflight_errors_do_not_invoke_factory_and_foreign_rigs_do_not_run_program() {
     for choice in 0..5 {
         let mut opts = options();

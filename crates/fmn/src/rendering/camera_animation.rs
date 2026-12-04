@@ -26,6 +26,8 @@ use crate::{ProgramAdapter, SceneConstruct};
 /// Pure plays and waits use the ordinary bounded render teams: each worker
 /// samples camera trackers and geometry from the same native frame program.
 /// Camera updaters and other stateful effects retain owner-thread evaluation.
+/// Explicit zero-frame segments never gain a movie frame; selecting PNG still
+/// captures their completed state, just as for ordinary native rendering.
 ///
 /// A successful report is an artifact receipt, not a certified input closure.
 /// Factory callbacks and external inputs still require closure attestation.
@@ -98,7 +100,9 @@ where
         return Err(RenderError::Scene(error));
     }
     let scene_report = run.map_err(|error| RenderError::Scene(error.into()))?;
-    if sink.inner.next_sequence == 0 {
+    if sink.inner.next_sequence == 0
+        && (sink.inner.format == RenderFormat::Png || !scene.has_frame_duration_requests())
+    {
         sink.render_stage(scene.stage())?;
     }
     let finished = sink.inner.finish(Some(&scene))?;
