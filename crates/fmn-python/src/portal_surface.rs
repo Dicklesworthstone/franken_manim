@@ -82,18 +82,25 @@ fn _set_surface_face_order(
             .get(mob)
             .ok_or_else(|| StaleHandleError::new_err("surface is stale"))?;
         if ordinals.is_none()
-            && entry.buffer.surface_face_order_for(entry.render_primitive()).is_none()
+            && entry
+                .buffer
+                .surface_face_order_for(entry.render_primitive())
+                .is_none()
         {
             return Ok(());
         }
         let count = entry
             .render_primitive()
             .surface_face_count(entry.buffer.len())
-            .ok_or_else(|| PyValueError::new_err("surface topology changed during face ordering"))?;
+            .ok_or_else(|| {
+                PyValueError::new_err("surface topology changed during face ordering")
+            })?;
         let order: Vec<u32> = if let Some(encoded) = ordinals {
             let (words, tail) = encoded.as_bytes().as_chunks::<4>();
             if !tail.is_empty() || words.len() != count {
-                return Err(PyValueError::new_err("face order must cover the current surface"));
+                return Err(PyValueError::new_err(
+                    "face order must cover the current surface",
+                ));
             }
             words.iter().copied().map(u32::from_le_bytes).collect()
         } else {
@@ -109,7 +116,9 @@ fn _set_surface_face_order(
     match result {
         // A public init hook can compute its index table before construction
         // has given the shell a nursery. There is no retained order to clear.
-        Err(error) if ordinals.is_none() && error.is_instance_of::<StaleHandleError>(target.py()) => {
+        Err(error)
+            if ordinals.is_none() && error.is_instance_of::<StaleHandleError>(target.py()) =>
+        {
             Ok(())
         }
         result => result,

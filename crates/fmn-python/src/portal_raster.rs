@@ -96,7 +96,35 @@ struct RegisteredImageInput {
 // unrelated pixels. Long-lived reports/checkpoints contain metadata only.
 static IMAGE_INPUTS: OnceLock<Mutex<Vec<RegisteredImageInput>>> = OnceLock::new();
 static NEXT_IMAGE_INPUT_ID: AtomicU64 = AtomicU64::new(1);
-static CERTIFIED_IMAGE_SESSIONS: AtomicUsize = AtomicUsize::new(0);
+static CERTIFIED_CAPTURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Native acquisition can bypass the Python RenderSession effect recorder.
+/// Keep host capabilities disabled until every certified capture releases its
+/// ownership, including soundtrack-only output and failed finalization.
+pub(crate) struct CertificationGuard {
+    certified: bool,
+}
+
+impl CertificationGuard {
+    pub(crate) fn new(certified: bool) -> Self {
+        if certified {
+            CERTIFIED_CAPTURES.fetch_add(1, Ordering::AcqRel);
+        }
+        Self { certified }
+    }
+}
+
+impl Drop for CertificationGuard {
+    fn drop(&mut self) {
+        if self.certified {
+            CERTIFIED_CAPTURES.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+pub(crate) fn certification_active() -> bool {
+    CERTIFIED_CAPTURES.load(Ordering::Acquire) != 0
+}
 
 fn registered_inputs() -> PyResult<std::sync::MutexGuard<'static, Vec<RegisteredImageInput>>> {
     let mut inputs = IMAGE_INPUTS
@@ -310,9 +338,7 @@ fn inherit_inputs(image: &ImageResource, sources: &[&ImageResource]) -> PyResult
                     .iter()
                     .any(|known: &PortalImageInput| known.same_input(input))
                 {
-                    if CERTIFIED_IMAGE_SESSIONS.load(Ordering::Acquire) != 0
-                        && inputs.len() >= MAX_IMAGE_INPUTS
-                    {
+                    if certification_active() && inputs.len() >= MAX_IMAGE_INPUTS {
                         return Err(PyValueError::new_err(
                             "raster transition exceeds the 4096-input provenance budget",
                         ));
@@ -336,18 +362,17 @@ pub(crate) struct ImageInputs {
     known: HashSet<(u64, Digest)>,
     pub(crate) inputs: Vec<PortalImageInput>,
     certified: bool,
+    _certification: CertificationGuard,
 }
 
 impl ImageInputs {
     pub(crate) fn new(certified: bool) -> Self {
-        if certified {
-            CERTIFIED_IMAGE_SESSIONS.fetch_add(1, Ordering::AcqRel);
-        }
         Self {
             seen: Vec::new(),
             known: HashSet::new(),
             inputs: Vec::new(),
             certified,
+            _certification: CertificationGuard::new(certified),
         }
     }
 
@@ -395,14 +420,6 @@ impl ImageInputs {
             .iter()
             .filter_map(|input| input.invocation().cloned())
             .collect()
-    }
-}
-
-impl Drop for ImageInputs {
-    fn drop(&mut self) {
-        if self.certified {
-            CERTIFIED_IMAGE_SESSIONS.fetch_sub(1, Ordering::AcqRel);
-        }
     }
 }
 
@@ -516,7 +533,7 @@ impl RasterImage {
                 "ffmpeg_bin must be a nonempty executable path",
             ));
         }
-        let certified = CERTIFIED_IMAGE_SESSIONS.load(Ordering::Acquire) != 0
+        let certified = certification_active()
             || py
                 .import("fmn_python.effect_audit")?
                 .getattr("certification_active")?

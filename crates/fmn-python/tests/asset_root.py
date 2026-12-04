@@ -8,16 +8,19 @@ through ``get_full_vector_image_path``, Scene.add_sound through
 """
 from __future__ import annotations
 
+import gc
 import importlib
 import struct
 import tempfile
 import unittest
 import wave
+import weakref
 import zlib
 from pathlib import Path
 
 import numpy as np
 import manimlib as m
+from fmn_python import asset_resolver, effect_audit
 
 
 PIXELS = np.array([
@@ -128,6 +131,159 @@ class AssetRootTests(unittest.TestCase):
                 scene.add_sound("absent")
                 scene.wait(.25)
         self.assertFalse(destination.exists())
+
+    def test_host_resolver_urls_reach_native_assets_frames_and_audio(self):
+        image_url = "https://example.invalid/swatch.png"
+        svg_url = "https://example.invalid/glyph.svg"
+        sound_url = "https://example.invalid/tick.wav"
+        assets = {
+            image_url: self.root / "raster_images" / "swatch.png",
+            svg_url: self.root / "vector_images" / "glyph.svg",
+            sound_url: self.root / "sounds" / "tick.wav",
+        }
+        calls = []
+        def resolve(url):
+            calls.append(url)
+            return assets[url]
+        with asset_resolver(resolve):
+            image = m.ImageMobject(image_url, height=2)
+            self.assertTrue(np.array_equal(image.get_pixel_array(), PIXELS))
+            self.assertEqual(Path(image.image_path), assets[image_url])
+            glyph = m.SVGMobject(svg_url)
+            self.assertAlmostEqual(glyph.get_width() / glyph.get_height(), 2.0, places=6)
+            frames = []
+            for ordinal, source in enumerate((str(assets[image_url]), image_url)):
+                frame = self.root / f"host-resolved-{ordinal}.png"
+                scene = m.Scene()
+                with scene.render_session(frame, format="png", resolution=(96, 64), fps=8, threads=1):
+                    scene.add(m.ImageMobject(source, height=8))
+                frames.append(frame.read_bytes())
+            self.assertEqual(frames[0], frames[1], "URL resolution changed native image rendering")
+            sound = self.root / "host-resolved.wav"
+            scene = m.Scene()
+            with scene.render_session(sound, format="wav", resolution=(96, 64), fps=8, threads=1):
+                scene.add_sound(sound_url)
+                scene.wait(.25)
+            with wave.open(str(sound), "rb") as stream:
+                self.assertTrue(any(stream.readframes(stream.getnframes())))
+        self.assertEqual(calls, [image_url, svg_url, image_url, sound_url])
+
+    def test_host_resolver_refuses_during_a_real_python_certified_capture(self):
+        calls = []
+        recorder = effect_audit.begin()
+        try:
+            with asset_resolver(lambda url: calls.append(url) or self.root / "raster_images" / "swatch.png"):
+                with self.assertRaisesRegex(m._CapabilityError, "certified rendering"):
+                    m.ImageMobject("https://example.invalid/swatch.png")
+        finally:
+            recorder.stop()
+        self.assertEqual(calls, [])
+
+    def test_direct_certified_png_and_wav_block_resolvers_until_abort(self):
+        self.assertFalse(m._native_certification_active())
+        for format in ("png", "wav"):
+            with self.subTest(format=format):
+                calls = []
+                scene = m.Scene()
+                destination = self.root / f"direct-certified.{format}"
+                scene._begin_native_output(str(destination), format, 96, 64, 8, 1, 0, True)
+                try:
+                    self.assertFalse(effect_audit.certification_active())
+                    self.assertTrue(m._native_certification_active())
+                    with asset_resolver(lambda url: calls.append(url) or self.root / "raster_images" / "swatch.png"):
+                        with self.assertRaisesRegex(m._CapabilityError, "certified rendering"):
+                            m.ImageMobject("https://example.invalid/swatch.png")
+                    self.assertEqual(calls, [])
+                finally:
+                    scene._abort_render()
+                self.assertFalse(m._native_certification_active())
+                self.assertFalse(destination.exists())
+
+    def test_certified_acquisition_protects_writer_descriptors_and_releases_on_failure(self):
+        find_file = importlib.import_module("manimlib.utils.file_ops").find_file
+        for format in ("png", "wav"):
+            with self.subTest(format=format):
+                scene = m.Scene()
+                writer = scene.file_writer
+                calls, observed = [], []
+                class WriterProxy:
+                    def __getattr__(self, name):
+                        if name == "audio_dither_seed":
+                            observed.append(m._native_certification_active())
+                            return find_file("https://example.invalid/dither-input")
+                        return getattr(writer, name)
+                scene.file_writer = WriterProxy()
+                destination = self.root / f"descriptor-refusal.{format}"
+                try:
+                    with asset_resolver(lambda url: calls.append(url) or self.root / "raster_images" / "swatch.png"):
+                        with self.assertRaisesRegex(m._CapabilityError, "certified rendering"):
+                            scene._begin_native_output(str(destination), format, 96, 64, 8, 1, 0, True)
+                    self.assertEqual(observed, [True])
+                    self.assertEqual(calls, [])
+                    self.assertFalse(m._native_certification_active())
+                    self.assertFalse(destination.exists())
+                finally:
+                    scene.file_writer = writer
+                    scene._abort_render()
+
+    def test_direct_certified_native_ownership_ends_when_the_scene_drops(self):
+        for format in ("png", "wav"):
+            with self.subTest(format=format):
+                scene = m.Scene()
+                owner = weakref.ref(scene)
+                destination = self.root / f"dropped-certified.{format}"
+                scene._begin_native_output(str(destination), format, 96, 64, 8, 1, 0, True)
+                self.assertTrue(m._native_certification_active())
+                try:
+                    del scene
+                    gc.collect()
+                    self.assertIsNone(owner(), "a dropped Scene retained its native output owner")
+                    self.assertFalse(m._native_certification_active())
+                    self.assertFalse(destination.exists())
+                finally:
+                    remaining = owner()
+                    if remaining is not None:
+                        remaining._abort_render()
+
+    def test_overlapping_native_captures_keep_the_remaining_owner_protected(self):
+        image, sound = m.Scene(), m.Scene()
+        try:
+            image._begin_native_output(str(self.root / "overlap.png"), "png", 96, 64, 8, 1, 0, True)
+            sound._begin_native_output(str(self.root / "overlap.wav"), "wav", 96, 64, 8, 1, 0, True)
+            self.assertTrue(m._native_certification_active())
+            image._abort_render()
+            self.assertTrue(m._native_certification_active())
+            calls = []
+            with asset_resolver(lambda url: calls.append(url) or self.root / "raster_images" / "swatch.png"):
+                with self.assertRaisesRegex(m._CapabilityError, "certified rendering"):
+                    m.ImageMobject("https://example.invalid/swatch.png")
+            self.assertEqual(calls, [])
+        finally:
+            image._abort_render()
+            sound._abort_render()
+        self.assertFalse(m._native_certification_active())
+
+    def test_failed_native_wav_finish_releases_certification_ownership(self):
+        scene = m.Scene()
+        try:
+            scene._begin_native_output(str(self.root / "no-cues.wav"), "wav", 96, 64, 8, 1, 0, True)
+            self.assertTrue(m._native_certification_active())
+            with self.assertRaisesRegex(RuntimeError, "WAV output requires at least one Scene.add_sound cue"):
+                scene._finish_render()
+            self.assertFalse(m._native_certification_active())
+        finally:
+            scene._abort_render()
+
+    def test_direct_certified_svg_refuses_before_acquiring_an_output(self):
+        scene = m.Scene()
+        destination = self.root / "certified.svg"
+        try:
+            with self.assertRaisesRegex(m._CapabilityError, "certified"):
+                scene._begin_native_output(str(destination), "svg", 96, 64, 8, 1, 0, True)
+            self.assertFalse(m._native_certification_active())
+            self.assertFalse(destination.exists())
+        finally:
+            scene._abort_render()
 
 
 suite = unittest.defaultTestLoader.loadTestsFromTestCase(AssetRootTests)

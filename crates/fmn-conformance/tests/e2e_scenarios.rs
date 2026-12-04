@@ -24152,7 +24152,7 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             ScenarioClass::LifecycleDrill,
             Surface::PythonInProcess,
             Invocation::new(python_asset_root_run),
-            vec![Assertion::ExitCode(0), counter_eq("asset_root_checks", 3)],
+            vec![Assertion::ExitCode(0), counter_eq("asset_root_checks", 11)],
             vec![LogExpect::span_present(
                 "e2e.python.asset_root",
                 vec![FieldPred::u64_eq("checks", 3)],

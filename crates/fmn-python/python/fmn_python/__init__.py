@@ -89,6 +89,10 @@ def _ensure_exclusive_manimlib_namespace():
 
 
 def __getattr__(name):
+    if name == "asset_resolver":
+        from .asset_resolution import asset_resolver
+
+        return asset_resolver
     if name in {"VideoClipResult", "VideoConcatResult", "concatenate_video"}:
         from . import video_composition
 

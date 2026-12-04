@@ -22028,12 +22028,16 @@ def _install_reference_utils():
         return _ColorValue(_colorsys.hls_to_rgb(hue, luminance, saturation))
 
     def find_file(file_name, directories=None, extensions=None):
-        # Reference utils/file_ops.py:26, minus the URL download: network
-        # access belongs to the host's AssetFetcher (D-02).
-        if _re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", str(file_name)):
-            raise _CapabilityError(
-                f"find_file cannot download {file_name!r}; network assets "
-                "enter through the host-provided AssetFetcher"
+        # Reference utils/file_ops.py:26. URL acquisition belongs to an
+        # explicitly scoped host resolver; the engine never downloads (D-02).
+        url = str(file_name)
+        if _re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*://", url):
+            from fmn_python.asset_resolution import resolve_asset_url
+
+            return resolve_asset_url(
+                url,
+                native_certification_active=globals().get("_native_certification_active"),
+                error_type=_CapabilityError,
             )
         if _os.path.exists(file_name):
             return _pathlib.Path(file_name)

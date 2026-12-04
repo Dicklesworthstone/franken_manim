@@ -306,6 +306,7 @@ enum PortalRenderSession {
         threads: usize,
         timeline: OutputTimeline,
         audio: Box<portal_audio::PortalAudio>,
+        _certification: portal_raster::CertificationGuard,
     },
 }
 
@@ -325,6 +326,11 @@ impl PortalRenderSession {
     ) -> PyResult<(Self, RuntimeConfig)> {
         match format {
             PortalOutputFormat::Svg => {
+                if reproducible {
+                    return Err(CapabilityError::new_err(
+                        "certified rendering excludes SVG output; use PNG or PNG sequences",
+                    ));
+                }
                 let (session, runtime) =
                     portal_svg::SvgSession::new(destination, width, height, fps, threads)?;
                 Ok((Self::Vector(Box::new(session)), runtime))
@@ -366,6 +372,7 @@ impl PortalRenderSession {
                         threads,
                         timeline: OutputTimeline::default(),
                         audio,
+                        _certification: portal_raster::CertificationGuard::new(reproducible),
                     },
                     RuntimeConfig::from_config(&config),
                 ))
@@ -446,6 +453,7 @@ impl PortalRenderSession {
                 threads,
                 timeline,
                 mut audio,
+                _certification,
             } => {
                 let mix = audio.mix(scene, threads, &timeline)?.ok_or_else(|| {
                     PyRuntimeError::new_err("WAV output requires at least one Scene.add_sound cue")
@@ -9100,6 +9108,12 @@ fn synchronize_portal_camera(scene: &Bound<'_, PyScene>) -> PyResult<()> {
     Ok(())
 }
 
+/// Include direct native output acquisitions that have no Python effect recorder.
+#[pyfunction]
+fn _native_certification_active() -> bool {
+    portal_raster::certification_active()
+}
+
 fn begin_portal_render(slf: &Bound<'_, PyScene>, request: PortalRenderRequest) -> PyResult<()> {
     let PortalRenderRequest {
         destination,
@@ -9111,6 +9125,9 @@ fn begin_portal_render(slf: &Bound<'_, PyScene>, request: PortalRenderRequest) -
         format,
         reproducible,
     } = request;
+    // Configuration descriptors may execute Python before a session owns its
+    // guard. Cover acquisition too, including failures and direct native calls.
+    let _acquisition = portal_raster::CertificationGuard::new(reproducible);
     if destination.is_empty() {
         return Err(PyValueError::new_err(
             "render destination must not be empty",
@@ -14375,6 +14392,7 @@ fn populate_manimlib(py: Python<'_>, module: &Bound<'_, PyModule>) -> PyResult<(
     module.add_function(wrap_pyfunction!(_resolved_directories, module)?)?;
     module.add_function(wrap_pyfunction!(_resolved_camera, module)?)?;
     module.add_function(wrap_pyfunction!(_resolved_portal_config, module)?)?;
+    module.add_function(wrap_pyfunction!(_native_certification_active, module)?)?;
     module.add_function(wrap_pyfunction!(_parse_yaml_subset, module)?)?;
     module.add_function(wrap_pyfunction!(_portal_cli_color, module)?)?;
     module.add_function(wrap_pyfunction!(
