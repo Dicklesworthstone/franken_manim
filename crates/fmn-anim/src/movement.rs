@@ -761,11 +761,19 @@ impl MoveAlongPath {
         self
     }
 
-    // Only the explicit absolute-pose mode has a closed continuation. A live
-    // path's incremental arithmetic and source edits must retain serial replay.
+    // Captured geometry admits independent frames. A live path instead keeps
+    // its handle in a durable serial continuation, so restored playback sees
+    // subsequent source edits and preserves its incremental arithmetic.
     pub(crate) fn captured_path(&self) -> Option<&PathObservation> {
         match &self.path {
             MotionPath::Captured(path) if self.error.is_none() => Some(path),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn live_path(&self) -> Option<Mob> {
+        match self.path {
+            MotionPath::Live(path) if self.error.is_none() => Some(path),
             _ => None,
         }
     }

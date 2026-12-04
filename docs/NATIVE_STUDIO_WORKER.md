@@ -384,6 +384,22 @@ these carriers. Earlier supported documents remain readable, and their carrier
 payload layouts are unchanged. Restoring a continuation does not rerun `begin()`
 or allocate new stage mobjects.
 
+Live `MoveAlongPath::new(moving, path)` also supports durable serial recovery,
+including inside eager `AnimationGroup` and `LaggedStart` compositions. Its
+`FMPC` minor-8 carrier binds the original live path handle and generation; the
+saved scene retains the moving family's current incremental pose. Restoring
+does not rerun `begin()` or freeze the path into an immutable curve. Later
+geometry changes and concurrent path animations remain visible, and a removed
+or malformed path still refuses its next sample before time or capture advances.
+The path-query cache is rebuilt on demand after restoration.
+
+This continuation remains serial and unclassified for independent frame work.
+It does not admit callback rates, path or scene updaters, or live record views.
+An active `Succession` containing live path motion keeps its existing cold
+reconstruction fallback because incremental motion has no rewindable family
+history. Captured absolute-pose path motion retains its original carrier and
+version, as do all previously supported continuation documents.
+
 The saved cursor can sit on the last nominal capture with `finish()` and
 cleanup still pending. Restoration performs that epilogue exactly once when
 playback advances. Identity validation binds the native declaration and

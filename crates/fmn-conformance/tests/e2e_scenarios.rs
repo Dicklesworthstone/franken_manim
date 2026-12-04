@@ -23028,19 +23028,34 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             Assertion::FileInventory(vec![
                 "native_motion_checkpoint.bin".into(),
                 "native_motion_continued.png".into(),
+                "native_live_motion_checkpoint.bin".into(),
+                "native_live_motion_continued.png".into(),
             ]),
             counter_eq("studio_motion_checkpoint_restores", 6),
             counter_eq("studio_motion_checkpoint_frames", 50),
+            counter_eq("studio_live_motion_checkpoint_restores", 6),
+            counter_eq("studio_live_motion_checkpoint_frames", 50),
         ],
-        vec![LogExpect::span_present(
-            "e2e.studio.motion_checkpoint",
-            vec![
-                FieldPred::u64_eq("checkpoint_restores", 6),
-                FieldPred::u64_eq("matching_frames", 50),
-                FieldPred::str_eq("threads", "1,4"),
-                FieldPred::u64_eq("prefix_replays", 0),
-            ],
-        )],
+        vec![
+            LogExpect::span_present(
+                "e2e.studio.motion_checkpoint",
+                vec![
+                    FieldPred::u64_eq("checkpoint_restores", 6),
+                    FieldPred::u64_eq("matching_frames", 50),
+                    FieldPred::str_eq("threads", "1,4"),
+                    FieldPred::u64_eq("prefix_replays", 0),
+                ],
+            ),
+            LogExpect::span_present(
+                "e2e.studio.live_motion_checkpoint",
+                vec![
+                    FieldPred::u64_eq("checkpoint_restores", 6),
+                    FieldPred::u64_eq("matching_frames", 50),
+                    FieldPred::str_eq("threads", "1,4"),
+                    FieldPred::u64_eq("prefix_replays", 0),
+                ],
+            ),
+        ],
     ));
     specs.push(spec(
         "lifecycle.studio_exact_rate_checkpoint.v1",

@@ -2,13 +2,13 @@
 #![forbid(unsafe_code)]
 
 use fmn_anim::{
-    AnimError, Animation, MoveAlongPath, RateFunc, RationalFrameClock, play_segment,
-    play_segment_with_boundary,
+    AnimError, Animation, MoveAlongPath, RateFunc, RationalFrameClock, advance_play,
+    finish_open_play, open_play, play_segment, play_segment_with_boundary,
 };
 use fmn_core::rng::RngRoot;
 use fmn_mobject::path_sampling::PathSampler;
 use fmn_mobject::record::{RecordBuffer, RecordSchema};
-use fmn_mobject::{Mob, Mobject, Placement, Stage, StageError};
+use fmn_mobject::{Mob, Mobject, Placement, Snapshot, Stage, StageError};
 
 const POINTS: [[f64; 3]; 7] = [
     [-3.0, -0.5, 0.0],
@@ -668,5 +668,205 @@ fn compound_path_motion_spends_time_only_on_drawn_contours() {
             assert_eq!(clock.now().frames(), 8);
             assert_eq!(stage.get_points(moving).unwrap(), vec![[4.0, 0.0, 0.0]]);
         }
+    }
+}
+
+#[test]
+fn live_path_continuation_preserves_incremental_motion_after_path_edits() {
+    let mut direct = Stage::new();
+    let path = direct.add(Mobject::from_points(&POINTS));
+    let moving = direct.add(Mobject::from_points(&[
+        [0.100_000_000_003, -0.7, 0.0],
+        [1.300_000_000_007, 0.9, 0.25],
+    ]));
+    direct.add_to_scene(moving).unwrap();
+    let path_handle = direct.snapshot_handle(path).unwrap();
+    let moving_handle = direct.snapshot_handle(moving).unwrap();
+    let mut animation = MoveAlongPath::new(moving, path);
+    animation.state_mut().config.run_time_frames = Some(11);
+    animation.state_mut().config.rate_func = RateFunc::linear();
+    let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(animation)];
+    let rng = RngRoot::from_seed(0x11_7e);
+    let mut clock = RationalFrameClock::new(24).unwrap();
+    clock.advance_frames(7).unwrap();
+    direct.set_time_from_clock(clock.now().to_f64());
+    let mut open = open_play(&mut direct, &clock, &mut animations).unwrap();
+    advance_play(
+        &mut direct,
+        &mut clock,
+        &rng,
+        &mut animations,
+        &mut open,
+        4,
+        &mut |_| {},
+    )
+    .unwrap();
+    let snapshot = direct.snapshot().to_bytes().unwrap();
+    let checkpoint =
+        fmn_anim::continuation::capture(&direct, &clock, &animations, &open, 4 * 1024 * 1024)
+            .unwrap()
+            .expect("live native path motion has a durable serial continuation");
+    assert_eq!(direct.snapshot().to_bytes().unwrap(), snapshot);
+    let mut restored = Stage::new();
+    let decoded = Snapshot::from_bytes(&snapshot, &restored).unwrap();
+    restored.restore(&decoded.snapshot);
+    restored.set_time_from_clock(clock.now().to_f64());
+    let (mut resumed, mut resumed_open) =
+        fmn_anim::continuation::restore(&restored, &clock, &checkpoint).unwrap();
+    let mut resumed_clock = clock;
+    assert_eq!(restored.snapshot().to_bytes().unwrap(), snapshot);
+    assert_eq!(resumed_open.report().purity, open.report().purity);
+    assert!(!resumed_open.report().purity.is_pure());
+    assert!(resumed[0].freeze_interpolation().is_none());
+    let restored_path = restored
+        .resolve_snapshot_handle(path_handle.0, path_handle.1)
+        .unwrap();
+    let restored_moving = restored
+        .resolve_snapshot_handle(moving_handle.0, moving_handle.1)
+        .unwrap();
+    for frame in 4..11 {
+        let shift = [0.031_000_000_007 * f64::from(frame), -0.07, 0.02];
+        direct.shift(path, shift);
+        restored.shift(restored_path, shift);
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        advance_play(
+            &mut direct,
+            &mut clock,
+            &rng,
+            &mut animations,
+            &mut open,
+            i64::from(frame + 1),
+            &mut |packet| expected.push(packet.materialize_stage().snapshot().to_bytes().unwrap()),
+        )
+        .unwrap();
+        advance_play(
+            &mut restored,
+            &mut resumed_clock,
+            &rng,
+            &mut resumed,
+            &mut resumed_open,
+            i64::from(frame + 1),
+            &mut |packet| actual.push(packet.materialize_stage().snapshot().to_bytes().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(expected.len(), 1, "frame {frame} must execute");
+        assert_eq!(actual, expected, "frame {frame}");
+        assert_eq!(
+            positions(&restored, restored_moving),
+            positions(&direct, moving)
+        );
+        assert_eq!(resumed_clock.now(), clock.now());
+    }
+    assert_eq!(clock.now().frames(), 18);
+    finish_open_play(&mut direct, &mut animations, open).unwrap();
+    finish_open_play(&mut restored, &mut resumed, resumed_open).unwrap();
+    assert_eq!(
+        restored.snapshot().to_bytes().unwrap(),
+        direct.snapshot().to_bytes().unwrap()
+    );
+}
+
+#[test]
+fn live_path_continuation_preserves_failures_without_advancing_or_capturing() {
+    for deleted in [false, true] {
+        let mut direct = Stage::new();
+        let path = direct.add(Mobject::from_points(&POINTS));
+        let moving = direct.add(Mobject::from_points(&[[0.0; 3]]));
+        direct.add_to_scene(moving).unwrap();
+        let path_handle = direct.snapshot_handle(path).unwrap();
+        let moving_handle = direct.snapshot_handle(moving).unwrap();
+        let mut animation = MoveAlongPath::new(moving, path);
+        animation.state_mut().config.run_time_frames = Some(5);
+        animation.state_mut().config.rate_func = RateFunc::linear();
+        animation.state_mut().config.suspend_mobject_updating = true;
+        animation.state_mut().config.remover = true;
+        let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(animation)];
+        let rng = RngRoot::from_seed(17);
+        let mut clock = RationalFrameClock::new(24).unwrap();
+        let mut open = open_play(&mut direct, &clock, &mut animations).unwrap();
+        advance_play(
+            &mut direct,
+            &mut clock,
+            &rng,
+            &mut animations,
+            &mut open,
+            2,
+            &mut |_| {},
+        )
+        .unwrap();
+        let checkpoint =
+            fmn_anim::continuation::capture(&direct, &clock, &animations, &open, 4 * 1024 * 1024)
+                .unwrap()
+                .unwrap();
+        let mut restored = Stage::new();
+        let decoded =
+            Snapshot::from_bytes(&direct.snapshot().to_bytes().unwrap(), &restored).unwrap();
+        restored.restore(&decoded.snapshot);
+        restored.set_time_from_clock(clock.now().to_f64());
+        let (mut resumed, mut resumed_open) =
+            fmn_anim::continuation::restore(&restored, &clock, &checkpoint).unwrap();
+        let mut resumed_clock = clock;
+        let restored_path = restored
+            .resolve_snapshot_handle(path_handle.0, path_handle.1)
+            .unwrap();
+        let restored_moving = restored
+            .resolve_snapshot_handle(moving_handle.0, moving_handle.1)
+            .unwrap();
+        let last_position = positions(&direct, moving);
+        for (stage, source) in [(&mut direct, path), (&mut restored, restored_path)] {
+            if deleted {
+                stage.delete(source).unwrap();
+            } else {
+                stage.set_points(source, &[]).unwrap();
+            }
+        }
+        let mut captures = 0;
+        let expected = advance_play(
+            &mut direct,
+            &mut clock,
+            &rng,
+            &mut animations,
+            &mut open,
+            3,
+            &mut |_| captures += 1,
+        )
+        .unwrap_err();
+        let actual = advance_play(
+            &mut restored,
+            &mut resumed_clock,
+            &rng,
+            &mut resumed,
+            &mut resumed_open,
+            3,
+            &mut |_| captures += 1,
+        )
+        .unwrap_err();
+        if deleted {
+            assert!(matches!(expected, AnimError::StaleHandle(mob) if mob == path));
+            assert!(matches!(actual, AnimError::StaleHandle(mob) if mob == restored_path));
+        } else {
+            assert_eq!(expected, AnimError::EmptyMobject);
+            assert_eq!(actual, AnimError::EmptyMobject);
+        }
+        assert_eq!(captures, 0);
+        assert_eq!(clock.now().frames(), 2);
+        assert_eq!(resumed_clock.now(), clock.now());
+        assert_eq!(positions(&direct, moving), last_position);
+        assert_eq!(positions(&restored, restored_moving), last_position);
+        let _ = fmn_anim::abort_open_play(&mut direct, &mut animations, open);
+        let _ = fmn_anim::abort_open_play(&mut restored, &mut resumed, resumed_open);
+        for (stage, output) in [(&direct, moving), (&restored, restored_moving)] {
+            assert!(!stage.is_animating(output));
+            assert!(!stage.is_updating_suspended(output));
+            assert!(
+                stage.roots().contains(&output),
+                "abort must not apply remover cleanup"
+            );
+        }
+        assert_eq!(
+            direct.snapshot().to_bytes().unwrap(),
+            restored.snapshot().to_bytes().unwrap()
+        );
     }
 }

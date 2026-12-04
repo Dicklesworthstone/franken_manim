@@ -37,10 +37,12 @@ use crate::{
 // shape matching's eager group plus its original-target replacement lifecycle.
 // Minor 7 carries mixed fresh/prepared/finished native lifetimes plus a
 // Succession's original content checkpoints and exact playback cursor.
-const SCHEMA: Schema = Schema::new(*b"FMPC", 1, 1, 7);
+// Minor 8 adds live path motion's source handle to that serial lifecycle.
+// Its current incremental pose lives in the enclosing Stage snapshot.
+const SCHEMA: Schema = Schema::new(*b"FMPC", 1, 1, 8);
 // Declaration minor 6 binds untouched future successions and shape matching.
 // Keep declaration identity unchanged when admitting prepared Successions.
-const DECLARATION_SCHEMA: Schema = Schema::new(*b"FMPC", 2, 1, 6);
+const DECLARATION_SCHEMA: Schema = Schema::new(*b"FMPC", 2, 1, 8);
 const MAX_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ITEMS: usize = 1_000_000;
 const MAX_RATE_DEPTH: usize = 32;
@@ -151,8 +153,8 @@ fn native_kind(animation: &dyn Animation) -> Option<u8> {
         Some(8)
     } else if any.is::<VShowPassingFlash>() {
         Some(9)
-    } else if any.is::<MoveAlongPath>() {
-        Some(10)
+    } else if let Some(motion) = any.downcast_ref::<MoveAlongPath>() {
+        Some(if motion.live_path().is_some() { 14 } else { 10 })
     } else if any.is::<FadeTransform>() {
         Some(11)
     } else if any.is::<TransformMatchingParts>() {
@@ -428,7 +430,7 @@ fn closed_tree_supported(animation: &dyn Animation, depth: usize, remaining: &mu
         return false;
     }
     if let Some(motion) = (animation as &dyn Any).downcast_ref::<MoveAlongPath>()
-        && !motion.captured_path().is_some_and(captured_path_valid)
+        && !motion_source_supported(motion)
     {
         return false;
     }
@@ -490,12 +492,16 @@ pub fn temporary_families_supported(stage: &Stage, animations: &[Box<dyn Animati
             .all(|animation| inputs_supported(stage, animation.as_ref()))
 }
 
-fn contains_succession(animation: &dyn Animation) -> bool {
-    (animation as &dyn Any).is::<Succession>()
+fn requires_closed_lifecycle(animation: &dyn Animation) -> bool {
+    let any = animation as &dyn Any;
+    any.is::<Succession>()
+        || any
+            .downcast_ref::<MoveAlongPath>()
+            .is_some_and(|motion| motion.live_path().is_some())
         || declaration_composition(animation).is_some_and(|(_, children)| {
             children
                 .iter()
-                .any(|child| contains_succession(child.as_ref()))
+                .any(|child| requires_closed_lifecycle(child.as_ref()))
         })
 }
 
@@ -522,7 +528,7 @@ fn declaration_tree_supported(
     }
     let any = animation as &dyn Any;
     if let Some(motion) = any.downcast_ref::<MoveAlongPath>()
-        && !motion.captured_path().is_some_and(captured_path_valid)
+        && !motion_source_supported(motion)
     {
         return false;
     }
@@ -594,6 +600,7 @@ fn carrier_minor(animation: &dyn Animation) -> u16 {
             .max(minimum)
     } else {
         match native_kind(animation) {
+            Some(14) => 8,
             Some(10 | 11) => 4,
             Some(7..=9) => 3,
             _ => 2,
@@ -693,11 +700,16 @@ fn native_parameters_valid(stage: &Stage, animation: &dyn Animation) -> bool {
         flash_parameters_valid(value) && flash_profiles_valid(stage, value)
     } else if let Some(value) = any.downcast_ref::<MoveAlongPath>() {
         value.captured_path().is_some_and(captured_path_valid)
+            || value.live_path().is_some_and(|path| stage.contains(path))
     } else if let Some(value) = any.downcast_ref::<FadeTransform>() {
         fade_parameters_valid(stage, value)
     } else {
         false
     }
+}
+
+fn motion_source_supported(motion: &MoveAlongPath) -> bool {
+    motion.captured_path().is_some_and(captured_path_valid) || motion.live_path().is_some()
 }
 
 fn captured_path_valid(path: &PathObservation) -> bool {
@@ -975,7 +987,7 @@ fn charge_carrier(budget: &mut Budget, kind: u8) -> Result<(), Error> {
         7 => budget.charge::<ShowIncreasingSubsets>(1),
         8 => budget.charge::<WiggleOutThenIn>(1),
         9 => budget.charge::<VShowPassingFlash>(1),
-        10 => budget.charge::<MoveAlongPath>(1),
+        10 | 14 => budget.charge::<MoveAlongPath>(1),
         11 => budget.charge::<FadeTransform>(1),
         12 => budget.charge::<Succession>(1),
         13 => budget.charge::<TransformMatchingParts>(1),
@@ -1097,11 +1109,12 @@ fn document_native_budget(
             budget.charge::<f32>(profile.len())?;
         }
     } else if let Some(value) = any.downcast_ref::<MoveAlongPath>() {
-        let path = value.captured_path().ok_or(Error::Invalid(
-            "live path motion has no closed continuation",
-        ))?;
-        budget.charge::<[f64; 3]>(path.point_count())?;
-        charge_path_table(budget, path.point_count())?;
+        if let Some(path) = value.captured_path() {
+            budget.charge::<[f64; 3]>(path.point_count())?;
+            charge_path_table(budget, path.point_count())?;
+        } else if value.live_path().is_none() {
+            return Err(Error::Invalid("path motion has a pending failure"));
+        }
     } else if let Some((_, children)) = declaration_composition(animation) {
         charge_group_timing(budget, children.len())?;
         charge_rate(budget, &state.config.rate_func)?;
@@ -1745,13 +1758,17 @@ fn put_native_leaf(
             }
         }
     } else if let Some(value) = any.downcast_ref::<MoveAlongPath>() {
-        let path = value
-            .captured_path()
-            .filter(|path| captured_path_valid(path))
-            .ok_or(Error::Invalid("invalid or live path motion"))?;
-        put_count(writer, path.point_count())?;
-        for &point in path.world_points() {
-            put_vec(writer, point);
+        if let Some(path) = value.live_path() {
+            put_mob(writer, stage, path)?;
+        } else {
+            let path = value
+                .captured_path()
+                .filter(|path| captured_path_valid(path))
+                .ok_or(Error::Invalid("invalid captured path motion"))?;
+            put_count(writer, path.point_count())?;
+            for &point in path.world_points() {
+                put_vec(writer, point);
+            }
         }
     } else if let Some(value) = any.downcast_ref::<FadeTransform>() {
         let dim = u8::try_from(value.dim_to_match)
@@ -1871,6 +1888,9 @@ fn get_native_leaf(
     kind: u8,
     prepared: bool,
 ) -> Result<Box<dyn Animation>, Error> {
+    if kind == 14 && reader.version().1 < 8 {
+        return Err(Error::Invalid("live path motion requires FMPC minor 8"));
+    }
     let width = if matches!(kind, 1 | 5 | 11) { 3 } else { 2 };
     let state = get_state(reader, stage, budget, fps, width, prepared)?;
     Ok(match kind {
@@ -2088,6 +2108,12 @@ fn get_native_leaf(
             }
             Box::new(value)
         }
+        14 => {
+            let path = get_mob(reader, stage)?;
+            let mut value = MoveAlongPath::new(state.mobject(), path);
+            *value.state_mut() = state;
+            Box::new(value)
+        }
         _ => return Err(Error::Invalid("unknown native animation kind")),
     })
 }
@@ -2266,7 +2292,7 @@ fn get_closed_node(
 ) -> Result<Box<dyn Animation>, Error> {
     budget.native_node(depth)?;
     let kind = reader.get_u8()?;
-    if !(1..=13).contains(&kind) {
+    if !(1..=14).contains(&kind) {
         return Err(Error::Invalid("unknown native animation kind"));
     }
     let phase = get_phase(reader)?;
@@ -2808,7 +2834,7 @@ pub fn capture(
         .all(|animation| closed_tree_supported(animation.as_ref(), 0, &mut remaining))
         && animations
             .iter()
-            .any(|animation| contains_succession(animation.as_ref()))
+            .any(|animation| requires_closed_lifecycle(animation.as_ref()))
     {
         return capture_closed(stage, clock, animations, open, max_bytes);
     }
@@ -2887,7 +2913,11 @@ fn capture_closed(
         open.stepped(),
         purity,
     )?;
-    let mut writer = Writer::with_limits(SCHEMA, limits(max_bytes));
+    let schema = Schema {
+        minor: emission_schema(SCHEMA, animations).minor.max(7),
+        ..SCHEMA
+    };
+    let mut writer = Writer::with_limits(schema, limits(max_bytes));
     writer
         .put_u32(clock.fps())
         .put_i64(open.report().base_frame)
@@ -2962,7 +2992,7 @@ pub fn restore(
         if !closed_effects_supported(&purity)
             || !animations
                 .iter()
-                .any(|animation| contains_succession(animation.as_ref()))
+                .any(|animation| requires_closed_lifecycle(animation.as_ref()))
             || !validate_closed_play(stage, &animations, fps, &mut budget)?
         {
             return Err(Error::Invalid(
@@ -3513,7 +3543,7 @@ mod tests {
 
     fn motion_scene(kind: u8, nested: bool, remover: bool) -> (Stage, Vec<Box<dyn Animation>>) {
         let (mut stage, root) = indication_family();
-        let mut animation: Box<dyn Animation> = if kind == 0 {
+        let mut animation: Box<dyn Animation> = if matches!(kind, 0 | 4..=7) {
             let path = stage.add(Mobject::vector_from_points(&[
                 [-3.0, 0.0, 0.0],
                 [-1.0, 3.0, 0.0],
@@ -3522,14 +3552,35 @@ mod tests {
                 [4.0, 1.0, 0.0],
             ]));
             stage.shift(path, [0.100_000_000_003, 0.200_000_000_007, 0.0]);
-            let captured = fmn_mobject::path_sampling::PathSampler::default()
-                .observe(&stage, path)
-                .unwrap();
-            // The continuation owns the exact observation, not a dependency
-            // on whatever now occupies the original path's arena slot.
-            stage.shift(path, [100.0, 100.0, 0.0]);
-            stage.delete(path).unwrap();
-            Box::new(MoveAlongPath::from_observation(root, captured))
+            if kind == 0 {
+                let captured = fmn_mobject::path_sampling::PathSampler::default()
+                    .observe(&stage, path)
+                    .unwrap();
+                // The continuation owns the exact observation, not a dependency
+                // on whatever now occupies the original path's arena slot.
+                stage.shift(path, [100.0, 100.0, 0.0]);
+                stage.delete(path).unwrap();
+                Box::new(MoveAlongPath::from_observation(root, captured))
+            } else if kind == 6 {
+                stage.add_to_scene(path).unwrap();
+                Box::new(MoveAlongPath::new(path, path))
+            } else if kind == 7 {
+                let follower = stage.copy_family(root).unwrap();
+                stage.shift(follower, [1.0, 0.5, 0.0]);
+                stage.add_to_scene(follower).unwrap();
+                Box::new(
+                    AnimationGroup::new(
+                        &mut stage,
+                        vec![
+                            Box::new(MoveAlongPath::new(root, path)),
+                            Box::new(MoveAlongPath::new(follower, path)),
+                        ],
+                    )
+                    .unwrap(),
+                )
+            } else {
+                Box::new(MoveAlongPath::new(root, path))
+            }
         } else if kind == 3 {
             let builder = root
                 .animate()
@@ -3565,6 +3616,17 @@ mod tests {
         animation.state_mut().config.final_alpha_value = 0.375;
         animation.state_mut().config.remover = remover;
         animation.state_mut().config.suspend_mobject_updating = true;
+        if kind == 5 {
+            let target = stage.copy_family(root).unwrap();
+            stage.shift(target, [-1.7, 0.3, 0.0]);
+            let first = Transform::new(root, target).with_config(AnimConfig {
+                run_time_frames: Some(4),
+                ..AnimConfig::default()
+            });
+            animation =
+                Box::new(Succession::new(&mut stage, vec![Box::new(first), animation]).unwrap());
+            animation.state_mut().config.run_time_frames = Some(13);
+        }
         if nested {
             animation = Box::new(AnimationGroup::new(&mut stage, vec![animation]).unwrap());
             animation = Box::new(AnimationGroup::new(&mut stage, vec![animation]).unwrap());
@@ -3596,7 +3658,9 @@ mod tests {
                         .unwrap();
                         let checkpoint = capture(&stage, &clock, &animations, &open, MAX_BYTES)
                             .unwrap()
-                            .expect("closed motion carrier");
+                            .unwrap_or_else(|| panic!(
+                                "closed motion carrier: kind={kind}, nested={nested}, remover={remover}, boundary={boundary}"
+                            ));
                         let snapshot = stage.snapshot().to_bytes().unwrap();
                         let mut resumed_stage = Stage::new();
                         let decoded = Snapshot::from_bytes(&snapshot, &resumed_stage).unwrap();
@@ -3675,6 +3739,175 @@ mod tests {
     #[test]
     fn method_continuations_resume_every_remaining_sample_and_cleanup() {
         assert_motion_continuations(&[3]);
+    }
+
+    #[test]
+    fn live_path_motion_resumes_native_groups_and_shared_sources() {
+        assert_motion_continuations(&[4, 6, 7]);
+    }
+
+    #[test]
+    fn live_path_successions_keep_the_existing_non_replayable_fallback() {
+        let (mut stage, mut animations) = motion_scene(5, false, false);
+        let clock = RationalFrameClock::new(30).unwrap();
+        let open = crate::open_play(&mut stage, &clock, &mut animations).unwrap();
+        let before = stage.snapshot_bytes().unwrap();
+        assert!(
+            capture(&stage, &clock, &animations, &open, MAX_BYTES)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(stage.snapshot_bytes().unwrap(), before);
+    }
+
+    #[test]
+    fn live_path_capture_refuses_callback_rates_source_updaters_and_views() {
+        for case in 0..4 {
+            let (mut stage, mut animations) = motion_scene(4, false, false);
+            let motion = (animations[0].as_mut() as &mut dyn Any)
+                .downcast_mut::<MoveAlongPath>()
+                .unwrap();
+            let path = motion.live_path().unwrap();
+            if case == 0 {
+                motion.state_mut().config.rate_func = RateFunc::Base(|alpha| alpha * alpha);
+            }
+            if matches!(case, 1 | 2) {
+                stage.add_dt_updater(path, |_, _, _| {}, false).unwrap();
+                if case == 2 {
+                    stage.suspend_updating(path, true);
+                }
+            }
+            let view = (case == 3).then(|| {
+                stage
+                    .get_mut(path)
+                    .unwrap()
+                    .buffer
+                    .export_field_view("point", true)
+                    .unwrap()
+            });
+            let clock = RationalFrameClock::new(30).unwrap();
+            let open = crate::open_play(&mut stage, &clock, &mut animations).unwrap();
+            let before = stage.snapshot_bytes().unwrap();
+            assert!(
+                capture(&stage, &clock, &animations, &open, MAX_BYTES)
+                    .unwrap()
+                    .is_none(),
+                "case={case}"
+            );
+            assert_eq!(stage.snapshot_bytes().unwrap(), before);
+            drop(view);
+        }
+    }
+
+    #[test]
+    fn live_path_declarations_bind_the_source_without_claiming_frame_purity() {
+        let (mut stage, animations) = motion_scene(4, false, false);
+        let motion = (animations[0].as_ref() as &dyn Any)
+            .downcast_ref::<MoveAlongPath>()
+            .unwrap();
+        let other_path = stage.copy_family(motion.live_path().unwrap()).unwrap();
+        let other: Vec<Box<dyn Animation>> = vec![Box::new(
+            MoveAlongPath::new(motion.state().mobject(), other_path)
+                .with_config(motion.state().config.clone()),
+        )];
+        let before = stage.snapshot_bytes().unwrap();
+        let declared = fresh_declaration(
+            &stage,
+            &animations,
+            DeclarationOverrides::default(),
+            30,
+            MAX_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        let changed = fresh_declaration(
+            &stage,
+            &other,
+            DeclarationOverrides::default(),
+            30,
+            MAX_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(declared.1, 13);
+        assert_ne!(
+            declared.0, changed.0,
+            "equal geometry does not erase live handle identity"
+        );
+        assert_eq!(
+            Reader::open(
+                &declared.0,
+                DECLARATION_SCHEMA,
+                limits(MAX_BYTES),
+                UnknownPolicy::Strict
+            )
+            .unwrap()
+            .version(),
+            (1, 8)
+        );
+        assert!(
+            Reader::open(
+                &declared.0,
+                Schema {
+                    minor: 7,
+                    ..DECLARATION_SCHEMA
+                },
+                limits(MAX_BYTES),
+                UnknownPolicy::Strict
+            )
+            .is_err()
+        );
+        assert!(!native_preparation_supported(animations[0].as_ref()));
+        assert!(clone_for_native_preparation(animations[0].as_ref()).is_none());
+        assert_eq!(stage.snapshot_bytes().unwrap(), before);
+    }
+
+    #[test]
+    fn live_path_decoder_enforces_version_handle_generation_and_document_budget() {
+        let (mut stage, mut animations) = motion_scene(4, false, false);
+        let clock = RationalFrameClock::new(30).unwrap();
+        let open = crate::open_play(&mut stage, &clock, &mut animations).unwrap();
+        let before = stage.snapshot_bytes().unwrap();
+        let checkpoint = capture(&stage, &clock, &animations, &open, MAX_BYTES)
+            .unwrap()
+            .unwrap();
+        assert!(capture(&stage, &clock, &animations, &open, 64).is_err());
+        let mut writer = Writer::with_limits(Schema { minor: 7, ..SCHEMA }, limits(MAX_BYTES));
+        writer.put_u32(clock.fps()).put_i64(0).put_i64(0).put_u32(1);
+        let mut remaining = MAX_ITEMS;
+        put_closed_node(
+            &mut writer,
+            &stage,
+            animations[0].as_ref(),
+            ContinuationPhase::Prepared,
+            0,
+            &mut remaining,
+        )
+        .unwrap();
+        assert!(matches!(
+            restore(&stage, &clock, &writer.finish().unwrap()),
+            Err(Error::Invalid("live path motion requires FMPC minor 8"))
+        ));
+        assert_eq!(stage.snapshot_bytes().unwrap(), before);
+
+        let motion = (animations[0].as_ref() as &dyn Any)
+            .downcast_ref::<MoveAlongPath>()
+            .unwrap();
+        let path = motion.live_path().unwrap();
+        let old = stage.snapshot_handle(path).unwrap();
+        stage.delete(path).unwrap();
+        let replacement = stage.add(Mobject::from_points(&[[0.0; 3]]));
+        let replacement = stage.snapshot_handle(replacement).unwrap();
+        assert_eq!(old.0, replacement.0);
+        assert_ne!(old.1, replacement.1);
+        let changed = stage.snapshot_bytes().unwrap();
+        assert!(matches!(
+            restore(&stage, &clock, &checkpoint),
+            Err(Error::Invalid(
+                "prepared handle is absent from the restored snapshot"
+            ))
+        ));
+        assert_eq!(stage.snapshot_bytes().unwrap(), changed);
     }
 
     #[test]
@@ -4548,16 +4781,27 @@ mod tests {
             declarations.push(bytes);
             assert_eq!(stage.snapshot().to_bytes().unwrap(), before);
         }
-        assert!(
-            declaration_bytes(
-                &stage,
-                &[Box::new(MoveAlongPath::new(root, target))],
-                DeclarationOverrides::default(),
-                MAX_BYTES,
+        let live = declaration_bytes(
+            &stage,
+            &[Box::new(MoveAlongPath::new(root, target))],
+            DeclarationOverrides::default(),
+            MAX_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            Reader::open(
+                &live,
+                DECLARATION_SCHEMA,
+                limits(MAX_BYTES),
+                UnknownPolicy::Strict
             )
             .unwrap()
-            .is_none()
+            .version(),
+            (1, 8)
         );
+        assert!(!declarations.contains(&live));
+        assert_eq!(stage.snapshot().to_bytes().unwrap(), before);
     }
 
     #[test]

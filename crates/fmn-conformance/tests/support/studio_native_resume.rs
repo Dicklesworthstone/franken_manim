@@ -810,6 +810,14 @@ pub(super) fn run_padding(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError>
 }
 
 fn motion_program(pieces: bool) -> Result<NativeSceneProgram, ServiceError> {
+    motion_program_with_path(pieces, false)
+}
+
+fn live_motion_program(pieces: bool) -> Result<NativeSceneProgram, ServiceError> {
+    motion_program_with_path(pieces, true)
+}
+
+fn motion_program_with_path(pieces: bool, live: bool) -> Result<NativeSceneProgram, ServiceError> {
     let mut scene = Scene::new(RuntimeConfig::default(), 79).map_err(service_error)?;
     let moving = scene
         .add_mobject(fmn_library::Circle::new().radius(0.13).build())
@@ -821,20 +829,38 @@ fn motion_program(pieces: bool) -> Result<NativeSceneProgram, ServiceError> {
         None,
         true,
     );
-    // These captured world coordinates never pass through an f32 Stage
-    // buffer. A durable carrier must retain them, including their low bits.
-    let path = fmn_mobject::path_sampling::PathObservation::from_world_points(vec![
+    // In captured mode these world coordinates never pass through an f32
+    // Stage buffer. Its carrier must retain them, including their low bits.
+    let points = vec![
         [-1.123_456_789_012_3, -0.4, 0.0],
         [0.234_567_890_123_4, -1.8, 0.0],
         [1.345_678_901_234_5, -0.4, 0.0],
-    ])
-    .map_err(service_error)?;
-    let motion =
-        fmn_anim::MoveAlongPath::from_observation(moving, path).with_config(fmn_anim::AnimConfig {
-            run_time_frames: Some(12),
-            rate_func: fmn_anim::RateFunc::Catalog(fmn_core::rate::CatalogRate::ThereAndBack),
-            ..fmn_anim::AnimConfig::default()
-        });
+    ];
+    let mut path_animation: Option<Box<dyn Animation>> = None;
+    let motion = if live {
+        let path = scene
+            .add_mobject(fmn_mobject::Mobject::vector_from_points(&points))
+            .map_err(service_error)?;
+        let target = scene.stage_mut().copy_family(path).map_err(service_error)?;
+        scene.stage_mut().shift(target, [0.7, 0.35, 0.0]);
+        path_animation = Some(Box::new(
+            fmn_anim::Transform::new(path, target).with_config(fmn_anim::AnimConfig {
+                run_time_frames: Some(14),
+                rate_func: fmn_anim::RateFunc::linear(),
+                ..fmn_anim::AnimConfig::default()
+            }),
+        ));
+        fmn_anim::MoveAlongPath::new(moving, path)
+    } else {
+        let path = fmn_mobject::path_sampling::PathObservation::from_world_points(points)
+            .map_err(service_error)?;
+        fmn_anim::MoveAlongPath::from_observation(moving, path)
+    }
+    .with_config(fmn_anim::AnimConfig {
+        run_time_frames: Some(12),
+        rate_func: fmn_anim::RateFunc::Catalog(fmn_core::rate::CatalogRate::ThereAndBack),
+        ..fmn_anim::AnimConfig::default()
+    });
 
     let source = scene
         .add_mobject(fmn_mobject::Mobject::group(vec![
@@ -881,12 +907,15 @@ fn motion_program(pieces: bool) -> Result<NativeSceneProgram, ServiceError> {
         run_time_frames: Some(14),
         ..fmn_anim::AnimConfig::default()
     });
-    let group = fmn_anim::AnimationGroup::with_lag_ratio(
-        scene.stage_mut(),
-        vec![Box::new(motion), Box::new(fade)],
-        0.2,
-    )
-    .map_err(service_error)?;
+    let mut members: Vec<Box<dyn Animation>> = Vec::new();
+    if let Some(path_animation) = path_animation {
+        // Update the actual source before each follower sample. A restored
+        // path handle must observe these changes, not a captured old curve.
+        members.push(path_animation);
+    }
+    members.extend([Box::new(motion) as Box<dyn Animation>, Box::new(fade)]);
+    let group = fmn_anim::AnimationGroup::with_lag_ratio(scene.stage_mut(), members, 0.2)
+        .map_err(service_error)?;
     NativeSceneProgram::new(
         scene,
         vec![
@@ -904,7 +933,11 @@ fn motion_program(pieces: bool) -> Result<NativeSceneProgram, ServiceError> {
 }
 
 pub(super) fn run_motion(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
-    run_prepared_checkpoints(ctx, motion_program, "motion", &[4, 9, 16])
+    let mut outcome = run_prepared_checkpoints(ctx, motion_program, "motion", &[4, 9, 16])?;
+    let live = run_prepared_checkpoints(ctx, live_motion_program, "live_motion", &[4, 9, 16])?;
+    outcome.counters.extend(live.counters);
+    outcome.artifacts.extend(live.artifacts);
+    Ok(outcome)
 }
 
 fn exact_rate_setup(
