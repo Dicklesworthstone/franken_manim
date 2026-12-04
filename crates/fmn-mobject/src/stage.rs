@@ -3823,6 +3823,7 @@ impl Stage {
 /// allocated. Every original handle must remain live when restoring.
 /// [`Self::to_bytes`] preserves this content-only scope in the canonical
 /// format; [`Self::from_bytes`] rebinds it against an already restored Stage.
+#[derive(Clone)]
 pub struct FamilyCheckpoint {
     pub(crate) entries: Vec<(Mob, FamilyCheckpointEntry)>,
 }
@@ -3864,6 +3865,24 @@ pub(crate) struct FamilyCheckpointEntry {
     pub(crate) shape: ShapeSlot,
     pub(crate) render_primitive: RenderPrimitive,
     pub(crate) image: Option<ImageResource>,
+}
+
+impl Clone for FamilyCheckpointEntry {
+    fn clone(&self) -> Self {
+        Self {
+            buffer: self.buffer.snapshot_clone(),
+            placement: self.placement,
+            submobjects: self.submobjects.clone(),
+            updating_suspended: self.updating_suspended,
+            is_animating: self.is_animating,
+            tracker: self.tracker,
+            uniforms: self.uniforms,
+            z_index: self.z_index,
+            shape: self.shape,
+            render_primitive: self.render_primitive,
+            image: self.image.clone(),
+        }
+    }
 }
 
 impl Stage {

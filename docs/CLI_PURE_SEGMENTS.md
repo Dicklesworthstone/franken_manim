@@ -7,6 +7,22 @@ bounded render teams. No callback, live scene, updater closure or mutable RNG
 crosses that boundary. The scene runtime still owns purity classification,
 begin/finish behavior, removals and the final owner state.
 
+Closed native `Succession` programs can contain other `Succession` programs.
+The scene owner prepares each leaf against its predecessor's actual finished
+state, including family alignment and nondefault final alpha values. Frame
+workers select those prepared phases through the same exact composition timing
+used by serial playback. A shared source can therefore morph several times
+inside nested sequential blocks without restarting from the original geometry.
+Preparation is bounded by 32 leaf phases and 32 nested levels below the root,
+independent of frame count; no lifecycle hook executes on a frame worker.
+
+This admission requires a single top-level native `Succession` with linear
+sequence rates and supported closed leaf mechanisms. Ordinary eager groups may
+be leaves, but concurrent groups containing a `Succession`, live path motion,
+unknown animation implementations, callback rates, live views and updaters keep
+serial execution. A `Succession` does not acquire a generic purity claim from
+this specialized prepared program.
+
 The cancellation adapter forwards this capability. Registered emitter handles
 interrupt admission inside long segments, not just between segments. A partial
 capture failure is latched, cancels the output ring before joining workers, and

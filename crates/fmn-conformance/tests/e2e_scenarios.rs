@@ -1984,11 +1984,23 @@ fn failure_encoder_help_evidence_run(ctx: &mut RunCtx) -> Result<RunOutcome, Sce
 /// Native shared-source successions retain their just-in-time semantics while
 /// their prepared frames cross the production worker and PNG publication path.
 fn native_succession_workers_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
-    use fmn_anim::{AnimConfig, Succession, Transform};
+    let mut outcome = native_succession_workers_variant(ctx, false)?;
+    let nested = native_succession_workers_variant(ctx, true)?;
+    outcome.artifacts.extend(nested.artifacts);
+    outcome.counters.extend(nested.counters);
+    Ok(outcome)
+}
+
+fn native_succession_workers_variant(
+    ctx: &mut RunCtx,
+    nested: bool,
+) -> Result<RunOutcome, ScenarioError> {
+    use fmn_anim::{AnimConfig, Animation, Succession, Transform};
     use fmn_scene::events::{EventListener, EventPropagation, EventTarget, EventType};
 
     struct Sequence {
         serial: bool,
+        nested: bool,
         final_state: Vec<u8>,
     }
     impl fmn::SceneConstruct for Sequence {
@@ -2044,12 +2056,22 @@ fn native_succession_workers_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenari
             method.state_mut().config.run_time_frames = Some(5);
             method.state_mut().config.rate_func = RateFunc::linear();
             method.state_mut().config.final_alpha_value = 0.35;
-            let sequence = Succession::with_lag_ratio(
-                stage.arena_mut(),
-                vec![Box::new(first), Box::new(second), method],
-                0.5,
-            )?
-            .with_run_time_frames(17);
+            let members: Vec<Box<dyn Animation>> = if self.nested {
+                // The first two morphs share one source, change its topology,
+                // and finish at nonterminal alphas before the method begins.
+                // The outer frame budget also creates fractional inner cuts.
+                let inner = Succession::with_lag_ratio(
+                    stage.arena_mut(),
+                    vec![Box::new(first), Box::new(second)],
+                    0.5,
+                )?
+                .with_run_time_frames(11);
+                vec![Box::new(inner), method]
+            } else {
+                vec![Box::new(first), Box::new(second), method]
+            };
+            let sequence = Succession::with_lag_ratio(stage.arena_mut(), members, 0.5)?
+                .with_run_time_frames(17);
             stage.play_prepared(vec![Box::new(sequence)])?;
             if stage.is_animating(source) || stage.is_updating_suspended(source) {
                 return Err(fmn::scene::SceneError::InvalidLifecycle(
@@ -2116,6 +2138,7 @@ fn native_succession_workers_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenari
     for serial in [true, false] {
         let mut sequence = Sequence {
             serial,
+            nested,
             final_state: Vec::new(),
         };
         let mut jobs = Jobs::default();
@@ -2166,6 +2189,7 @@ fn native_succession_workers_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenari
         options.frames_in_flight = window;
         let mut sequence = Sequence {
             serial,
+            nested,
             final_state: Vec::new(),
         };
         let report = fmn::render_with_fs(&mut sequence, options, fs.clone())
@@ -2204,8 +2228,23 @@ fn native_succession_workers_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenari
         rendered_frames += report.artifact.frame_count;
     }
     let frames = baseline.ok_or_else(|| fail("native succession rendered no frames"))?;
+    let (span, first_artifact, last_artifact, counter_prefix) = if nested {
+        (
+            "e2e.render_matrix.native_nested_succession_workers",
+            "nested-succession-first.png",
+            "nested-succession-last.png",
+            "native_nested_succession",
+        )
+    } else {
+        (
+            "e2e.render_matrix.native_succession_workers",
+            "succession-first.png",
+            "succession-last.png",
+            "native_succession",
+        )
+    };
     ctx.event(
-        LogEvent::new("e2e.render_matrix.native_succession_workers")
+        LogEvent::new(span)
             .field("programs", total_programs)
             .field("jobs", total_jobs)
             .field("worker_runs", worker_runs)
@@ -2213,12 +2252,15 @@ fn native_succession_workers_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenari
             .field("serial_pixels_match", "true"),
     );
     Ok(RunOutcome::ok()
-        .with_artifact("succession-first.png", frames[0].clone())
-        .with_artifact("succession-last.png", frames[16].clone())
-        .with_counter("native_succession_programs", total_programs)
-        .with_counter("native_succession_jobs", total_jobs)
-        .with_counter("native_succession_worker_runs", worker_runs)
-        .with_counter("native_succession_rendered_frames", rendered_frames))
+        .with_artifact(first_artifact, frames[0].clone())
+        .with_artifact(last_artifact, frames[16].clone())
+        .with_counter(&format!("{counter_prefix}_programs"), total_programs)
+        .with_counter(&format!("{counter_prefix}_jobs"), total_jobs)
+        .with_counter(&format!("{counter_prefix}_worker_runs"), worker_runs)
+        .with_counter(
+            &format!("{counter_prefix}_rendered_frames"),
+            rendered_frames,
+        ))
 }
 
 /// Resolved equation and string plans enter the durable native carrier, cross
@@ -21234,20 +21276,41 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         Invocation::new(native_succession_workers_run),
         vec![
             Assertion::ExitCode(0),
+            Assertion::ArtifactsExist(vec![
+                "succession-first.png".into(),
+                "succession-last.png".into(),
+                "nested-succession-first.png".into(),
+                "nested-succession-last.png".into(),
+            ]),
             counter_eq("native_succession_programs", 1),
             counter_eq("native_succession_jobs", 17),
             counter_eq("native_succession_worker_runs", 3),
             counter_eq("native_succession_rendered_frames", 68),
+            counter_eq("native_nested_succession_programs", 1),
+            counter_eq("native_nested_succession_jobs", 17),
+            counter_eq("native_nested_succession_worker_runs", 3),
+            counter_eq("native_nested_succession_rendered_frames", 68),
         ],
-        vec![LogExpect::span_present(
-            "e2e.render_matrix.native_succession_workers",
-            vec![
-                FieldPred::u64_eq("programs", 1),
-                FieldPred::u64_eq("jobs", 17),
-                FieldPred::u64_eq("worker_runs", 3),
-                FieldPred::u64_eq("rendered_frames", 68),
-            ],
-        )],
+        vec![
+            LogExpect::span_present(
+                "e2e.render_matrix.native_succession_workers",
+                vec![
+                    FieldPred::u64_eq("programs", 1),
+                    FieldPred::u64_eq("jobs", 17),
+                    FieldPred::u64_eq("worker_runs", 3),
+                    FieldPred::u64_eq("rendered_frames", 68),
+                ],
+            ),
+            LogExpect::span_present(
+                "e2e.render_matrix.native_nested_succession_workers",
+                vec![
+                    FieldPred::u64_eq("programs", 1),
+                    FieldPred::u64_eq("jobs", 17),
+                    FieldPred::u64_eq("worker_runs", 3),
+                    FieldPred::u64_eq("rendered_frames", 68),
+                ],
+            ),
+        ],
     ));
     specs.push(spec(
         "render_matrix.native_matching_workers.v1",

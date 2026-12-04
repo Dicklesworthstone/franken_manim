@@ -129,6 +129,24 @@ impl CompositionTiming {
         timeline_frame_position(&self.state, frame, fps, self.max_end)
     }
 
+    pub(crate) fn position_at_alpha(&self, alpha: f64) -> f64 {
+        timeline_position(&self.state.config, alpha, self.max_end)
+    }
+
+    pub(crate) fn exact_position_at_alpha(
+        &self,
+        alpha: f64,
+    ) -> Result<(FramePosition, u32), AnimError> {
+        exact_position_from_alpha(&self.state, alpha, self.exact_timings()?)
+    }
+
+    pub(crate) fn clamp_position(
+        &self,
+        position: &FramePosition,
+    ) -> Result<FramePosition, AnimError> {
+        self.exact_timings()?.clamp_position(position)
+    }
+
     /// The exact native rate-function input at a frame position. A host
     /// providing its own callable evaluates it at this alpha and multiplies
     /// the result by [`Self::max_end`]. An identity rate with no time span
@@ -1782,6 +1800,7 @@ pub struct Succession {
 /// At most three content checkpoints per initialized member, independent of
 /// frame count. Lifecycle callbacks run once; revisiting a member restores its
 /// already-prepared or already-finished content instead of calling them again.
+#[derive(Clone)]
 pub(crate) struct MemberPlayback {
     pub(crate) before: Option<MemberCheckpoint>,
     pub(crate) prepared: Option<MemberCheckpoint>,
@@ -1792,6 +1811,7 @@ pub(crate) struct MemberPlayback {
 /// A visibility-changing native member still owns descendants detached from
 /// its current root. Preserve their actual content and lifetime flags beside
 /// the visible family, keeping each saved graph independently descendant-closed.
+#[derive(Clone)]
 pub(crate) struct MemberCheckpoint {
     pub(crate) primary: FamilyCheckpoint,
     pub(crate) detached: Vec<FamilyCheckpoint>,
@@ -2067,12 +2087,40 @@ impl Succession {
         }
     }
 
-    /// A separate closed-program capability, not a generic purity claim.
-    /// Later member lifetimes remain just in time on the real scene owner.
-    pub(crate) fn can_prepare_native_frames(&self) -> bool {
+    /// Preserve a checked native sequence's actual first-member preparation.
+    /// The caller proves the complete bounded tree before cloning any child;
+    /// no constructor, begin hook or content restore runs on the live owner.
+    pub(crate) fn clone_for_native_frames(&self, animations: Vec<Box<dyn Animation>>) -> Self {
+        Self {
+            state: self.state.clone(),
+            animations,
+            timings: self.timings.clone(),
+            max_end_time: self.max_end_time,
+            active: self.active,
+            deferred: self.deferred.clone(),
+            playback: self.playback.clone(),
+            replayable: self.replayable,
+            replaying: self.replaying,
+            last_time: self.last_time,
+            last_exact_position: self.last_exact_position.clone(),
+            layout_lag_ratio: self.layout_lag_ratio,
+            timing_run_time: self.timing_run_time,
+            run_time_override: self.run_time_override,
+            frame_timings: self.frame_timings.clone(),
+            max_frame_end: self.max_frame_end,
+            exact_timings: self.exact_timings.clone(),
+        }
+    }
+
+    /// Only this container's cursor and controls; the native frame compiler
+    /// separately proves every child and the total prepared-snapshot bound.
+    pub(crate) fn native_frame_state_supported(&self, begun: bool) -> bool {
         self.active == 0
-            && self.playback.len() == 1
-            && !self.playback[0].finished
+            && if begun {
+                self.playback.len() == 1 && !self.playback[0].finished
+            } else {
+                self.playback.is_empty() && !self.replayable
+            }
             && self.deferred.is_none()
             && !self.replaying
             && self.last_time.is_none()
@@ -2080,17 +2128,15 @@ impl Succession {
             && self.state.config.rate_func.is_linear()
             && self.state.config.final_alpha_value.is_finite()
             && self.state.config.run_time.is_finite()
-            && self.state.config.time_span.is_none_or(|(start, end)| {
-                start.is_finite() && end.is_finite() && end > start
-            })
+            && self
+                .state
+                .config
+                .time_span
+                .is_none_or(|(start, end)| start.is_finite() && end.is_finite() && end > start)
             && self.layout_lag_ratio.is_finite()
             && self.layout_lag_ratio >= 0.0
-            // Each member retains one prepared metadata snapshot. Larger
-            // compositions preserve the existing bounded serial pipeline.
+            && !self.animations.is_empty()
             && self.animations.len() <= 32
-            && self.animations.iter().all(|animation| {
-                crate::continuation::native_preparation_supported(animation.as_ref())
-            })
     }
 
     fn duration_scale(&self) -> f64 {

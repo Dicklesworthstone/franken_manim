@@ -64,7 +64,9 @@ fn compare(mut stage: Stage, mut animations: Vec<Box<dyn Animation>>) {
     clock.advance_frames(7).unwrap();
     stage.set_time_from_clock(clock.now().to_f64());
     let mut open = open_play(&mut stage, &clock, &mut animations).unwrap();
+    let before = stage.snapshot().to_bytes().unwrap();
     let program = PureSegment::freeze(&stage, &clock, &rng, &animations, &open).unwrap();
+    assert_eq!(stage.snapshot().to_bytes().unwrap(), before);
     let mut expected = Vec::new();
     advance_play(
         &mut stage,
@@ -748,6 +750,85 @@ fn native_succession_shared_source_topology_and_method_chain_match_serial_bits()
     }
 }
 
+fn nested_succession_chain(
+    lag: f64,
+    frames: Option<u64>,
+    final_alpha: f64,
+) -> (Stage, Vec<Box<dyn Animation>>) {
+    let (mut stage, mut members) = succession_chain(lag, frames.map(|_| 19), 0.35);
+    members[0].state_mut().config.final_alpha_value = final_alpha;
+    let source = stage.roots()[0];
+    let target = stage.copy_family(source).unwrap();
+    stage.shift(target, [1.0, -0.5, 0.0]);
+    let first = Transform::new(source, target).with_config(AnimConfig {
+        run_time: 0.23,
+        run_time_frames: frames.map(|_| 7),
+        final_alpha_value: 0.4,
+        ..AnimConfig::default()
+    });
+    let mut last = fmn_anim::prepare_animation(
+        source.animate().shift([-0.5, 0.8, 0.0]).unwrap(),
+        &mut stage,
+    )
+    .unwrap();
+    last.state_mut().config.run_time = 0.11;
+    last.state_mut().config.run_time_frames = frames.map(|_| 3);
+    let nested = Succession::with_lag_ratio(&mut stage, vec![Box::new(first), last], lag).unwrap();
+    members.push(Box::new(nested));
+    let mut outer = Succession::with_lag_ratio(&mut stage, members, lag).unwrap();
+    if let Some(frames) = frames {
+        outer = outer.with_run_time_frames(frames);
+    }
+    (stage, vec![Box::new(outer)])
+}
+
+#[test]
+fn nested_native_successions_match_serial_samples_on_every_worker_count() {
+    for lag in [0.0, 0.5, 1.0, 1.5] {
+        for frames in [None, Some(3), Some(23)] {
+            for final_alpha in [0.35, 1.0] {
+                let (stage, animations) = nested_succession_chain(lag, frames, final_alpha);
+                compare(stage, animations);
+            }
+        }
+    }
+}
+
+#[test]
+fn nested_native_successions_keep_zero_windows_and_coarse_crossings() {
+    for lag in [0.0, 0.3, 1.0, 1.5] {
+        for frames in [1, 3, 11] {
+            let mut stage = Stage::new();
+            let source = object(&mut stage, 0.0);
+            let mut outer: Vec<Box<dyn Animation>> = Vec::new();
+            for durations in [[0_u32, 0, 0], [0, 1, 0], [2, 0, 1]] {
+                let mut children: Vec<Box<dyn Animation>> = Vec::new();
+                for duration in durations {
+                    let target = stage.copy_family(source).unwrap();
+                    stage.shift(target, [f64::from(duration + 1), 0.5, 0.0]);
+                    children.push(Box::new(Transform::new(source, target).with_config(
+                        AnimConfig {
+                            run_time_frames: Some(u64::from(duration)),
+                            rate_func: RateFunc::linear(),
+                            final_alpha_value: 0.4,
+                            ..AnimConfig::default()
+                        },
+                    )));
+                }
+                let mut inner = Succession::with_lag_ratio(&mut stage, children, lag).unwrap();
+                inner.state_mut().config.final_alpha_value = 0.35;
+                inner.state_mut().config.time_span = Some((0.25 / 30.0, 1.75 / 30.0));
+                outer.push(Box::new(inner));
+            }
+            let mut sequence = Succession::with_lag_ratio(&mut stage, outer, lag)
+                .unwrap()
+                .with_run_time_frames(frames);
+            sequence.state_mut().config.time_span = Some((0.5 / 30.0, 2.5 / 30.0));
+            compare(stage, vec![Box::new(sequence)]);
+        }
+    }
+}
+
 #[test]
 fn native_succession_zero_windows_and_skipped_members_preserve_final_alpha() {
     for lag in [0.0, 0.3, 1.0, 1.5] {
@@ -845,85 +926,245 @@ fn native_succession_keeps_exact_boundaries_above_f64_integer_precision() {
 }
 
 #[test]
-fn native_succession_finish_preserves_owner_state_and_never_grants_generic_purity() {
-    let (mut serial, mut serial_animations) = succession_chain(1.0, Some(19), 0.35);
-    let (mut native, mut native_animations) = succession_chain(1.0, Some(19), 0.35);
-    // Include non-frame final alpha and removal in the real owner's epilogue.
-    serial_animations[0].state_mut().config.final_alpha_value = 0.4;
-    native_animations[0].state_mut().config.final_alpha_value = 0.4;
-    serial_animations[0].state_mut().config.remover = true;
-    native_animations[0].state_mut().config.remover = true;
-    let rng = RngRoot::from_seed(91);
-    let mut serial_clock = RationalFrameClock::new(30).unwrap();
-    let mut native_clock = serial_clock;
-    let mut serial_open = open_play(&mut serial, &serial_clock, &mut serial_animations).unwrap();
-    let mut native_open = open_play(&mut native, &native_clock, &mut native_animations).unwrap();
-    assert!(!native_open.report().purity.is_pure());
-    assert!(native_open.report().begin_state.is_some());
-    let before = native.snapshot().to_bytes().unwrap();
-    let program = PureSegment::freeze(
-        &native,
-        &native_clock,
-        &rng,
-        &native_animations,
-        &native_open,
-    )
-    .unwrap();
-    assert_eq!(native.snapshot().to_bytes().unwrap(), before);
-    assert!(
-        fmn_anim::reconstruct_pure_frame(
-            &mut native,
-            &mut native_animations,
-            native_open.report(),
-            &rng,
-            &program.job(1).unwrap().sample(),
-        )
-        .is_err()
-    );
-    assert!(
-        program
-            .try_advance_on_owner(
-                &mut native,
-                &mut native_clock,
-                &rng,
-                &mut native_animations,
-                &mut native_open,
-                u64::MAX,
-            )
-            .unwrap()
-            .is_none()
-    );
-    assert_eq!(native.snapshot().to_bytes().unwrap(), before);
-    assert_eq!((native_clock.now().frames(), native_open.stepped()), (0, 0));
-    advance_play(
-        &mut serial,
-        &mut serial_clock,
-        &rng,
-        &mut serial_animations,
-        &mut serial_open,
-        program.frame_count(),
-        &mut |_| {},
-    )
-    .unwrap();
-    finish_open_play(&mut serial, &mut serial_animations, serial_open).unwrap();
-    for frame in (1..=program.frame_count()).rev() {
-        let _ = program.job(frame).unwrap().materialize();
+fn nested_native_successions_preserve_large_and_fractional_frame_positions() {
+    let boundary = (1_i64 << 53) + 1;
+    for compressed in [false, true] {
+        let mut stage = Stage::new();
+        let source = object(&mut stage, 0.0);
+        let mut children: Vec<Box<dyn Animation>> = Vec::new();
+        for (frames, offset) in [(boundary as u64, 2.0), (1, 4.0)] {
+            let target = stage.copy_family(source).unwrap();
+            stage.shift(target, [offset, 0.0, 0.0]);
+            children.push(Box::new(Transform::new(source, target).with_config(
+                AnimConfig {
+                    run_time_frames: Some(frames),
+                    rate_func: RateFunc::linear(),
+                    ..AnimConfig::default()
+                },
+            )));
+        }
+        let inner = Succession::new(&mut stage, children).unwrap();
+        let target = stage.copy_family(source).unwrap();
+        stage.shift(target, [6.0, 0.0, 0.0]);
+        let last = Transform::new(source, target).with_config(AnimConfig {
+            run_time_frames: Some(1),
+            rate_func: RateFunc::linear(),
+            ..AnimConfig::default()
+        });
+        let mut sequence =
+            Succession::new(&mut stage, vec![Box::new(inner), Box::new(last)]).unwrap();
+        if compressed {
+            sequence = sequence.with_run_time_frames(3);
+        }
+        let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(sequence)];
+        let clock = RationalFrameClock::new(24).unwrap();
+        let open = open_play(&mut stage, &clock, &mut animations).unwrap();
+        let program =
+            PureSegment::freeze(&stage, &clock, &RngRoot::from_seed(61), &animations, &open)
+                .unwrap();
+        let samples = if compressed {
+            vec![1, 2, 3]
+        } else {
+            vec![boundary - 1, boundary, boundary + 1, boundary + 2]
+        };
+        for frame in samples {
+            animations[0]
+                .interpolate_at_position(
+                    &mut stage,
+                    &fmn_anim::FramePosition::from_frame(frame),
+                    24,
+                )
+                .unwrap();
+            let job = program.job(frame).unwrap();
+            stage.set_time_from_clock(job.time().to_f64());
+            assert_eq!(facts(&job.materialize()), facts(&stage), "frame={frame}");
+        }
+        finish_open_play(&mut stage, &mut animations, open).unwrap();
     }
-    program
-        .finish_on_owner(
-            &mut native,
-            &mut native_clock,
-            &mut native_animations,
-            native_open,
+}
+
+#[test]
+fn nested_native_successions_bound_total_snapshots_and_depth_before_preparation() {
+    for (phases, depth, admitted) in [
+        (32_u32, 1, true),
+        (33, 1, false),
+        (1, 32, true),
+        (1, 33, false),
+    ] {
+        let mut stage = Stage::new();
+        let source = object(&mut stage, 0.0);
+        let mut groups: Vec<Box<dyn Animation>> = Vec::new();
+        for chunk in 0..phases.div_ceil(16) {
+            let mut members: Vec<Box<dyn Animation>> = Vec::new();
+            for index in chunk * 16..phases.min((chunk + 1) * 16) {
+                let target = stage.copy_family(source).unwrap();
+                stage.shift(target, [f64::from(index + 1), 0.0, 0.0]);
+                members.push(Box::new(Transform::new(source, target).with_config(
+                    AnimConfig {
+                        run_time_frames: Some(1),
+                        ..AnimConfig::default()
+                    },
+                )));
+            }
+            groups.push(Box::new(Succession::new(&mut stage, members).unwrap()));
+        }
+        let mut sequence = Succession::new(&mut stage, groups).unwrap();
+        for _ in 1..depth {
+            sequence = Succession::new(&mut stage, vec![Box::new(sequence)]).unwrap();
+        }
+        sequence = sequence.with_run_time_frames(2);
+        let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(sequence)];
+        let clock = RationalFrameClock::new(30).unwrap();
+        let open = open_play(&mut stage, &clock, &mut animations).unwrap();
+        let before = stage.snapshot().to_bytes().unwrap();
+        let program =
+            PureSegment::freeze(&stage, &clock, &RngRoot::from_seed(61), &animations, &open);
+        assert_eq!(program.is_ok(), admitted, "phases={phases}, depth={depth}");
+        assert_eq!(stage.snapshot().to_bytes().unwrap(), before);
+        assert_eq!(clock.now().frames(), 0);
+        if let Ok(program) = program {
+            assert_eq!(program.frame_count(), 2);
+            let _ = program.job(2).unwrap().materialize();
+        }
+        finish_open_play(&mut stage, &mut animations, open).unwrap();
+    }
+}
+
+#[test]
+fn nested_native_successions_preserve_effect_and_eager_alias_refusals() {
+    for case in 0..6 {
+        let mut stage = Stage::new();
+        let source = object(&mut stage, 0.0);
+        let target = stage.copy_family(source).unwrap();
+        stage.shift(target, [1.0, 0.0, 0.0]);
+        let mut view = None;
+        let mut child: Box<dyn Animation> = Box::new(Transform::new(source, target));
+        match case {
+            0 => {
+                stage.add_dt_updater(target, |_, _, _| {}, false).unwrap();
+            }
+            1 => view = Some(stage.get_mut(target).unwrap().buffer.export_view(false)),
+            2 => child.state_mut().config.rate_func = RateFunc::Base(|alpha| alpha * alpha),
+            3 => {
+                let path = stage.add(Mobject::vector_from_points(&[
+                    [0.0, 0.0, 0.0],
+                    [0.5, 0.5, 0.0],
+                    [1.0, 0.0, 0.0],
+                ]));
+                child = Box::new(fmn_anim::MoveAlongPath::new(source, path));
+            }
+            4 => {
+                let sequence = Succession::new(&mut stage, vec![child]).unwrap();
+                child =
+                    Box::new(AnimationGroup::new(&mut stage, vec![Box::new(sequence)]).unwrap());
+            }
+            5 => {
+                let other = Box::new(Transform::new(source, target));
+                child = Box::new(AnimationGroup::new(&mut stage, vec![child, other]).unwrap());
+            }
+            _ => unreachable!(),
+        }
+        let inner = Succession::new(&mut stage, vec![child]).unwrap();
+        let outer = Succession::new(&mut stage, vec![Box::new(inner)]).unwrap();
+        let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(outer)];
+        let clock = RationalFrameClock::new(30).unwrap();
+        let open = open_play(&mut stage, &clock, &mut animations).unwrap();
+        let before = stage.snapshot().to_bytes().unwrap();
+        assert!(
+            PureSegment::freeze(&stage, &clock, &RngRoot::from_seed(61), &animations, &open)
+                .is_err(),
+            "case={case}"
+        );
+        assert_eq!(stage.snapshot().to_bytes().unwrap(), before, "case={case}");
+        finish_open_play(&mut stage, &mut animations, open).unwrap();
+        drop(view);
+    }
+}
+
+#[test]
+fn native_succession_finish_preserves_owner_state_and_never_grants_generic_purity() {
+    for make_scene in [succession_chain, nested_succession_chain] {
+        let (mut serial, mut serial_animations) = make_scene(1.0, Some(19), 0.35);
+        let (mut native, mut native_animations) = make_scene(1.0, Some(19), 0.35);
+        // Include non-frame final alpha and removal in the real owner's epilogue.
+        serial_animations[0].state_mut().config.final_alpha_value = 0.4;
+        native_animations[0].state_mut().config.final_alpha_value = 0.4;
+        serial_animations[0].state_mut().config.remover = true;
+        native_animations[0].state_mut().config.remover = true;
+        let rng = RngRoot::from_seed(91);
+        let mut serial_clock = RationalFrameClock::new(30).unwrap();
+        let mut native_clock = serial_clock;
+        let mut serial_open =
+            open_play(&mut serial, &serial_clock, &mut serial_animations).unwrap();
+        let mut native_open =
+            open_play(&mut native, &native_clock, &mut native_animations).unwrap();
+        assert!(!native_open.report().purity.is_pure());
+        assert!(native_open.report().begin_state.is_some());
+        let before = native.snapshot().to_bytes().unwrap();
+        let program = PureSegment::freeze(
+            &native,
+            &native_clock,
+            &rng,
+            &native_animations,
+            &native_open,
         )
         .unwrap();
-    assert_eq!(facts(&native), facts(&serial));
-    assert_eq!(native_clock.now(), serial_clock.now());
-    // This includes unrooted starting copies, family topology, flags and locks.
-    assert_eq!(
-        native.snapshot().to_bytes().unwrap(),
-        serial.snapshot().to_bytes().unwrap()
-    );
+        assert_eq!(native.snapshot().to_bytes().unwrap(), before);
+        assert!(
+            fmn_anim::reconstruct_pure_frame(
+                &mut native,
+                &mut native_animations,
+                native_open.report(),
+                &rng,
+                &program.job(1).unwrap().sample(),
+            )
+            .is_err()
+        );
+        assert!(
+            program
+                .try_advance_on_owner(
+                    &mut native,
+                    &mut native_clock,
+                    &rng,
+                    &mut native_animations,
+                    &mut native_open,
+                    u64::MAX,
+                )
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(native.snapshot().to_bytes().unwrap(), before);
+        assert_eq!((native_clock.now().frames(), native_open.stepped()), (0, 0));
+        advance_play(
+            &mut serial,
+            &mut serial_clock,
+            &rng,
+            &mut serial_animations,
+            &mut serial_open,
+            program.frame_count(),
+            &mut |_| {},
+        )
+        .unwrap();
+        finish_open_play(&mut serial, &mut serial_animations, serial_open).unwrap();
+        for frame in (1..=program.frame_count()).rev() {
+            let _ = program.job(frame).unwrap().materialize();
+        }
+        program
+            .finish_on_owner(
+                &mut native,
+                &mut native_clock,
+                &mut native_animations,
+                native_open,
+            )
+            .unwrap();
+        assert_eq!(facts(&native), facts(&serial));
+        assert_eq!(native_clock.now(), serial_clock.now());
+        // This includes unrooted starting copies, family topology, flags and locks.
+        assert_eq!(
+            native.snapshot().to_bytes().unwrap(),
+            serial.snapshot().to_bytes().unwrap()
+        );
+    }
 }
 
 #[test]
@@ -968,30 +1209,37 @@ fn native_succession_refuses_unknown_lifecycles_before_private_preparation() {
         }
     }
 
-    let mut stage = Stage::new();
-    let first = transform(&mut stage, -2.0, 0.2);
-    let source = object(&mut stage, 2.0);
-    let target = stage.copy_family(source).unwrap();
-    stage.shift(target, [1.0, 0.0, 0.0]);
-    let begins = Rc::new(Cell::new(0));
-    let finishes = Rc::new(Cell::new(0));
-    let second = Effectful {
-        inner: Transform::new(source, target),
-        begin: Rc::clone(&begins),
-        finish: Rc::clone(&finishes),
-    };
-    let sequence = Succession::new(&mut stage, vec![first, Box::new(second)]).unwrap();
-    let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(sequence)];
-    let clock = RationalFrameClock::new(30).unwrap();
-    let open = open_play(&mut stage, &clock, &mut animations).unwrap();
-    let before = stage.snapshot().to_bytes().unwrap();
-    assert!(
-        PureSegment::freeze(&stage, &clock, &RngRoot::from_seed(61), &animations, &open).is_err()
-    );
-    assert_eq!((begins.get(), finishes.get()), (0, 0));
-    assert_eq!(stage.snapshot().to_bytes().unwrap(), before);
-    finish_open_play(&mut stage, &mut animations, open).unwrap();
-    assert_eq!((begins.get(), finishes.get()), (1, 1));
+    for nested in [false, true] {
+        let mut stage = Stage::new();
+        let first = transform(&mut stage, -2.0, 0.2);
+        let source = object(&mut stage, 2.0);
+        let target = stage.copy_family(source).unwrap();
+        stage.shift(target, [1.0, 0.0, 0.0]);
+        let begins = Rc::new(Cell::new(0));
+        let finishes = Rc::new(Cell::new(0));
+        let second = Effectful {
+            inner: Transform::new(source, target),
+            begin: Rc::clone(&begins),
+            finish: Rc::clone(&finishes),
+        };
+        let sequence = Succession::new(&mut stage, vec![first, Box::new(second)]).unwrap();
+        let mut sequence: Box<dyn Animation> = Box::new(sequence);
+        if nested {
+            sequence = Box::new(Succession::new(&mut stage, vec![sequence]).unwrap());
+        }
+        let mut animations = vec![sequence];
+        let clock = RationalFrameClock::new(30).unwrap();
+        let open = open_play(&mut stage, &clock, &mut animations).unwrap();
+        let before = stage.snapshot().to_bytes().unwrap();
+        assert!(
+            PureSegment::freeze(&stage, &clock, &RngRoot::from_seed(61), &animations, &open)
+                .is_err()
+        );
+        assert_eq!((begins.get(), finishes.get()), (0, 0));
+        assert_eq!(stage.snapshot().to_bytes().unwrap(), before);
+        finish_open_play(&mut stage, &mut animations, open).unwrap();
+        assert_eq!((begins.get(), finishes.get()), (1, 1));
+    }
 }
 
 #[test]
@@ -1114,40 +1362,42 @@ fn native_succession_dispatch_uses_jobs_and_sink_refusal_keeps_serial_packets() 
         }
     }
 
-    let mut outcomes = Vec::new();
-    for (allow_pure, accept) in [(false, false), (true, true), (true, false)] {
-        let (mut stage, mut animations) = succession_chain(0.5, Some(17), 0.35);
-        let mut clock = RationalFrameClock::new(30).unwrap();
-        let mut capture = Capture {
-            accept,
-            offered: 0,
-            ordinary: 0,
-            frames: Vec::new(),
-        };
-        let mut boundaries = 0;
-        let report = play_segment_with_pure_dispatch(
-            &mut stage,
-            &mut clock,
-            &RngRoot::from_seed(61),
-            &mut animations,
-            false,
-            allow_pure,
-            &mut |_, _| boundaries += 1,
-            &mut capture,
-        )
-        .unwrap();
-        assert_eq!(capture.offered, usize::from(allow_pure));
-        let ordinary = if allow_pure && accept { 0 } else { 17 };
-        assert_eq!(capture.ordinary, ordinary);
-        assert_eq!(boundaries, ordinary);
-        assert!(!report.purity.is_pure());
-        outcomes.push((
-            capture.frames,
-            facts(&stage),
-            stage.snapshot().to_bytes().unwrap(),
-            clock.now(),
-        ));
+    for make_scene in [succession_chain, nested_succession_chain] {
+        let mut outcomes = Vec::new();
+        for (allow_pure, accept) in [(false, false), (true, true), (true, false)] {
+            let (mut stage, mut animations) = make_scene(0.5, Some(17), 0.35);
+            let mut clock = RationalFrameClock::new(30).unwrap();
+            let mut capture = Capture {
+                accept,
+                offered: 0,
+                ordinary: 0,
+                frames: Vec::new(),
+            };
+            let mut boundaries = 0;
+            let report = play_segment_with_pure_dispatch(
+                &mut stage,
+                &mut clock,
+                &RngRoot::from_seed(61),
+                &mut animations,
+                false,
+                allow_pure,
+                &mut |_, _| boundaries += 1,
+                &mut capture,
+            )
+            .unwrap();
+            assert_eq!(capture.offered, usize::from(allow_pure));
+            let ordinary = if allow_pure && accept { 0 } else { 17 };
+            assert_eq!(capture.ordinary, ordinary);
+            assert_eq!(boundaries, ordinary);
+            assert!(!report.purity.is_pure());
+            outcomes.push((
+                capture.frames,
+                facts(&stage),
+                stage.snapshot().to_bytes().unwrap(),
+                clock.now(),
+            ));
+        }
+        assert_eq!(outcomes[0], outcomes[1]);
+        assert_eq!(outcomes[0], outcomes[2]);
     }
-    assert_eq!(outcomes[0], outcomes[1]);
-    assert_eq!(outcomes[0], outcomes[2]);
 }
