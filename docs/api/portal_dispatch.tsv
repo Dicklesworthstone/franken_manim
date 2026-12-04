@@ -1175,7 +1175,7 @@ VMobject.set_anti_alias_width	VMobject	bootstrap	1	bootstrap
 VMobject.set_backstroke	VMobject	bootstrap	1	bootstrap
 VMobject.set_color	VMobject	bootstrap	1	bootstrap
 VMobject.set_color_by_code	Mobject	bootstrap	1	bootstrap
-VMobject.set_color_by_proportion	VMobject	placeholder	1	placeholder
+VMobject.set_color_by_proportion	VMobject	fmn_python.functional_color	1	fmn_python.functional_color
 VMobject.set_data	Mobject	bootstrap	1	bootstrap
 VMobject.set_fill	VMobject	bootstrap	1	bootstrap
 VMobject.set_flat_stroke	VMobject	bootstrap	1	bootstrap

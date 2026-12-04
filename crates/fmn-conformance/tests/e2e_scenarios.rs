@@ -8158,6 +8158,13 @@ fn python_streamline_colors_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenario
     Ok(RunOutcome::ok().with_counter("python_streamline_color_checks", checks))
 }
 
+fn python_proportional_colors_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    let checks = manimlib::run_portal_gauntlet_proportional_colors()
+        .map_err(|error| fail(format!("Python proportional stroke colors: {error}")))?;
+    ctx.event(LogEvent::new("e2e.python.proportional_colors").field("checks", checks));
+    Ok(RunOutcome::ok().with_counter("python_proportional_color_checks", checks))
+}
+
 fn python_time_varying_copies_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
     let checks = manimlib::run_portal_gauntlet_time_varying_copies()
         .map_err(|error| fail(format!("Python time-varying field copies: {error}")))?;
@@ -23604,6 +23611,20 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         )],
     ));
     specs.push(spec(
+        "render_matrix.python_proportional_colors.v1",
+        ScenarioClass::RenderMatrix,
+        Surface::PythonInProcess,
+        Invocation::new(python_proportional_colors_run),
+        vec![
+            Assertion::ExitCode(0),
+            counter_eq("python_proportional_color_checks", 10),
+        ],
+        vec![LogExpect::span_present(
+            "e2e.python.proportional_colors",
+            vec![FieldPred::u64_eq("checks", 10)],
+        )],
+    ));
+    specs.push(spec(
         "lifecycle.python_time_varying_copies.v1",
         ScenarioClass::LifecycleDrill,
         Surface::PythonInProcess,
@@ -27061,6 +27082,17 @@ fn python_streamline_colors_scenario_passes() {
         .into_iter()
         .find(|scenario| scenario.name == "render_matrix.python_streamline_colors.v1")
         .expect("Python streamline colors are registered");
+    let report = Runner::from_env().run(scenario);
+    assert!(report.is_pass(), "{}", report.summary());
+}
+
+/// Proportional stroke gradients preserve authored semantics and native output.
+#[test]
+fn python_proportional_colors_scenario_passes() {
+    let scenario = catalog()
+        .into_iter()
+        .find(|scenario| scenario.name == "render_matrix.python_proportional_colors.v1")
+        .expect("Python proportional colors are registered");
     let report = Runner::from_env().run(scenario);
     assert!(report.is_pass(), "{}", report.summary());
 }

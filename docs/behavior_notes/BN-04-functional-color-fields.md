@@ -37,6 +37,43 @@ record layouts, bound views, mixed families, shared children, override dispatch,
 invalid-input recovery and actual rendered stroke pixels. Full fill pixel and
 animation witnesses are described in `BN-06-analytic-fill.md`.
 
+## Proportional stroke gradients
+
+`VMobject.set_color_by_proportion(prop_to_color)` samples a callable at evenly
+spaced positions from zero to one, once for each point of the receiver. It
+passes the resulting colors to the receiver's public `set_stroke` method.
+The existing stroke setter applies that gradient to descendants, including
+children with different point counts; the callback is not sampled separately
+for each descendant. Fill colors, stroke opacity and stroke width retain their
+existing values.
+
+```python
+curve.set_color_by_proportion(
+    lambda alpha: interpolate_color(BLUE, RED, alpha)
+)
+```
+
+A one-point receiver samples only zero. An empty receiver performs no callback
+or paint write, even when it has point-bearing descendants. This deliberately
+fixes the pinned Reference's empty-color assignment failure. Apply the method
+to a point-bearing child when a group itself has no points.
+
+Each returned color is normalized and copied before the next callback runs.
+Colors use the existing hex, RGB/RGBA and public `get_rgb()` conversion paths;
+RGB channels must be finite and f32-representable. The callback's alpha channel,
+if supplied, does not replace the existing stroke opacity.
+The complete gradient is validated before the single public stroke-setter
+call. Invalid colors and late callback exceptions therefore do not publish a
+partial gradient. Reentrant coloring and callback-induced changes to family,
+geometry or stroke state invalidate the pending gradient; authored side
+effects remain intact. Preparation allows at most 1,048,576 family rows,
+including the style-default row of each point-free member. Public setter
+overrides retain responsibility for their own side effects and failures.
+
+Coverage is in `test_proportional_color_protocol.py` and the native
+`ProportionalColorTests` in `functional_color.py`. The native witness is also
+registered as `render_matrix.python_proportional_colors.v1` in the Gauntlet.
+
 ## StreamLines magnitude color maps
 
 `StreamLines(..., color_map=callable)` supports authored magnitude coloring

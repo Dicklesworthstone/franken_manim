@@ -29,15 +29,15 @@ Generated from `API_SCHEMA.tsv` (extracted from the pinned Reference) and `API_O
 
 ## Parity Ledger coverage
 
-The single Ledger contains 2512 rows: 2275 Python symbols, 34 Reference CLI flags, 42 FrankenManim-native CLI flags, 5 CLI commands, and 156 config keys. Its reviewed-identity ratchet is `1e8928c4e1cd2398f1fcfe902f52593b658a3c4b862a79824b8fa786674e90e9`.
+The single Ledger contains 2512 rows: 2275 Python symbols, 34 Reference CLI flags, 42 FrankenManim-native CLI flags, 5 CLI commands, and 156 config keys. Its reviewed-identity ratchet is `354360f9fd60981f1218603b55a5579457912aa0ef9982baf392a139dc8938d6`.
 
 ## Semantic tiers (§16.1)
 
 | Status | Ledger rows |
 |---|---|
 | same | 2001 |
-| improved | 191 |
-| tiered | 125 |
+| improved | 192 |
+| tiered | 124 |
 | excluded | 193 |
 | unreviewed | 2 |
 

@@ -15113,6 +15113,28 @@ pub fn run_portal_gauntlet_streamline_colors() -> Result<u64, String> {
     })
 }
 
+/// Exercise proportional stroke gradients through native record views,
+/// authored callback failures, animation and rendered pixels.
+#[cfg(any(test, feature = "gauntlet"))]
+pub fn run_portal_gauntlet_proportional_colors() -> Result<u64, String> {
+    with_python_test_module("proportional colors Gauntlet", |py, _module, globals| {
+        globals
+            .set_item("_fmn_proportion_only", true)
+            .map_err(|error| error.to_string())?;
+        let source = CString::new(include_str!("../tests/functional_color.py"))
+            .expect("proportional color suite contains no NUL");
+        py.run(source.as_c_str(), Some(globals), Some(globals))
+            .inspect_err(|error| error.print(py))
+            .map_err(|error| error.to_string())?;
+        globals
+            .get_item("_fmn_proportion_checks")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "proportional color suite emitted no case count".to_owned())?
+            .extract::<u64>()
+            .map_err(|error| error.to_string())
+    })
+}
+
 /// Verify that copied time-varying fields evaluate their own clocks, using
 /// independent native vector-field geometry and actual captured pixels.
 #[cfg(feature = "gauntlet")]
@@ -16712,6 +16734,13 @@ mod tests {
                     .expect("native creation phases and failure ownership");
             }
         });
+    }
+
+    #[test]
+    fn production_proportional_color_acceptance_suite() {
+        let checks = run_portal_gauntlet_proportional_colors()
+            .expect("native proportional stroke colors preserve paint and lifecycle");
+        assert_eq!(checks, 10);
     }
 
     #[test]

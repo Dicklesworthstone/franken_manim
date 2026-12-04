@@ -7,6 +7,8 @@ never publishes an engine-authored partial family recoloring.
 """
 from __future__ import annotations
 
+from operator import index
+
 from .invocation import InvocationGuard
 
 _MAX_POINTS = 1_048_576
@@ -29,6 +31,25 @@ def _colors(np, value, count, channels):
         raise ValueError("callable colors must be finite and f32-representable")
     # Own the result before another callback can mutate its aliased source.
     return np.array(array, dtype=np.float32, copy=True)
+
+
+def _stroke_color(np, value, convert):
+    if not isinstance(value, str):
+        get_rgb = getattr(value, "get_rgb", None)
+        value = np.asarray(get_rgb() if callable(get_rgb) else value)
+        # Refuse complex/object data before the existing converter can coerce
+        # it to floats and discard information. Scalar Color objects still
+        # use their public get_rgb hook exactly once.
+        if value.dtype.kind not in "biuf":
+            raise TypeError("proportional colors must have real numeric RGB channels")
+    rgb = np.asarray(convert(value))
+    if rgb.shape != (3,):
+        raise ValueError("proportional colors must supply three RGB channels")
+    if not np.isfinite(rgb).all() or np.any(np.abs(rgb) > np.finfo(np.float32).max):
+        raise ValueError("proportional colors must be finite and f32-representable")
+    # Keep the existing stroke resolver's precision until its final record
+    # write, while freezing a callback's mutable result before the next call.
+    return np.array(rgb, dtype=float, copy=True)
 
 
 def install_functional_color(native):
@@ -104,10 +125,64 @@ def install_functional_color(native):
             raise TypeError("RGB color opacity must be a real number")
         return apply(self, func, recurse, opacity)
 
-    for name, method in (("set_color_by_rgba_func", set_color_by_rgba_func),
-                         ("set_color_by_rgb_func", set_color_by_rgb_func)):
+    def set_color_by_proportion(self, prop_to_color):
+        if not callable(prop_to_color):
+            raise TypeError("proportional color field must be callable")
+        count = index(self.get_num_points())
+        if not 0 <= count <= _MAX_POINTS:
+            raise ValueError("proportional color field exceeds its point budget")
+        # An empty receiver has no sampled gradient to forward. In particular,
+        # leave a point-free group's descendants and style defaults alone.
+        if count == 0:
+            return self
+        # Match set_stroke's real write family, not an authored get_family
+        # override that could hide a later invalid destination.
+        members = tuple(namespace["_family_preorder"](self))
+        with _color_edit(members):
+            snapshots, total = [], 0
+            for mob in members:
+                points = mob.get_points()
+                total += max(1, len(points))
+                if total > _MAX_POINTS:
+                    raise ValueError("proportional color family exceeds its point budget")
+                data = mob._style_data()
+                if "stroke_rgba" not in (data.dtype.names or ()):
+                    raise TypeError("mobject record schema has no native stroke color field")
+                if data["stroke_rgba"].shape != (len(data), 4):
+                    raise ValueError("native stroke colors must contain four channels per point")
+                if not data["stroke_rgba"].flags.writeable:
+                    raise ValueError("native stroke color field is not writable")
+                snapshots.append((mob, np.array(points, copy=True), np.array(data, copy=True)))
+                # A native ndarray owns a record-view lease. Only the copies
+                # may survive into authored code: a private lease would change
+                # affine edits from retained placements to eager f32 baking.
+                del points, data
+            # The Reference samples the receiver, then sends that one gradient
+            # through the ordinary stroke setter's family interpolation.
+            colors = [_stroke_color(np, prop_to_color(a), namespace["_color_to_rgb"])
+                      for a in np.linspace(0, 1, count)]
+            now = tuple(namespace["_family_preorder"](self))
+            if tuple(map(id, now)) != tuple(map(id, members)):
+                raise RuntimeError("mobject family changed while evaluating its color field")
+            for mob, points, before in snapshots:
+                if not np.array_equal(mob.get_points(), points):
+                    raise RuntimeError("mobject geometry changed while evaluating its color field")
+                current = mob._style_data()
+                if current.dtype != before.dtype or not np.array_equal(current, before):
+                    raise RuntimeError("mobject paint or layout changed while evaluating its color field")
+                if not current["stroke_rgba"].flags.writeable:
+                    raise RuntimeError("mobject stroke color became read-only during field evaluation")
+                del current
+            self.set_stroke(color=colors)
+        return self
+
+    for owner, name, method in (
+        (Mobject, "set_color_by_rgba_func", set_color_by_rgba_func),
+        (Mobject, "set_color_by_rgb_func", set_color_by_rgb_func),
+        (namespace["VMobject"], "set_color_by_proportion", set_color_by_proportion),
+    ):
         method.__name__ = name
-        method.__qualname__ = Mobject.__qualname__ + "." + name
-        method.__module__ = Mobject.__module__
-        setattr(Mobject, name, method)
+        method.__qualname__ = owner.__qualname__ + "." + name
+        method.__module__ = owner.__module__
+        setattr(owner, name, method)
     namespace["_FMN_FUNCTIONAL_COLOR_INSTALLED"] = True
