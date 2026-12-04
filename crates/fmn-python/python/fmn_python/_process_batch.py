@@ -24,13 +24,18 @@ from ._process_receipt import (
 
 _worker_teardown = local()
 
+# A complete receipt ends authored work. Let optional teardown and interpreter
+# finalizers finish naturally before using the ordinary concurrent escalation
+# clock. This limit never applies to an executing scene or a partial receipt.
+_RECEIPT_SHUTDOWN_GRACE_SECONDS = 2.0
+
 
 def _defer_until_receipted(callback):
     """Defer optional worker teardown until its immutable outcome is sent.
 
     Outside a disposable worker the caller retains ordinary synchronous
     ownership. These callbacks never create or validate publication receipts;
-    the coordinator may stop them under the existing shutdown deadline.
+    the coordinator may stop them under the post-receipt shutdown deadline.
     """
     callbacks = getattr(_worker_teardown, "callbacks", None)
     if callbacks is None:
@@ -265,6 +270,10 @@ def run_process_jobs(jobs, worker, *, workers, continue_on_error=False,
     on_result(index, row) runs in completion order in the parent. Fail-fast
     stops admission, but lets already running jobs finish and keeps receipts.
     Timeout is per job (including interpreter startup), not a batch deadline.
+    A complete valid receipt ends that timeout and starts a separate two-second
+    natural-shutdown grace period, followed by the ordinary cancellation
+    escalation if needed. Finalizers cannot indefinitely occupy worker slots;
+    stopping them does not change the already reported outcome.
     Interrupt/observer exceptions carry process_batch_outcomes after cleanup.
     Cancellation escalates concurrently while other workers remain supervised.
     On POSIX, crashed/cancelled workers' acknowledged private groups are stopped;
@@ -287,7 +296,7 @@ def run_process_jobs(jobs, worker, *, workers, continue_on_error=False,
         raise TypeError("worker must be callable")
     job_timeout = validate_job_timeout(job_timeout)
     rows = [{"status": "not_run", "result": None, "error": None} for _ in jobs]
-    active, started, cancelling = {}, {}, {}
+    active, started, receipted, cancelling = {}, {}, {}, {}
     timed_out = set()
     next_job, stopped = 0, False
     try:
@@ -312,6 +321,11 @@ def run_process_jobs(jobs, worker, *, workers, continue_on_error=False,
                 process, connection, row = item
                 if row is None and connection in ready:
                     item[2] = row = _receive(connection)
+                if row is not None and not connection.failed:
+                    # Begin on the complete receipt, never on process startup
+                    # or the group acknowledgement. Once owned, the outcome
+                    # cannot become a render timeout during interpreter exit.
+                    receipted.setdefault(index, time.monotonic())
                 # A timeout's own cleanup SIGINT may return a cancelled row.
                 # It becomes a timeout failure after cleanup, not a user request
                 # to stop unrelated work. Genuine worker cancellation still stops
@@ -319,7 +333,7 @@ def run_process_jobs(jobs, worker, *, workers, continue_on_error=False,
                 if row is not None and ((row["status"] == "cancelled" and index not in timed_out)
                                         or (row["status"] != "succeeded" and not continue_on_error)):
                     stopped = True
-                if (index not in cancelling and job_timeout is not None
+                if (index not in cancelling and index not in receipted and job_timeout is not None
                         and time.monotonic() - started[index] >= job_timeout and process.is_alive()):
                     cancelling[index] = _begin_cancel(item)
                     # Pause fail-fast admission while cleanup determines the
@@ -330,6 +344,13 @@ def run_process_jobs(jobs, worker, *, workers, continue_on_error=False,
                 elif index not in cancelling and connection.failed:
                     # Invalid framing is a broken worker protocol, not an
                     # invitation to wait indefinitely for interpreter teardown.
+                    cancelling[index] = _begin_cancel(item)
+                elif (index not in cancelling and index in receipted
+                        and time.monotonic() - receipted[index] >= _RECEIPT_SHUTDOWN_GRACE_SECONDS
+                        and process.is_alive()):
+                    # The terminal result is authoritative for every status.
+                    # Reuse bounded group cleanup without marking a timeout or
+                    # pausing admission to unrelated available worker slots.
                     cancelling[index] = _begin_cancel(item)
                 if index in cancelling and not _advance_cancel(item, cancelling[index]):
                     continue
@@ -353,6 +374,7 @@ def run_process_jobs(jobs, worker, *, workers, continue_on_error=False,
                     # the Process must not make error cleanup inspect a closed
                     # handle and abandon still-running siblings.
                     del active[index]
+                    receipted.pop(index, None)
                     cancelling.pop(index, None)
                     timed_out.discard(index)
                     try:

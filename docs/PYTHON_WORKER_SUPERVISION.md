@@ -21,6 +21,31 @@ the coordinator wait for an owner which has already died. Oversized or malformed
 wire data is a worker failure and triggers cancellation even when the caller
 has not supplied a job timeout. Completed receipts from other scenes survive.
 
+## Completed workers release their slots
+
+A complete, valid terminal receipt ends the scene's `job_timeout` and starts
+an independent two-second grace period for normal worker shutdown. Optional
+deferred cleanup and interpreter finalizers may finish during that period.
+If the worker remains alive, the supervisor uses the same concurrent
+SIGINT/SIGTERM/SIGKILL escalation described below. This also applies when
+`job_timeout` is omitted: a completed scene cannot indefinitely strand the
+remaining batch behind a stuck finalizer.
+
+The grace period begins when the coordinator receives the complete receipt,
+not at process startup, the group acknowledgement, or a partial body. It puts
+no new deadline on scene execution. A failure or cancellation already reported
+before the render timeout retains its original status, error and partial
+publication information during shutdown. A timeout already observed before
+the receipt retains its existing timeout semantics.
+
+Only reaped workers release their concurrency slots. The coordinator then
+delivers the retained result to its observer, allowing checkpoint publication
+and subsequent jobs to proceed. Receipt-triggered shutdown of a successful
+worker does not stop admission to other available slots. Fail-fast and authored
+cancellation retain their existing admission rules. Successful workers which
+exit normally do not trigger descendant cleanup just because an authored
+background process remains alive.
+
 ## Cancellation and descendants
 
 Every POSIX worker calls `setsid()` and acknowledges its private process group
@@ -81,6 +106,11 @@ observations, not renderer throughput or qualified performance-gate results.
 `test_process_receipts.py` tests framing and real spawned-process failures.
 `test_process_cancellation.py` checks real Linux descendant state, concurrent
 escalation, caller-group protection and preservation of partial/error outcomes.
+It also bounds stalled post-receipt teardown without a scene timeout, verifies
+that several completed workers share the shutdown grace, preserves failures
+and cancellations across a later timeout, and lets a long-running scene finish
+its own graceful interpreter cleanup. An independent subprocess watchdog
+terminates and fails these cases if the supervisor regresses.
 `test_process_rendering_native.py` renders actual moving PNG sequences, compares
 them byte-for-byte with sequential output, and verifies an actual GIF clip's
 bytes and digest after cooperative timeout. The unchanged d862adfb native CI

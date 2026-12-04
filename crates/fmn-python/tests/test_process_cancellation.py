@@ -28,7 +28,7 @@ from fmn_python._process_receipt import MAX_RECEIPT_BYTES, receipt_channel, send
 def _running(pid):
     try:
         status = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return False
     return status not in {"Z", "X"}
 
@@ -46,6 +46,11 @@ def _bad_writer(connection, data):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
     time.sleep(30)
+
+
+def _graceful_teardown(path):
+    time.sleep(1)
+    Path(path).write_text("finished")
 
 
 def worker(job):
@@ -73,6 +78,9 @@ def worker(job):
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         atexit.register(time.sleep, 30)
+    elif mode == "teardown_graceful":
+        import atexit
+        atexit.register(_graceful_teardown, root / f"teardown-{index}.done")
     if job.get("wait_for"):
         _wait_file(root / job["wait_for"])
     try:
@@ -81,7 +89,12 @@ def worker(job):
         # A scene can publish some output before cooperative cancellation.
         return {"status": "cancelled", "result": {"published": ["completed-clip"]},
                 "error": {"type": "KeyboardInterrupt", "message": "stopped", "notes": []}}
-    return {"status": "succeeded", "result": {"pid": os.getpid(), "pgid": os.getpgrp()}, "error": None}
+    status = job.get("status", "succeeded")
+    error = None if status == "succeeded" else {
+        "type": "ValueError" if status == "failed" else "KeyboardInterrupt",
+        "message": "authored terminal outcome", "notes": ["published before teardown"],
+    }
+    return {"status": status, "result": {"pid": os.getpid(), "pgid": os.getpgrp()}, "error": error}
 
 
 def _cleanup(root):
@@ -108,6 +121,7 @@ def run_case(case, directory):
         return {"root": str(root), "index": index, **options}
     started = time.monotonic()
     observer = watcher = None
+    seen = []
     interrupted = False
     workers, timeout, keep = 1, 1.2, False
     if case == "many":
@@ -139,17 +153,43 @@ def run_case(case, directory):
         def observer(index, row):
             if index == 2:
                 raise LookupError("observer failed while another job was timing out")
-    elif case == "teardown_success":
+    elif case in {"teardown_success", "teardown_no_timeout"}:
         jobs = [job(0, mode="teardown_success"), job(1)]
+        if case == "teardown_no_timeout":
+            timeout = None
+    elif case == "teardown_many":
+        jobs = [job(i, mode="teardown_success") for i in range(4)] + [job(4)]
+        workers, timeout = 4, None
+    elif case in {"teardown_failed", "teardown_cancelled", "teardown_keepgoing"}:
+        status = "cancelled" if case == "teardown_cancelled" else "failed"
+        jobs = [job(0, mode="teardown_success", status=status), job(1)]
+        # The valid failed/cancelled receipt arrives before this render
+        # deadline, but its ignored-signal teardown outlives that deadline.
+        timeout = None if case == "teardown_keepgoing" else 2.5
+        keep = case != "teardown_failed"
+    elif case == "teardown_graceful":
+        # Authored work lasts longer than the post-receipt grace. Teardown
+        # still gets its own full grace and proves completion with a marker.
+        jobs = [job(0, mode="teardown_graceful", delay=3), job(1)]
+        timeout = None
+    elif case == "teardown_observer":
+        jobs = [job(0, mode="teardown_success"), job(1, mode="teardown_success"), job(2)]
+        workers, timeout = 2, None
+        def observer(index, row):
+            raise LookupError("observer stopped after a completed publication")
     elif case == "identity":
         jobs = [job(0), job(1)]
         workers = 2
     else:
         raise AssertionError(case)
+    def observe(index, row):
+        seen.append({"index": index, "status": row["status"]})
+        if observer is not None:
+            observer(index, row)
     try:
         try:
             rows = batch.run_process_jobs(jobs, worker, workers=workers, job_timeout=timeout,
-                                          on_result=observer, continue_on_error=keep)
+                                          on_result=observe, continue_on_error=keep)
         except (LookupError, KeyboardInterrupt) as error:
             interrupted = isinstance(error, KeyboardInterrupt)
             rows = error.process_batch_outcomes
@@ -165,6 +205,8 @@ def run_case(case, directory):
                           "children_running": [pid for pid in children if _running(pid)],
                           "direct_workers": [child.pid for child in mp.active_children()],
                           "owners_started": len(list(root.glob("owner-*.json"))),
+                          "teardowns_finished": len(list(root.glob("teardown-*.done"))),
+                          "seen": seen,
                           "parent_group": os.getpgrp(), "interrupted": interrupted}), flush=True)
     finally:
         _cleanup(root)
@@ -302,6 +344,57 @@ class ConcurrentCancellationTests(unittest.TestCase):
         result = self.case("teardown_success")
         self.assertEqual([row["status"] for row in result["rows"]], ["succeeded", "succeeded"])
         self.assertEqual(result["owners_started"], 2)
+
+    def test_complete_receipt_bounds_teardown_without_a_render_timeout(self):
+        result = self.case("teardown_no_timeout")
+        self.assertEqual([row["status"] for row in result["rows"]], ["succeeded", "succeeded"])
+        self.assertEqual(result["owners_started"], 2)
+        self.assertEqual(result["seen"], [
+            {"index": 0, "status": "succeeded"}, {"index": 1, "status": "succeeded"},
+        ])
+
+    def test_receipted_workers_share_shutdown_grace_and_resume_admission(self):
+        result = self.case("teardown_many")
+        self.assertEqual([row["status"] for row in result["rows"]], ["succeeded"] * 5)
+        self.assertEqual(result["owners_started"], 5)
+        self.assertEqual(sorted(item["index"] for item in result["seen"]), list(range(5)))
+        self.assertLess(result["elapsed"], 7)  # Serial teardown would exceed 18 seconds.
+
+    def test_failed_receipt_keeps_its_error_when_teardown_outlasts_job_timeout(self):
+        result = self.case("teardown_failed")
+        self.assertEqual([row["status"] for row in result["rows"]], ["failed", "not_run"])
+        self.assertEqual(result["owners_started"], 1)
+        self.assertEqual(result["rows"][0]["error"], {
+            "type": "ValueError", "message": "authored terminal outcome",
+            "notes": ["published before teardown"],
+        })
+        self.assertIsInstance(result["rows"][0]["result"]["pid"], int)
+
+    def test_cancelled_receipt_keeps_cancellation_and_stops_keep_going(self):
+        result = self.case("teardown_cancelled")
+        self.assertEqual([row["status"] for row in result["rows"]], ["cancelled", "not_run"])
+        self.assertEqual(result["owners_started"], 1)
+        self.assertEqual(result["rows"][0]["error"]["type"], "KeyboardInterrupt")
+        self.assertEqual(result["rows"][0]["error"]["notes"], ["published before teardown"])
+
+    def test_failed_receipt_cleanup_allows_keep_going_after_its_slot_is_reaped(self):
+        result = self.case("teardown_keepgoing")
+        self.assertEqual([row["status"] for row in result["rows"]], ["failed", "succeeded"])
+        self.assertEqual(result["owners_started"], 2)
+        self.assertEqual(result["rows"][0]["error"]["type"], "ValueError")
+
+    def test_long_running_scene_does_not_spend_its_receipt_shutdown_grace(self):
+        result = self.case("teardown_graceful")
+        self.assertEqual([row["status"] for row in result["rows"]], ["succeeded", "succeeded"])
+        self.assertEqual(result["teardowns_finished"], 1)
+        self.assertGreaterEqual(result["elapsed"], 4)
+
+    def test_observer_failure_after_teardown_keeps_other_complete_receipts(self):
+        result = self.case("teardown_observer")
+        self.assertEqual([row["status"] for row in result["rows"]],
+                         ["succeeded", "succeeded", "not_run"])
+        self.assertEqual(result["owners_started"], 2)
+        self.assertEqual(len(result["seen"]), 1)
 
     def test_worker_groups_are_private_and_not_the_coordinator_group(self):
         result = self.case("identity")
