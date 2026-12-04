@@ -134,6 +134,13 @@ class VideoCliTests(unittest.TestCase):
         self.assertEqual(overrides, {"video_preset": "slow", "video_crf": 0, "video_tune": "animation"})
         self.assertEqual(original[2], "--preset=slow")
 
+    def test_checkpoint_input_filenames_are_not_video_options(self):
+        original = ["--checkpoint-input", "--crf", "--checkpoint-input", "--hdr-pq",
+                    "--preset=slow"]
+        forwarded, overrides = v.take_video_options(original, {"--checkpoint-input"})
+        self.assertEqual(forwarded, original[:-1])
+        self.assertEqual(overrides, {"video_preset": "slow"})
+
     def test_invalid_numbers(self):
         for flag, values in (("--crf", ("52", "-1", "+1", "1.0", "nan", "", " 16", "١٦", "1" * 1000)),
                              ("--video-bitrate", ("0", "4294967296", "12M", "1e6", "-1", ""))):

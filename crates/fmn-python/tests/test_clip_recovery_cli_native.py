@@ -113,6 +113,27 @@ class Motion(Scene):
         self.assertEqual(frame.read_bytes(), before)
         self.assertFalse((self.output / "segment-000001").exists())
 
+    def test_declared_asset_edit_refuses_prefix_resume_and_preserves_saved_frames(self):
+        data = self.root / "asset.dat"
+        data.write_bytes(b"first asset")
+        flags = ("--checkpoint-input", str(data))
+        self.assertEqual(self.cli(*flags)[0], 5)
+        frame = self.output / "segment-000000/frame_000000.png"
+        saved = frame.read_bytes(), frame.stat().st_mtime_ns
+        previous = self.journal.read_bytes()
+        data.write_bytes(b"other asset")
+        self.marker.write_text("go")
+        code, report, _ = self.cli(*flags, "--resume")
+        self.assertEqual(code, 5, report)
+        self.assertIn("inputs or render options", report["message"])
+        self.assertEqual(self.journal.read_bytes(), previous)
+        self.assertEqual((frame.read_bytes(), frame.stat().st_mtime_ns), saved)
+        self.assertFalse((self.output / "segment-000001").exists())
+        data.write_bytes(b"first asset")
+        code, report, _ = self.cli(*flags, "--resume")
+        self.assertEqual(code, 0, report)
+        self.assertEqual((frame.read_bytes(), frame.stat().st_mtime_ns), saved)
+
     def test_interrupt_keeps_durable_prefix_and_exit_130(self):
         self.source.write_text(self.source.read_text().replace('RuntimeError("temporary stop")', 'KeyboardInterrupt("temporary stop")'))
         code, report, _ = self.cli()

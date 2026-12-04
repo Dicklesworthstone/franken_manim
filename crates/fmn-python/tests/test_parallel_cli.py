@@ -341,6 +341,71 @@ class ConsoleParallelDispatchTests(unittest.TestCase):
         for token in ("--workers=2", "--checkpoint", "--resume-key", "--resume", "assets-v1", str(checkpoint)):
             self.assertNotIn(token, self.parsed[0])
 
+    def test_checkpoint_input_is_snapshotted_before_discovery_and_forwarded_unchanged(self):
+        import fmn_python.batch_checkpoint as checkpoints
+        os.chdir(self.root)
+        data = self.root / "--workers"
+        data.write_bytes(b"original data")
+        snapshots = []
+        freeze = checkpoints._checkpoint_inputs
+
+        def capture(value, **options):
+            snapshot = freeze(value, **options)
+            snapshots.append(snapshot)
+            return snapshot
+
+        discovery = sys.modules["fmn_python.parallel_discovery"]
+        discover = discovery.discovery_source
+
+        @contextlib.contextmanager
+        def edit_during_discovery(*args, **options):
+            with discover(*args, **options) as loaded:
+                data.write_bytes(b"changed data!")
+                yield loaded
+
+        with patch.object(checkpoints, "_checkpoint_inputs", side_effect=capture), \
+                patch.object(discovery, "discovery_source", edit_during_discovery):
+            self.assertEqual(self.run_cli(
+                "--write_all", "--workers=2", "--checkpoint", "progress.json",
+                "--resume-key", "inputs", "--checkpoint-input", "--workers"), 0)
+        mode, _, options = self.calls[0]
+        self.assertEqual(mode, "parallel")
+        self.assertIs(options["checkpoint_inputs"], snapshots[0])
+        manifest = snapshots[0].as_manifest()
+        self.assertEqual(len(manifest), 1)
+        self.assertEqual({key: manifest[0][key] for key in ("path", "bytes", "sha256")}, {
+            "path": str(data), "bytes": len(b"original data"),
+            "sha256": hashlib.sha256(b"original data").hexdigest(),
+        })
+        with self.assertRaisesRegex(ValueError, "checkpoint input"):
+            snapshots[0].verify()
+        self.assertNotIn("--checkpoint-input", self.parsed[0])
+        self.assertFalse(self.loads)
+
+    def test_checkpoint_input_deadline_is_reported_before_discovery(self):
+        from fmn_python.cancellation import CancellationToken
+        with patch("fmn_python.cancellation.monotonic", return_value=0):
+            token = CancellationToken(timeout=1)
+        with patch("fmn_python.cancellation.monotonic", return_value=2), \
+                patch("fmn_python.parallel_cli_options.start_batch_budget", return_value=token):
+            self.assertEqual(self.run_cli(
+                "--write_all", "--workers=2", "--batch-timeout=1", "--robot",
+                "--checkpoint", "progress.json", "--resume-key", "inputs",
+                "--checkpoint-input", str(self.source)), 6)
+        self.assertEqual(self.emitted[-1][2], "batch-deadline-exceeded")
+        self.assertEqual(self.emitted[-1][5]["phase"], "options")
+        self.assertFalse(self.loads)
+        self.assertFalse(self.discovery_calls)
+        self.assertFalse(self.calls)
+
+    def test_missing_checkpoint_input_prevents_parallel_discovery(self):
+        self.assertEqual(self.run_cli(
+            "--write_all", "--workers=2", "--checkpoint", "progress.json",
+            "--resume-key", "inputs", "--checkpoint-input", str(self.root / "absent.dat")), 2)
+        self.assertFalse(self.loads)
+        self.assertFalse(self.discovery_calls)
+        self.assertFalse(self.calls)
+
     def test_incomplete_and_repeated_recovery_flags_refuse_before_loading(self):
         cases = [("--resume",), ("--checkpoint", "progress.json"), ("--resume-key", "inputs"),
                  ("--checkpoint",),

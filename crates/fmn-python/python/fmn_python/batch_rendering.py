@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .batch_checkpoint import BatchCheckpoint
+from .batch_checkpoint import BatchCheckpoint, _checkpoint_inputs
 from .batch_provenance import BatchProvenance, has_provenance, validate_batch_mode
 from .bundle_export import (
     BundleExportResult, _validated_audio_options, _validated_bundle_output_options, export_bundle,
@@ -218,6 +218,7 @@ def render_scenes(
     animation_range: tuple[int, int | None] | None = None,
     checkpoint: os.PathLike[str] | str | None = None,
     resume: bool = False, resume_key: str | None = None,
+    checkpoint_inputs: Iterable[os.PathLike[str] | str] | None = None,
     _output_options: dict[str, Any] | None = None,
     _configuration: dict[str, Any] | None = None,
     reproducible: bool = False,
@@ -274,6 +275,18 @@ def render_scenes(
     change resume_key when inputs for completed scenes change. A crash between
     publication and checkpointing leaves an unrecorded artifact which fails
     no-clobber preflight; it is never silently reused, deleted, or overwritten.
+
+    checkpoint_inputs optionally binds an explicit iterable of local helper or
+    asset files to that journal by resolved path, byte size and SHA-256. It
+    requires checkpoint and supplements the required resume_key; undeclared
+    inputs and runtime identity remain the caller's responsibility. Admission
+    permits at most 4096 paths and 1 GiB of distinct file contents, rejects
+    symlink leaves/special files, and retains each declared path's resolution.
+    Files must remain stable throughout the call. Verification precedes jobs,
+    observers and journal publication. Observed drift latches a ValueError;
+    render_batch_result preserves returned receipts and published files remain
+    untouched, but a new receipt cannot enter the journal under stale inputs.
+    Omitting checkpoint_inputs preserves existing journal identity.
 
     reproducible uses the existing certified session for each scene, with a
     separate native manifest. Supply shared compilation bytes in sources, or
@@ -350,6 +363,9 @@ def render_scenes(
         raise TypeError("resume must be bool")
     if checkpoint is None and (resume or resume_key is not None):
         raise ValueError("resume and resume_key require a checkpoint path")
+    if checkpoint_inputs is not None and checkpoint is None:
+        raise ValueError("checkpoint_inputs require a checkpoint path")
+    bound_inputs = _checkpoint_inputs(checkpoint_inputs)
     if not isinstance(continue_on_error, bool):
         raise TypeError("continue_on_error must be bool")
     if on_result is not None and not callable(on_result):
@@ -400,7 +416,8 @@ def render_scenes(
     if save_last_frame:
         validate_paired_mode(native, format, reproducible=reproducible, checkpoint=checkpoint)
     validate_batch_mode(native, format, reproducible, checkpoint)
-    owner = nullcontext(None) if checkpoint is None else BatchCheckpoint(checkpoint, resume=resume, key=resume_key)
+    owner = (nullcontext(None) if checkpoint is None else
+             BatchCheckpoint(checkpoint, resume=resume, key=resume_key, inputs=bound_inputs))
     jobs, destinations = _plan(scenes, directory, format, native, maximum, None, subdivide=subdivide,
                                selection=selection)
     still_destinations = ([companion_png_path(path, format, subdivide=subdivide) for path in destinations]
@@ -450,6 +467,7 @@ def render_scenes(
                         outcomes[index] = _restored_outcome(completed[job.name])
             _record_checkpoint(journal, outcomes)
         for index, (job, path) in enumerate(zip(jobs, destinations)):
+            _verify_checkpoint_inputs(bound_inputs, outcomes)
             failure = None
             if job.name not in completed:
                 try:
@@ -507,6 +525,7 @@ def render_scenes(
                 except BaseException as error:
                     _attach_result(error, outcomes, reproducible=reproducible)
                     raise
+            _verify_checkpoint_inputs(bound_inputs, outcomes)
             if failure is not None and not continue_on_error:
                 raise BatchRenderError(BatchRenderResult(tuple(outcomes), reproducible=reproducible)) from failure
         return BatchRenderResult(tuple(outcomes), reproducible=reproducible)
@@ -534,6 +553,15 @@ def _partial_subdivision(error, destination):
     except BaseException:
         pass
     return None
+
+
+def _verify_checkpoint_inputs(inputs, outcomes):
+    if inputs is not None:
+        try:
+            inputs.verify()
+        except BaseException as error:
+            _attach_result(error, outcomes)
+            raise
 
 
 def _record_checkpoint(journal, outcomes):

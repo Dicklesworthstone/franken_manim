@@ -103,6 +103,7 @@ pub fn run_portal_gauntlet_reference_flags() -> Result<u64, String> {
 
 /// Exercise batch CLI options, ordinary checkpoint resume, and sequential
 /// subdivided collections with native clips, final PNGs and integrity refusal.
+/// Declared helper inputs must still match before a completed render is reused.
 ///
 /// # Errors
 /// Returns the actual Python/native acceptance failure.
@@ -173,6 +174,57 @@ def _run_parallel_batch_checkpoint_gauntlet():
     assert resumed.as_dict() == initial.as_dict()
     ordinary_checks = len(initial.outcomes)
 
+    declared_input = root / "shape-size.txt"
+    original_input = b"1.0\n"
+    declared_input.write_bytes(original_input)
+    bound_calls = []
+    class BoundInput(manimlib.Scene):
+        def construct(self):
+            bound_calls.append("constructed")
+            size = float(declared_input.read_text(encoding="utf-8"))
+            self.add(manimlib.Square(side_length=size, fill_opacity=1.0))
+
+    bound_jobs = {"first": BoundInput, "second": BoundInput}
+    bound_opts = dict(opts, checkpoint=root / "bound-inputs.json",
+                      checkpoint_inputs=[declared_input])
+    bound = render_scenes(bound_jobs, root / "bound-output", **bound_opts)
+    assert bound.ok and bound_calls == ["constructed", "constructed"]
+    bound_calls.clear()
+    bound_files = {
+        row.destination: (row.destination.read_bytes(), row.destination.stat().st_mtime_ns)
+        for row in bound.outcomes
+    }
+    for row in bound.outcomes:
+        data = bound_files[row.destination][0]
+        assert data.startswith(b"\x89PNG\r\n\x1a\n")
+        assert len(data) == row.result.bytes
+        assert hashlib.sha256(data).hexdigest() == row.result.digest
+    repeated = render_scenes(bound_jobs, root / "bound-output", resume=True, **bound_opts)
+    assert repeated.as_dict() == bound.as_dict() and bound_calls == []
+    input_checks = 1
+
+    before_journal = bound_opts["checkpoint"].read_bytes()
+    declared_input.write_bytes(b"2.0\n")
+    observed = []
+    try:
+        render_scenes(bound_jobs, root / "bound-output", resume=True,
+                      on_result=observed.append, **bound_opts)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("changed declared geometry input reused a saved PNG")
+    assert bound_calls == [] and observed == []
+    assert bound_opts["checkpoint"].read_bytes() == before_journal
+    for path, saved in bound_files.items():
+        assert (path.read_bytes(), path.stat().st_mtime_ns) == saved
+    input_checks += 1
+
+    # Content identity survives an ordinary rewrite with identical bytes.
+    declared_input.write_bytes(original_input)
+    repeated = render_scenes(bound_jobs, root / "bound-output", resume=True, **bound_opts)
+    assert repeated.as_dict() == bound.as_dict() and bound_calls == []
+    input_checks += 1
+
     collection_calls = []
     blocked = [True]
     class Motion(manimlib.Scene):
@@ -242,7 +294,7 @@ def _run_parallel_batch_checkpoint_gauntlet():
     else:
         raise AssertionError("modified native clip was accepted for checkpoint reuse")
     assert collection_calls == [] and damaged.read_bytes() == changed
-    return (ordinary_checks, len(complete.outcomes) + len(empty_resume.outcomes) + 1)
+    return (ordinary_checks, len(complete.outcomes) + len(empty_resume.outcomes) + 1 + input_checks)
 "#;
         let source = std::ffi::CString::new(script).map_err(|error| error.to_string())?;
         py.run(source.as_c_str(), Some(globals), Some(globals))
@@ -294,7 +346,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let result = super::run_portal_gauntlet_parallel_batch_checkpoint(&root);
         let _ = std::fs::remove_dir_all(&root);
-        assert_eq!(result.unwrap(), (2, 5));
+        assert_eq!(result.unwrap(), (2, 8));
     }
 
     #[test]

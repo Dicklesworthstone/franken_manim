@@ -81,6 +81,29 @@ class ParallelClipCliTests(unittest.TestCase):
         self.assertTrue((self.state / "jobs/seed11.json").is_file())
         self.assertEqual(host.process_calls[-1][1]["scene_names"][1].scene_kwargs, {"value": 11})
 
+    def test_declared_asset_change_refuses_prefix_resume_before_worker_start(self):
+        host = self.host
+        data = host.root / "asset.dat"
+        data.write_bytes(b"first asset")
+        flags = ("--checkpoint-input", str(data))
+        options = dict(job_file=False, names=("Lesson", "Other"))
+        host.behavior(Other="fail")
+        self.assertEqual(self.invoke(*flags, "--keep-going", **options), 5, host.records[-1])
+        clip = host.output / "Other/clips/segment-000000.y4m"
+        saved = clip.read_bytes(), clip.stat().st_mtime_ns
+        journal = self.state / "jobs/Other.json"
+        previous = journal.read_bytes()
+        data.write_bytes(b"other asset")
+        host.behavior()
+        with patch.object(host.h.coordinator, "run_process_jobs") as workers:
+            self.assertEqual(self.invoke(*flags, "--resume", **options), 2, host.records[-1])
+        workers.assert_not_called()
+        self.assertEqual(journal.read_bytes(), previous)
+        self.assertEqual((clip.read_bytes(), clip.stat().st_mtime_ns), saved)
+        data.write_bytes(b"first asset")
+        self.assertEqual(self.invoke(*flags, "--resume", **options), 0, host.records[-1])
+        self.assertEqual((clip.read_bytes(), clip.stat().st_mtime_ns), saved)
+
     def test_write_all_and_quiet_keep_one_machine_readable_result(self):
         self.assertEqual(self.invoke("--write_all", "--quiet", job_file=False), 0)
         self.assertEqual(self.host.stderr.getvalue(), "")

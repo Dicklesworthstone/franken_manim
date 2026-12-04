@@ -41,7 +41,7 @@ class ParallelClipPlan(_CheckpointFile):
     schema = "fmn-python.parallel-clip-plan"
     version = 1
 
-    def __init__(self, directory, *, resume, key):
+    def __init__(self, directory, *, resume, key, inputs=None):
         text = os.fspath(directory)
         if not isinstance(text, str) or not text or "\0" in text:
             raise ValueError("clip_checkpoint_dir must be a nonempty text path without NUL")
@@ -49,7 +49,7 @@ class ParallelClipPlan(_CheckpointFile):
         self.directory = original.parent.resolve() / original.name
         self.jobs_directory = self.directory / "jobs"
         self._check_directories()
-        super().__init__(self.directory / "plan.json", resume=resume, key=key)
+        super().__init__(self.directory / "plan.json", resume=resume, key=key, inputs=inputs)
         self.existing_destinations = set()
         self.recovery = {}
 
@@ -70,8 +70,10 @@ class ParallelClipPlan(_CheckpointFile):
         return super().__enter__()
 
     def prepare(self, jobs, destinations, *, completion_checkpoint=None):
+        self.verify_inputs()
         self._check_directories()
-        self.plan = json.loads(_json({"jobs": jobs, "destinations": [str(path) for path in destinations]}))
+        self.plan = json.loads(_json(self._bind_inputs(
+            {"jobs": jobs, "destinations": [str(path) for path in destinations]})))
         if completion_checkpoint is not None:
             # Both owners bind the other journal's location. Switching modes or
             # borrowing a completion journal from another run must not make
@@ -161,7 +163,7 @@ class ParallelClipPlan(_CheckpointFile):
                                  "key": self.key, "plan": self.plan}))
 
 
-def render_clip_job(job, scene):
+def render_clip_job(job, scene, *, checkpoint_inputs=None):
     """Delegate the one admitted scene to the existing resumable clip owner."""
     from ._process_batch import failure
     from .subdivision import SubdividedRenderResult
@@ -185,6 +187,7 @@ def render_clip_job(job, scene):
                 scene, destination, still, scene_kwargs=job.get("scene_kwargs"),
                 subdivide=True, _source_identity=identity,
                 _clip_recovery=job["clip_recovery"], **render_options,
+                **({"_checkpoint_inputs": checkpoint_inputs} if checkpoint_inputs is not None else {}),
             )
         else:
             from .subdivision_rendering import render_subdivided_scene
@@ -192,6 +195,7 @@ def render_clip_job(job, scene):
             result = render_subdivided_scene(
                 scene, destination, scene_kwargs=job.get("scene_kwargs"),
                 _source_identity=identity, **render_options, **job["clip_recovery"],
+                **({"checkpoint_inputs": checkpoint_inputs} if checkpoint_inputs is not None else {}),
             )
     except BaseException as error:
         row = failure(error, "failed" if isinstance(error, Exception) else "cancelled")

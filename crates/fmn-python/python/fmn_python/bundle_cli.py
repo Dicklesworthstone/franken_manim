@@ -295,7 +295,8 @@ def try_bundle_cli(native, arguments):
             if write_all or requested:
                 raise ValueError("--jobs-file cannot combine with explicit scene names or --write_all")
             source_jobs = load_source_jobs(job_files[0], max_jobs=_MAX_SELECTED_SCENES)
-        native_options, recovery = take_checkpoint_options(native_options, _VALUE_FLAGS)
+        native_options, recovery = take_checkpoint_options(
+            native_options, _VALUE_FLAGS, cancellation=cancellation)
         if "clip_checkpoint_dir" in recovery:
             raise ValueError("--clip-checkpoint-dir requires subdivided media output, not FMTL")
         if recovery and not batch:
@@ -460,7 +461,7 @@ def try_bundle_cli(native, arguments):
         elif isinstance(error, native._CapabilityError):
             code, identity = 4, "capability"
         elif (phase in {"options", "select", "batch"} and isinstance(error, (ValueError, TypeError))
-              or phase == "options" and job_files and isinstance(error, OSError)):
+              or phase == "options" and isinstance(error, OSError)):
             code, identity = 2, "usage"
         elif phase in {"start", "finish"} or (phase == "batch" and isinstance(error, OSError)):
             code, identity = 6, "render"

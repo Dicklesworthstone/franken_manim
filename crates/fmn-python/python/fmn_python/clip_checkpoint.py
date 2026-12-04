@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 from .batch_checkpoint import (
-    _CheckpointFile, _MAX_FILES, _constructor_values, _inventory, _json, _scene_identity,
+    _CheckpointFile, _MAX_FILES, _checkpoint_inputs, _constructor_values, _inventory, _json, _scene_identity,
 )
 from .subdivision import RenderSegment, SubdividedRecordingSession
 
@@ -92,9 +92,11 @@ class ClipCheckpoint(_CheckpointFile):
     version = 1
 
     def prepare(self, destination, options, identity, maximum):
+        self.verify_inputs()
         self.destination, self.maximum = destination, maximum
-        self.plan = json.loads(_json({"destination": str(destination), "options": options,
-                                      "identity": _constructor_values(identity)}))
+        self.plan = json.loads(_json(self._bind_inputs(
+            {"destination": str(destination), "options": options,
+             "identity": _constructor_values(identity)})))
         self.segments, self.inventories, self.complete = [], [], False
         document = self.document
         if document is not None:
@@ -142,6 +144,7 @@ class ClipCheckpoint(_CheckpointFile):
             raise ValueError("checkpoint clip directory is missing an artifact")
 
     def verify(self):
+        self.verify_inputs()
         self._check_directory(self.segments)
         for segment, saved in zip(self.segments, self.inventories):
             if _json(_clip_inventory(segment)) != _json(saved):
@@ -195,13 +198,14 @@ class _ReplayedSegment:
 class ResumableSubdivisionSession(SubdividedRecordingSession):
     """Rebuild scene state on its real clock and render only the missing suffix."""
     def __init__(self, scene, destination, *, checkpoint, resume, resume_key,
-                 input_identity=None, **options):
+                 input_identity=None, checkpoint_inputs=None, **options):
         if not isinstance(resume, bool):
             raise TypeError("resume must be bool")
+        bound_inputs = _checkpoint_inputs(checkpoint_inputs)
         super().__init__(scene, destination, **options)
         # Normalize ancestors, but keep a symlink leaf visible for refusal.
         self.destination = self.destination.parent.resolve() / self.destination.name
-        self._journal = ClipCheckpoint(checkpoint, resume=resume, key=resume_key)
+        self._journal = ClipCheckpoint(checkpoint, resume=resume, key=resume_key, inputs=bound_inputs)
         self._journal.validate_destinations([self.destination])
         self._identity = {"scene": _scene_identity(scene), "cwd": str(Path.cwd()),
                           "inputs": _constructor_values(input_identity)}
@@ -264,6 +268,7 @@ class ResumableSubdivisionSession(SubdividedRecordingSession):
         if self._state != "active" or self._current is not None:
             raise RuntimeError("resumable subdivision is inactive or already executing")
         try:
+            self._journal.verify_inputs()
             if self._replayed < len(self._saved) or self._was_complete:
                 fps, start = self._native._portal_scene_clock(self.scene)
                 if fps != self._configuration.fps or start < self._last_frame:

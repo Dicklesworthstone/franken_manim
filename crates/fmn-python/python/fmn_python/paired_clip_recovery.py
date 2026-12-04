@@ -47,6 +47,7 @@ class FinalImageCheckpoint(_CheckpointFile):
     version = 1
 
     def prepare(self, primary, still_destination):
+        self.verify_inputs()
         self.destination = primary.destination
         self.options = dict(primary._journal.plan["options"], subdivide=True, save_last_frame=True)
         self.plan = {"clip_plan": primary._journal.plan, "still_destination": str(still_destination)}
@@ -72,6 +73,7 @@ class FinalImageCheckpoint(_CheckpointFile):
                                  "plan": self.plan, "pair": None, "artifacts": None}))
 
     def verify(self, primary):
+        self.verify_inputs()
         if self.pair is None or _json(self.pair.primary.as_dict()) != _json(primary.as_dict()):
             raise ValueError("final PNG does not identify the completed clip collection")
         actual = collection_inventory(self.pair.as_dict(), self.destination, self.options)
@@ -95,7 +97,8 @@ class PairedClipRenderSession(PairedRenderSession):
         super().__init__(primary, still_destination)
         if self.still_destination != companion_png_path(self.destination, self._config.format, subdivide=True):
             raise ValueError("clip recovery requires the collection's adjacent final PNG")
-        self._image_journal = FinalImageCheckpoint(checkpoint, resume=resume, key=primary._journal.key)
+        self._image_journal = FinalImageCheckpoint(checkpoint, resume=resume, key=primary._journal.key,
+                                                   inputs=primary._journal.inputs)
         self._image_journal.validate_destinations([self.destination, self.still_destination])
         if self._image_journal.path != final_checkpoint_path(primary._journal.path):
             raise ValueError("final-image journal must be the clip journal's named companion")
@@ -115,6 +118,7 @@ class PairedClipRenderSession(PairedRenderSession):
             raise
 
     def _prepare_still(self):
+        self._image_journal.verify_inputs()
         if self._image_journal.pair is None:
             return super()._prepare_still()
         # Defer exposing the saved still until replay and primary finish succeed.

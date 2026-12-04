@@ -73,6 +73,18 @@ the same commands on each invocation. The returned session's `reused` property
 lists the original play indices actually replayed during this invocation. The
 ordinary immutable `SubdividedRenderResult` format remains unchanged.
 
+Both APIs accept `checkpoint_inputs=["helpers.py", "assets/palette.json"]`.
+The CLI uses repeated `--checkpoint-input FILE` options alongside
+`--clip-checkpoint`. These bind declared local file contents and path resolution
+to the saved prefix; the required `resume_key` still covers undeclared inputs
+and runtime state. Keep those files stable throughout replay and new rendering.
+Observed drift prevents the next clip journal update, retains partial receipts
+and published files, and cannot be cleared by restoring a file within that
+invocation. A clip published before the refusal remains unrecorded and cannot
+be overwritten or silently adopted on retry. The [declared input contract](
+PARALLEL_BATCH_RECOVERY.md#declared-helper-and-asset-files) describes the shared
+file limits, path rules and recovery behavior.
+
 ## What is checked, and what is not
 
 Before replay, the session matches the complete saved plan and hash-verifies

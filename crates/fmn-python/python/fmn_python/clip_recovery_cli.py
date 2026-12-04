@@ -37,6 +37,10 @@ without rendering the saved prefix. Python side effects repeat. The scene's
 call indices, kinds and timing must match before new clips can publish. INPUTS
 is your version for code, helpers, assets and runtime, not a certified closure.
 Entry-source bytes, selected class, cwd and output options also bind the plan.
+Repeat --checkpoint-input FILE to bind additional local helper, asset or data
+files before source import. They must remain regular files with matching
+content and path resolution; symlink files and special files are refused. This opt-in list supplements
+--resume-key and does not discover all inputs or establish certification.
 An unrecorded existing clip is never adopted, removed or overwritten.
 This is single-scene recovery, distinct from the batch --checkpoint option.
 Do not combine it with --workers, --write_all, --save-last-frame or --reproducible.
@@ -145,6 +149,9 @@ def try_clip_recovery_cli(native, arguments):
                            "scene": selected, "cwd": str(invocation_directory)}
         if configuration is not None:
             source_identity["configuration"] = configuration
+    except KeyboardInterrupt as error:
+        return native._portal_cli_emit(130, "interrupted", "render-interrupted",
+            _error_fields(error)[1], robot, phase="options", artifact_published=False)
     except (OSError, TypeError, ValueError, RuntimeError) as error:
         message = _error_fields(error)[1]
         code = 4 if message.startswith("CAPABILITY: ") else 2

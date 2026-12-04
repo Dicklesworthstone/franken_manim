@@ -344,6 +344,55 @@ class ParallelBundleCliTests(unittest.TestCase):
         self.assertTrue(saved["plan"]["options"]["bundle_audio"])
         self.loading.SceneSource.assert_not_called()
 
+    def test_declared_input_files_bind_fmtl_recovery_before_workers_start(self):
+        data = self.root / "asset.dat"
+        data.write_bytes(b"first asset")
+        flags = ("--checkpoint", str(self.checkpoint), "--resume-key", "assets-v1",
+                 "--checkpoint-input", str(data))
+        self.assertEqual(self.invoke(*flags), 0, self.records[-1])
+        before = self.checkpoint.read_bytes()
+        with patch.object(self.h.coordinator, "run_process_jobs") as workers:
+            self.assertEqual(self.invoke(*flags, "--resume", "--checkpoint-input", str(data)), 0,
+                             self.records[-1])
+        workers.assert_not_called()
+        self.assertEqual(self.records[-1]["batch"]["reused"], ["Alpha", "Beta"])
+        self.assertEqual(self.checkpoint.read_bytes(), before)
+        data.write_bytes(b"other asset")
+        with patch.object(self.h.coordinator, "run_process_jobs") as workers:
+            self.assertEqual(self.invoke(*flags, "--resume"), 2, self.records[-1])
+        workers.assert_not_called()
+        self.assertEqual(self.checkpoint.read_bytes(), before)
+
+    def test_fmtl_discovery_cannot_replace_the_admitted_input_content(self):
+        data = self.root / "asset.dat"
+        data.write_bytes(b"first asset")
+        discover = self.discover
+
+        @contextmanager
+        def edit_before_rendering(*args, **options):
+            with discover(*args, **options) as loaded:
+                data.write_bytes(b"other asset")
+                yield loaded
+
+        with patch("fmn_python.parallel_discovery.discovery_source", edit_before_rendering), \
+                patch.object(self.h.coordinator, "run_process_jobs") as workers:
+            self.assertEqual(self.invoke(
+                "--checkpoint", str(self.checkpoint), "--resume-key", "assets-v1",
+                "--checkpoint-input", str(data)), 2, self.records[-1])
+        workers.assert_not_called()
+        self.assertIn("checkpoint input", self.records[-1]["message"])
+        self.assertFalse(self.checkpoint.exists())
+        self.assertFalse(self.output.exists())
+
+    def test_missing_fmtl_input_is_a_usage_error_before_discovery(self):
+        self.assertEqual(self.invoke(
+            "--checkpoint", str(self.checkpoint), "--resume-key", "assets-v1",
+            "--checkpoint-input", str(self.root / "absent.dat")), 2, self.records[-1])
+        self.assertEqual(self.records[-1]["phase"], "options")
+        self.assertFalse(self.discoveries)
+        self.assertFalse(self.process_calls)
+        self.loading.SceneSource.assert_not_called()
+
     def test_invalid_parallel_options_refuse_before_discovery(self):
         for flags in (("--workers", "0"), ("--workers=65",), ("--workers", "no"),
                       ("--workers=2", "--workers=3"), ("--workers",),

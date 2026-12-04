@@ -282,13 +282,19 @@ def paired_render_session(scene, destination, still_destination, *, format=None,
 def render_scene_with_still(scene, destination, still_destination, *, scene_kwargs=None,
                             format=None, resolution=None, fps=None, threads=None,
                             animation_range=None, subdivide=False, max_segments=10_000,
-                            _output_options=None, _clip_recovery=None, _source_identity=None):
+                            _output_options=None, _clip_recovery=None, _source_identity=None,
+                            _checkpoint_inputs=None):
     """Execute a scene once per invocation and return both artifact receipts.
 
     The process-batch owner alone supplies _clip_recovery. Its admitted plan
     selects resumable clips plus a separately journaled final image; ordinary
     paired calls keep their existing fresh-output contract.
     """
+    from .batch_checkpoint import _checkpoint_inputs as freeze_inputs
+
+    if _checkpoint_inputs is not None and _clip_recovery is None:
+        raise ValueError("checkpoint_inputs require clip recovery")
+    bound_inputs = freeze_inputs(_checkpoint_inputs)
     native = importlib.import_module("manimlib")
     # Freeze caller paths and admit the whole mode before an authored constructor.
     destination, still_destination = _path(destination), _path(still_destination)
@@ -325,6 +331,8 @@ def render_scene_with_still(scene, destination, still_destination, *, scene_kwar
         from .subdivision_rendering import subdivided_render_session
         recovery = {} if _clip_recovery is None else {
             key: _clip_recovery[key] for key in ("checkpoint", "resume", "resume_key")}
+        if bound_inputs is not None:
+            recovery["checkpoint_inputs"] = bound_inputs
         primary = subdivided_render_session(scene, destination, max_segments=max_segments, **options,
             **({"_input_identity": identity} if _clip_recovery is not None else {}), **recovery)
         if _clip_recovery is None:

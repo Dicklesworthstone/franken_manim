@@ -1,12 +1,14 @@
 """Crash-recoverable receipts for Python batches, not a render cache.
 
 Only completed native publications may be reused. The caller's resume_key
-identifies authored scene/asset inputs; hashes below verify output integrity,
-not certified determinism or the current meaning of Python source code.
+identifies authored scene/asset inputs; optional checkpoint_inputs additionally
+bind declared local file contents. These checks establish explicit artifact
+reuse, not certified determinism or the complete meaning of Python source code.
 """
 from __future__ import annotations
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -19,6 +21,9 @@ _SCHEMA = "fmn-python.batch-checkpoint"
 _VERSION = 2
 _MAX_BYTES = 32 * 1024 * 1024
 _MAX_FILES = 200000
+_MAX_INPUT_FILES = 4096
+_MAX_INPUT_BYTES = 1024 * 1024 * 1024
+_MAX_INPUT_METADATA_BYTES = 1024 * 1024
 
 
 def _json(value: Any) -> bytes:
@@ -70,7 +75,7 @@ def _scene_identity(scene):
     if any(not isinstance(value, str) or not value for value in identity.values()):
         raise ValueError("checkpoint scene identity requires a module and qualified class name")
     # Separate fields avoid collisions between module a.b / class C and
-    # module a / nested class b.C. Source/asset versions remain resume_key's job.
+    # module a / nested class b.C. Undeclared inputs remain resume_key's job.
     return identity
 
 
@@ -107,20 +112,153 @@ def _open_regular(path: Path):
         raise
 
 
-def _regular_file(path: Path) -> dict[str, Any]:
+def _regular_file(path: Path, *, max_bytes=None, cancellation=None) -> dict[str, Any]:
     """Hash without admitting links, devices, or files changed during the read."""
+    from .cancellation import _check_cancelled
+
+    _check_cancelled(cancellation)
     with _open_regular(path) as stream:
         before = os.fstat(stream.fileno())
+        if max_bytes is not None and before.st_size > max_bytes:
+            raise ValueError("checkpoint inputs exceed their 1 GiB combined byte budget")
         digest, size = hashlib.sha256(), 0
         while chunk := stream.read(1024 * 1024):
+            _check_cancelled(cancellation)
             digest.update(chunk)
             size += len(chunk)
+            if max_bytes is not None and size > max_bytes:
+                raise ValueError("checkpoint inputs grew past their 1 GiB combined byte budget")
         after = os.fstat(stream.fileno())
     current = path.lstat()
     # ubs:ignore -- equality compares public filesystem stat tuples, never secret credentials.
     if _signature(before) != _signature(after) or _path_signature(after) != _path_signature(current) or size != after.st_size:
         raise ValueError(f"checkpoint artifact changed while hashing: {path}")
     return {"bytes": size, "sha256": digest.hexdigest()}
+
+
+class _CheckpointInputs:
+    """Immutable declared file identities with a permanently latched refusal.
+
+    This is a finite, explicit input assertion, not an automatic Python source
+    closure. The same owner is retained from CLI admission through publication
+    so a file changing and later changing back cannot clear an observed drift.
+    """
+    def __init__(self, files, *, cancellation=None):
+        self._files = tuple(files)
+        self._cancellation = cancellation
+        self._refusal = None
+
+    def as_manifest(self):
+        return [{"path": path, "bytes": size, "sha256": digest,
+                 "declared_paths": list(declared)}
+                for path, size, digest, declared in self._files]
+
+    @classmethod
+    def from_manifest(cls, manifest):
+        if type(manifest) is not list or len(manifest) > _MAX_INPUT_FILES:
+            raise ValueError("invalid checkpoint input manifest")
+        files, total, declarations = [], 0, 0
+        for row in manifest:
+            if type(row) is not dict or set(row) != {"path", "bytes", "sha256", "declared_paths"}:
+                raise ValueError("invalid checkpoint input file identity")
+            path, size, digest = row["path"], row["bytes"], row["sha256"]
+            declared = row["declared_paths"]
+            if (type(path) is not str or not path or "\0" in path or not Path(path).is_absolute()
+                    or type(size) is not int or size < 0
+                    or type(digest) is not str or len(digest) != 64
+                    or any(char not in "0123456789abcdef" for char in digest)
+                    or type(declared) is not list or not 1 <= len(declared) <= _MAX_INPUT_FILES):
+                raise ValueError("invalid checkpoint input file identity")
+            declarations += len(declared)
+            if (declarations > _MAX_INPUT_FILES
+                    or any(type(value) is not str or not value or "\0" in value
+                           or not Path(value).is_absolute() for value in declared)
+                    or declared != sorted(set(declared))):
+                raise ValueError("invalid checkpoint input declaration paths")
+            total += size
+            files.append((path, size, digest, tuple(declared)))
+        paths = [row[0] for row in files]
+        if (paths != sorted(set(paths)) or total > _MAX_INPUT_BYTES
+                or len(_json(manifest)) > _MAX_INPUT_METADATA_BYTES):
+            raise ValueError("checkpoint input manifest exceeds its budget or repeats paths")
+        return cls(files)
+
+    def refuse(self, message):
+        if self._refusal is None:
+            self._refusal = "checkpoint input binding changed or became unavailable: " + str(message)[:4096]
+
+    def verify(self):
+        if self._refusal is not None:
+            raise ValueError(self._refusal)
+        remaining = _MAX_INPUT_BYTES
+        for path, size, digest, declared in self._files:
+            try:
+                def check_resolution():
+                    for value in declared:
+                        original = Path(value)
+                        if original.is_symlink() or str(original.resolve(strict=True)) != path:
+                            raise ValueError("declared file path was redirected: " + value)
+
+                check_resolution()
+                actual = _regular_file(Path(path), max_bytes=remaining,
+                                       cancellation=self._cancellation)
+                check_resolution()
+                if actual != {"bytes": size, "sha256": digest}:
+                    raise ValueError(path)
+                remaining -= actual["bytes"]
+            except Exception as error:
+                self.refuse(path + ": " + str(error))
+                raise ValueError(self._refusal) from error
+
+
+def _checkpoint_inputs(value, *, cancellation=None):
+    """Freeze explicit local files before imports, constructors or observers."""
+    from .cancellation import _check_cancelled
+
+    _check_cancelled(cancellation)
+    if value is None:
+        return None
+    if isinstance(value, _CheckpointInputs):
+        if cancellation is not None:
+            value._cancellation = cancellation
+        value.verify()
+        return value
+    if isinstance(value, (str, bytes, os.PathLike)):
+        raise TypeError("checkpoint_inputs must be an iterable of file paths")
+    base = Path.cwd()
+    entries = list(itertools.islice(iter(value), _MAX_INPUT_FILES + 1))
+    if len(entries) > _MAX_INPUT_FILES:
+        raise ValueError("checkpoint inputs exceed their 4096-file budget")
+    paths, path_bytes = {}, 0
+    for entry in entries:
+        _check_cancelled(cancellation)
+        text = os.fspath(entry)
+        if not isinstance(text, str) or not text or "\0" in text:
+            raise ValueError("checkpoint input must be a nonempty text path without NUL")
+        path = Path(text)
+        if not path.is_absolute():
+            path = base / path
+        if path.is_symlink():
+            raise ValueError("checkpoint input must be a regular file, not a symlink: " + str(path))
+        declared = str(path)
+        path = str(path.resolve(strict=True))
+        if path not in paths or declared not in paths[path]:
+            path_bytes += len(declared.encode("utf-8"))
+            if path not in paths:
+                path_bytes += len(path.encode("utf-8"))
+            if path_bytes > _MAX_INPUT_METADATA_BYTES:
+                raise ValueError("checkpoint input paths exceed their 1 MiB metadata budget")
+            paths.setdefault(path, set()).add(declared)
+    files, remaining = [], _MAX_INPUT_BYTES
+    for path in sorted(paths):
+        record = _regular_file(Path(path), max_bytes=remaining, cancellation=cancellation)
+        remaining -= record["bytes"]
+        files.append((path, record["bytes"], record["sha256"], tuple(sorted(paths[path]))))
+    result = _CheckpointInputs(files, cancellation=cancellation)
+    if len(_json(result.as_manifest())) > _MAX_INPUT_METADATA_BYTES:
+        raise ValueError("checkpoint input paths exceed their 1 MiB metadata budget")
+    result.verify()
+    return result
 
 
 def _read_document(path: Path):
@@ -174,7 +312,7 @@ class _CheckpointFile:
     schema = _SCHEMA
     version = _VERSION
 
-    def __init__(self, path: os.PathLike[str] | str, *, resume: bool, key: str):
+    def __init__(self, path: os.PathLike[str] | str, *, resume: bool, key: str, inputs=None):
         text = os.fspath(path)
         if not isinstance(text, str) or not text or "\0" in text:
             raise ValueError("checkpoint must be a nonempty text path without NUL")
@@ -191,8 +329,19 @@ class _CheckpointFile:
         self.plan = None
         self.artifacts: dict[str, Any] = {}
         self.completed: dict[str, dict[str, Any]] = {}
+        self.inputs = inputs
+
+    def verify_inputs(self):
+        if self.inputs is not None:
+            self.inputs.verify()
+
+    def _bind_inputs(self, plan):
+        if self.inputs is not None:
+            plan["checkpoint_inputs"] = self.inputs.as_manifest()
+        return plan
 
     def __enter__(self):
+        self.verify_inputs()
         self.path.parent.mkdir(parents=True, exist_ok=True)
         flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
         if self.lock_path.is_symlink():
@@ -257,6 +406,7 @@ class _CheckpointFile:
                 stream.write(payload)
                 stream.flush()
                 os.fsync(stream.fileno())
+            self.verify_inputs()
             os.replace(temporary, self.path)
             if os.name != "nt":
                 descriptor = os.open(self.path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -341,7 +491,8 @@ class BatchCheckpoint(_CheckpointFile):
 
     def _prepare_plan(self, plan, names, destinations, options):
         # Both entry points share the same receipt and artifact verifier.
-        self.plan = json.loads(_json(plan))
+        self.verify_inputs()
+        self.plan = json.loads(_json(self._bind_inputs(plan)))
         if self.document is None:
             return
         # Python container equality conflates True, 1 and 1.0 (and +/-0.0).

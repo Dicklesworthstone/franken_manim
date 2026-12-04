@@ -76,6 +76,52 @@ captured by the entry-source digest. Change that key when inputs of completed
 scenes change, and use a new output directory and checkpoint. Recovery is
 explicit artifact reuse, **not certification or a complete source-code cache**.
 
+### Declared helper and asset files
+
+Use repeated `--checkpoint-input FILE` options to bind specific local files
+whose changes must invalidate recovery:
+
+```sh
+fmn-python scenes.py --write_all --workers 4 --threads 1 \
+  --format png_sequence --video_dir rendered \
+  --checkpoint progress.json --resume-key runtime-v1 \
+  --checkpoint-input helpers.py --checkpoint-input assets/palette.json
+```
+
+Repeat the same declarations and add `--resume` on retry. The Python equivalent
+is `checkpoint_inputs=["helpers.py", "assets/palette.json"]` on
+`render_source_scenes` or sequential `render_scenes`. These inputs also compose
+with `clip_checkpoint_dir`, including a paired final PNG and combined whole-scene
+and clip recovery. They require a checkpoint mode and do not replace the required
+`resume_key`: the key still identifies undeclared dependencies and runtime state.
+
+The journal records each file's canonical path, byte size and SHA-256, together
+with the absolute paths originally declared. Input order and repeated identical
+declarations do not affect identity. A timestamp-only change is harmless when
+the bytes and path resolution still match. A changed file, missing file or
+redirected parent-directory alias refuses reuse before render workers or
+progress observers. Leaf symlinks, directories and special files refuse at
+admission. Reads are bounded to 4096 declared paths, 1 GiB of distinct file
+contents and 1 MiB of serialized input metadata. The CLI freezes these identities
+before source discovery/import, so import-time edits cannot silently redefine
+the admitted inputs.
+
+Keep declared files stable for the entire invocation. The coordinator and
+workers recheck them at execution and journal boundaries, including after source
+import and before accepting a published result. An observed change or read
+failure remains a refusal for that invocation even if the file is later
+restored. The exception's `render_batch_result` retains returned publication
+receipts; existing files remain untouched, and a newly published output is not
+recorded under the stale binding. Such an unrecorded output still fails the
+ordinary no-clobber check on retry. Restoring original bytes can permit a **new**
+invocation to reuse previously journaled results, provided every other plan
+field still matches.
+
+These are explicit file checks at defined boundaries, not a frozen filesystem,
+continuous change monitor or automatic Python dependency closure. List the files
+your scenes actually use and keep using `resume_key` for everything else.
+Omitting the option preserves existing checkpoint plans and recovery behavior.
+
 Each new receipt is recorded durably before its progress callback. Reused
 receipts reach `on_result` in input order before pending jobs start; new results
 arrive in completion order. The final outcome list always retains input order.

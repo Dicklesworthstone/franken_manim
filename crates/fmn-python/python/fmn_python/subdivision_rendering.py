@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+from .batch_checkpoint import _checkpoint_inputs
 from .render_selection import animation_range as _animation_range
 from .subdivision import SubdividedRecordingSession, SubdividedRenderResult, _FORMATS as _CLIP_FORMATS
 from .rendering import _apply_output_options
@@ -30,7 +31,7 @@ def subdivided_render_session(
     resolution: tuple[int, int] | None = None, fps: int | None = None,
     threads: int | None = None, animation_range=None,
     max_segments: int = 10_000, _native: Any = None,
-    checkpoint=None, resume=False, resume_key=None, _input_identity=None,
+    checkpoint=None, resume=False, resume_key=None, checkpoint_inputs=None, _input_identity=None,
 ) -> SubdividedRecordingSession:
     """Own per-call clips on a pristine Scene with an explicitly configured FPS.
 
@@ -43,17 +44,26 @@ def subdivided_render_session(
     encoded. The caller's resume_key identifies code, assets and runtime.
     This repeats Python side effects and is not certified replay. The session's
     reused property names the saved play indices actually replayed this run.
+    checkpoint_inputs accepts declared local helper/asset files with a
+    checkpoint, supplementing the required resume_key. Their paths and bytes
+    must remain stable; observed drift refuses new journal publication while
+    partial_result retains known clips. See render_subdivided_scene for bounds.
     """
     if not isinstance(resume, bool):
         raise TypeError("resume must be bool")
     if checkpoint is None and (resume or resume_key is not None):
         raise ValueError("clip resume and resume_key require a checkpoint path")
+    if checkpoint_inputs is not None and checkpoint is None:
+        raise ValueError("checkpoint_inputs require a checkpoint path")
+    bound_inputs = _checkpoint_inputs(checkpoint_inputs)
     cls, recovery = SubdividedRecordingSession, {}
     if checkpoint is not None:
         from .clip_checkpoint import ResumableSubdivisionSession
         cls = ResumableSubdivisionSession
         recovery = dict(checkpoint=checkpoint, resume=resume, resume_key=resume_key,
                         input_identity=_input_identity)
+        if bound_inputs is not None:
+            recovery["checkpoint_inputs"] = bound_inputs
     return cls(
         scene, destination, format=format, resolution=resolution, fps=fps,
         threads=threads, max_segments=max_segments, _native=_native,
@@ -67,7 +77,7 @@ def render_subdivided_scene(
     threads: int | None = None, scene_kwargs: dict[str, Any] | None = None,
     animation_range=None, max_segments: int = 10_000,
     _output_options: dict[str, Any] | None = None,
-    checkpoint=None, resume=False, resume_key=None, _source_identity=None,
+    checkpoint=None, resume=False, resume_key=None, checkpoint_inputs=None, _source_identity=None,
 ) -> SubdividedRenderResult:
     """Run one Scene lifecycle, emitting a native clip for each selected call.
 
@@ -85,14 +95,28 @@ def render_subdivided_scene(
     must match before new clips can publish. resume_key is an explicit input
     version, not a certified source closure. Use a new directory and journal
     when inputs change; unrecorded outputs are never adopted or overwritten.
+
+    checkpoint_inputs optionally binds an explicit iterable of local helper or
+    asset files by resolved path, byte size and SHA-256. It requires checkpoint
+    and supplements the required resume_key for undeclared inputs/runtime
+    state. Admission permits 4096 paths and 1 GiB of distinct file contents;
+    symlink leaves and special files refuse. Keep contents and declared path
+    resolution stable throughout the call. Verification occurs before scene
+    construction, clip boundaries and journal publication. Observed drift
+    latches a ValueError, retaining known render_subdivision_result receipts
+    and published files without recording a new clip under stale inputs.
+    Omitting checkpoint_inputs preserves existing journal identity.
     """
     if not isinstance(resume, bool):
         raise TypeError("resume must be bool")
     if checkpoint is None and (resume or resume_key is not None):
         raise ValueError("clip resume and resume_key require a checkpoint path")
+    if checkpoint_inputs is not None and checkpoint is None:
+        raise ValueError("checkpoint_inputs require a checkpoint path")
+    bound_inputs = _checkpoint_inputs(checkpoint_inputs)
     if checkpoint is not None:
         from .clip_checkpoint import ClipCheckpoint
-        journal = ClipCheckpoint(checkpoint, resume=resume, key=resume_key)
+        journal = ClipCheckpoint(checkpoint, resume=resume, key=resume_key, inputs=bound_inputs)
         checkpoint = journal.path
         text = os.fspath(destination)
         if not isinstance(text, str) or not text or "\0" in text:
@@ -122,6 +146,7 @@ def render_subdivided_scene(
         threads=threads, animation_range=selection, max_segments=max_segments,
         _native=native, checkpoint=checkpoint, resume=resume, resume_key=resume_key,
         _input_identity=identity,
+        **({"checkpoint_inputs": bound_inputs} if bound_inputs is not None else {}),
     )
     try:
         with session:

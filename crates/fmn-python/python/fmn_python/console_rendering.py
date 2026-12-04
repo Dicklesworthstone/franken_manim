@@ -303,7 +303,8 @@ def try_render_cli(native: Any, arguments: list[str]) -> int | None:
         native_options, video_options = take_video_options(native_options, _VALUE_FLAGS)
         native_options, paired = take_last_frame_option(native_options, _VALUE_FLAGS)
         native_options, subdivide = take_subdivision_option(native_options, _VALUE_FLAGS)
-        native_options, recovery = take_checkpoint_options(native_options, _VALUE_FLAGS)
+        native_options, recovery = take_checkpoint_options(
+            native_options, _VALUE_FLAGS, cancellation=cancellation)
         if recovery and not batch:
             raise ValueError("checkpoint recovery requires multiple scene names or --write_all")
         # Strip playback selection only. Delegate output options and their
@@ -379,6 +380,15 @@ def try_render_cli(native: Any, arguments: list[str]) -> int | None:
                     raise FileExistsError(
                         f"manifest destination {sidecar} already exists; sidecars are no-clobber generations"
                     )
+    except BatchDeadlineExceeded as error:
+        return emit_deadline_failure(
+            native, error, robot, source=raw_positionals[0] if raw_positionals else None,
+            destination=None, phase="options")
+    except KeyboardInterrupt as error:
+        return native._portal_cli_emit(
+            130, "interrupted", "render-interrupted", _message(error), robot,
+            source=raw_positionals[0] if raw_positionals else None,
+            destination=None, phase="options", artifact_published=False)
     except RuntimeError as error:
         message = _error_fields(error)[1]
         if message.startswith("CAPABILITY: "):

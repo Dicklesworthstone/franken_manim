@@ -15,8 +15,8 @@ import os
 from pathlib import Path
 import sys
 
-from ._process_batch import positive_integer, run_process_jobs, validate_job_timeout
-from .batch_checkpoint import BatchCheckpoint
+from ._process_batch import failure, positive_integer, run_process_jobs, validate_job_timeout
+from .batch_checkpoint import BatchCheckpoint, _CheckpointInputs, _checkpoint_inputs
 from .cancellation import _check_cancelled, _validate_cancellation
 from .batch_rendering import (
     BatchRenderError, BatchRenderResult, SceneRenderOutcome, _name_key, _restored_outcome,
@@ -43,6 +43,32 @@ def _source_digest(path):
 
 
 def _render_source_job(job):
+    if "checkpoint_inputs" not in job:
+        return _run_source_job(job)
+    inputs = _CheckpointInputs.from_manifest(job["checkpoint_inputs"])
+    try:
+        inputs.verify()
+        row = _run_source_job(job, checkpoint_inputs=inputs)
+    except BaseException as error:
+        try:
+            inputs.verify()
+        except Exception as input_error:
+            row = failure(error, "failed" if isinstance(error, Exception) else "cancelled")
+            row["error"]["notes"].append("Worker stopped before returning a complete receipt; outputs may exist.")
+            row["_checkpoint_inputs_error"] = str(input_error)[:4096]
+            return row
+        raise
+    try:
+        inputs.verify()
+    except Exception as error:
+        # The renderer has returned its authoritative publication receipt.
+        # Preserve it, and make the parent latch the input failure BEFORE its
+        # journal or observer sees this completion, even if files change back.
+        row["_checkpoint_inputs_error"] = str(error)[:4096]
+    return row
+
+
+def _run_source_job(job, *, checkpoint_inputs=None):
     # Include native initialization and source import in redirection. Scene
     # output is streamed, never retained as an unbounded in-memory log.
     with contextlib.redirect_stdout(sys.stderr):
@@ -75,6 +101,8 @@ def _render_source_job(job):
             compiled = loaded._source_bytes.get(source)
             if compiled is None or hashlib.sha256(compiled).hexdigest() != job["source_digest"]:
                 raise RuntimeError("scene entry source changed during batch loading")
+            if checkpoint_inputs is not None:
+                checkpoint_inputs.verify()
             name = job["name"]
             scene_name = job.get("scene_name", name)
             if scene_name not in loaded.scenes:
@@ -82,7 +110,9 @@ def _render_source_job(job):
             if "clip_recovery" in job:
                 from .parallel_clip_recovery import render_clip_job
 
-                return render_clip_job(job, loaded.scenes[scene_name])
+                return render_clip_job(job, loaded.scenes[scene_name],
+                                       **({"checkpoint_inputs": checkpoint_inputs}
+                                          if checkpoint_inputs is not None else {}))
             selected = {name: loaded.scenes[scene_name]}
             if "scene_name" in job:
                 from .batch_rendering import RenderJob
@@ -167,6 +197,7 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
                          max_jobs=1024, animation_range=None, job_timeout=None,
                          cancellation=None,
                          checkpoint=None, resume=False, resume_key=None, clip_checkpoint_dir=None,
+                         checkpoint_inputs=None,
                          subdivide=False, max_segments=10_000, save_last_frame=False,
                          reproducible=False, bundle_camera=False, bundle_limits=None,
                          bundle_audio=False, bundle_audio_options=None,
@@ -233,6 +264,20 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
     this is explicit reuse, not source-closure certification or a render cache.
     An output without a completed journal receipt still fails no-clobber.
 
+    checkpoint_inputs optionally binds an explicit iterable of local helper or
+    asset files by resolved path, byte size and SHA-256. It requires checkpoint
+    or clip_checkpoint_dir and supplements the required resume_key; it does not
+    discover imports or certify undeclared inputs/runtime state. At most 4096
+    paths and 1 GiB of distinct file contents are admitted. Symlink leaves and
+    special files refuse; declared path resolution must remain unchanged.
+    The coordinator and workers verify the same frozen identities before
+    admission, after source import, and before journal publication. Observed
+    drift latches a ValueError even if files are restored within that call.
+    Published files and returned receipts survive in render_batch_result, but
+    stale inputs cannot authorize a new durable success. The same binding
+    covers clip/final-image journals when those modes compose. Keep files
+    stable throughout execution; omitted bindings preserve old journal plans.
+
     format="fmtl" exports complete portable recordings through each worker's
     existing render_scenes/BundleExportSession. bundle_camera, bundle_limits,
     bundle_audio, bundle_audio_options, bundle_storage and bundle_compact_limits
@@ -288,6 +333,9 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
         raise TypeError("resume must be bool")
     if checkpoint is None and clip_checkpoint_dir is None and (resume or resume_key is not None):
         raise ValueError("resume and resume_key require a checkpoint path")
+    if checkpoint_inputs is not None and checkpoint is None and clip_checkpoint_dir is None:
+        raise ValueError("checkpoint_inputs require a checkpoint path or clip_checkpoint_dir")
+    bound_inputs = _checkpoint_inputs(checkpoint_inputs, cancellation=cancellation)
     if not isinstance(continue_on_error, bool):
         raise TypeError("continue_on_error must be bool")
     if on_result is not None and not callable(on_result):
@@ -412,6 +460,10 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
     options = json.loads(json.dumps(options, allow_nan=False))
     jobs = [dict(source=str(source), source_digest=digest, directory=str(root),
                  name=name, options=options, working_directory=str(working_directory)) for name in names]
+    if bound_inputs is not None:
+        manifest = bound_inputs.as_manifest()
+        for job in jobs:
+            job["checkpoint_inputs"] = manifest
     if variants is not None:
         for job, variant in zip(jobs, variants):
             job.update(scene_name=variant["scene"], scene_kwargs=variant["scene_kwargs"])
@@ -426,14 +478,15 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
             job["runtime_identities"] = provenance.identities
             job["invocation_sha256"] = invocation_digests[job["name"]]
     owner = (contextlib.nullcontext(None) if checkpoint is None else
-             BatchCheckpoint(checkpoint, resume=resume, key=resume_key))
+             BatchCheckpoint(checkpoint, resume=resume, key=resume_key, inputs=bound_inputs))
     if checkpoint is not None:
         owner.validate_destinations(all_destinations)
     clip_owner = contextlib.nullcontext(None)
     if clip_checkpoint_dir is not None:
         from .parallel_clip_recovery import ParallelClipPlan
 
-        clip_owner = ParallelClipPlan(clip_checkpoint_dir, resume=resume, key=resume_key)
+        clip_owner = ParallelClipPlan(clip_checkpoint_dir, resume=resume, key=resume_key,
+                                      inputs=bound_inputs)
         clip_owner.validate_destinations(all_destinations)
         if checkpoint is not None:
             # Check namespaces before either owner creates directories/locks.
@@ -486,16 +539,27 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
         def record():
             if journal is not None:
                 journal.record(outcomes)
+            elif bound_inputs is not None:
+                bound_inputs.verify()
+
+        def input_failure(row):
+            if bound_inputs is not None and "_checkpoint_inputs_error" in row:
+                message = row["_checkpoint_inputs_error"]
+                bound_inputs.refuse(message if type(message) is str else
+                                    "worker returned an invalid input-verification failure")
 
         def accept(local_index, row):
             index = pending[local_index]
             outcomes[index] = restore(names[index], destinations[index], row)
+            input_failure(row)
             # Checkpoint publication precedes arbitrary observer code. Only the
             # parent hashes artifacts and writes the journal; children never
             # acquire its lock or receive its path.
             record()
             if on_result is not None:
                 on_result(outcomes[index])
+            if bound_inputs is not None:
+                bound_inputs.verify()
             if provenance is not None:
                 # An observer may edit installed files. Stop before admitting
                 # another worker, while preserving already published receipts.
@@ -508,8 +572,12 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
                 for index, name in enumerate(names):
                     if name in completed:
                         _check_cancelled(cancellation)
+                        if bound_inputs is not None:
+                            bound_inputs.verify()
                         on_result(outcomes[index])
             _check_cancelled(cancellation)
+            if bound_inputs is not None:
+                bound_inputs.verify()
             if pending:
                 rows = run_process_jobs([jobs[index] for index in pending], _render_source_job,
                                         workers=workers, continue_on_error=continue_on_error,
@@ -517,6 +585,7 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
                                         **({"cancellation": cancellation} if cancellation is not None else {}))
                 for index, row in zip(pending, rows):
                     outcomes[index] = restore(names[index], destinations[index], row)
+                    input_failure(row)
             _check_cancelled(cancellation)
             record()
             _check_cancelled(cancellation)
@@ -536,6 +605,7 @@ def render_source_scenes(source, directory, scene_names, *, workers=2,
                     outcomes[index] = SceneRenderOutcome(names[index], destinations[index], "failed",
                         error_type=type(receipt_error).__name__, message=str(receipt_error),
                         notes=("Invalid worker receipt; outputs may already exist.",))
+                input_failure(row)
             try:
                 record()
             except BaseException as reporting_error:
