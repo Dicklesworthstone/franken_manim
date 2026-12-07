@@ -39,6 +39,11 @@ def install_surface_textures(native: Any) -> None:
     # builtins directly also captures their __self__ module and prevents an
     # embedded owner from releasing that module by clearing its globals.
     np = g["_np"]
+    if not callable(g.get("_initialize_textured_object")):
+        raise ImportError("native textured initialization seam is missing")
+    # Prepared resources belong to this invocation, never the copied/pickled
+    # object. Distinct nested constructors are allowed; _editing owns reentry.
+    constructing = {}
 
     def options(kwargs):
         result = dict(kwargs)
@@ -66,22 +71,89 @@ def install_surface_textures(native: Any) -> None:
             result["shading"] = values
         return result
 
-    def apply_options(self, values):
+    def idle(self):
+        if self._is_bound():
+            raise RuntimeError("texture initialization requires a detached target")
+        if vars(self).get("_is_animating", False) or getattr(self, "locked_data_keys", ()):
+            raise RuntimeError("release the texture's active animation before initializing its geometry")
+
+    def admit(self, candidate, resolution):
+        if resolution is not None and tuple(self.resolution) != resolution:
+            raise ValueError("authored textured resolution must match source native topology")
+        g["_initialize_textured_object"](self, candidate)
+
+    def initialize(self, candidate, values):
+        idle(self)
+        defaults = dict(candidate.uniforms.items())
+        resolution = g["_surface_grid_resolution"](candidate)
+        constructing[id(self)] = (candidate, values, defaults, resolution)
+        try:
+            # Preserve the source's CURRENT native style, rather than its old
+            # constructor attributes. Seeds are visible to authored init hooks.
+            self.z_index = values.get("z_index", candidate.z_index)
+            seeds = dict(opacity=values.get("opacity", 1.0),
+                         shading=values.get("shading", defaults["shading"]),
+                         depth_test=values.get("depth_test", defaults["depth_test"]))
+            # Surface's ordinary sampler requires rgba records. Textured
+            # records use opacity/UV instead, so enter its Mobject chain and
+            # let the engine dispatch the real subclass's three init hooks.
+            super(Surface, self).__init__(**seeds)
+            idle(self)
+            # A replacement init_points may omit super and provide its whole
+            # table. Admission validates that actual table, preserving it.
+            admit(self, candidate, resolution)
+            self.compute_triangle_indices()
+            self.init_colors()
+            idle(self)
+            # Colors hooks can edit records or face order too. Revalidate their
+            # actual result without recomputing or overwriting authored order.
+            admit(self, candidate, resolution)
+        finally:
+            constructing.pop(id(self), None)
+
+    def init_points(self):
+        pending = constructing.get(id(self))
+        if pending is None:
+            # Geometry/lifecycle installers run later. Resolve their live
+            # regeneration dynamically instead of capturing an old method.
+            return super(Textured, self).init_points()
+        idle(self)
+        candidate, values, _defaults, resolution = pending
+        data = candidate.data.copy()
+        self.resize_points(len(data))
+        for key in ("point", "d_normal_point", "im_coords", "opacity"):
+            self.data[key][:] = data[key]
+        if "surface_validity" in self.data.dtype.names:
+            self.data["surface_validity"][:] = (
+                data["surface_validity"] if "surface_validity" in data.dtype.names else 1.0)
         if "opacity" in values:
             self.set_opacity(values["opacity"])
-        if "shading" in values:
-            self.set_shading(*values["shading"])
-        if "z_index" in values:
-            self.set_z_index(values["z_index"])
-            self.z_index = int(values["z_index"])
-        if "depth_test" in values:
-            if values["depth_test"]:
-                self.apply_depth_test()
-            else:
-                self.deactivate_depth_test()
-        if "is_fixed_in_frame" in values:
-            # Camera projection defines a float mix, not a boolean switch.
-            self.uniforms["is_fixed_in_frame"] = values["is_fixed_in_frame"]
+        admit(self, candidate, resolution)
+        return None
+
+    def init_uniforms(self):
+        super(Textured, self).init_uniforms()
+        pending = constructing.get(id(self))
+        if pending is not None:
+            _candidate, values, defaults, _resolution = pending
+            # Surface's hook just applied self.shading/depth_test, which an
+            # authored earlier hook may intentionally have changed.
+            self.uniforms.update({key: value for key, value in defaults.items()
+                                  if key not in ("shading", "depth_test")})
+            self.set_z_index(self.z_index)
+            if "is_fixed_in_frame" in values:
+                fixed = values["is_fixed_in_frame"]
+                # Explicit attachment covers constructor-owned decorations;
+                # zero leaves their independent camera locks untouched.
+                for member in g["_family_preorder"](self) if fixed != 0.0 else (self,):
+                    member.uniforms["is_fixed_in_frame"] = fixed
+        self.uniforms["num_textures"] = self.num_textures
+
+    def init_colors(self):
+        # RGB comes from the texture; alpha came from source records or the
+        # explicit constructor option. Mobject.init_colors would flatten that
+        # per-vertex alpha to self.opacity. Authored overrides still run once.
+        return None
 
     def surface_init(self, uv_surface, image_file, dark_image_file=None, **kwargs):
         if self._is_bound():
@@ -89,6 +161,8 @@ def install_surface_textures(native: Any) -> None:
         with _editing(self):
             if not isinstance(uv_surface, Surface):
                 raise TypeError("TexturedSurface uv_surface must be a Surface")
+            if uv_surface is self:
+                raise ValueError("TexturedSurface must copy a distinct source surface")
             ffmpeg_bin = kwargs.pop("ffmpeg_bin", None)
             values = options(kwargs)
             payload, path = _source(g, image_file, ffmpeg_bin)
@@ -105,17 +179,18 @@ def install_surface_textures(native: Any) -> None:
                 "resolution", "u_range", "v_range", "preferred_creation_axis", "epsilon", "normal_nudge",
             )}
             metadata["allow_undefined"] = getattr(uv_surface, "allow_undefined", False)
-            g["_install_live_state"](self)
-            specs = g["_build_textured_surface"](self, uv_surface, payload, g["_native_surface_shell_factory"],
+            candidate = g["_native_surface_shell_factory"]()
+            specs = g["_build_textured_surface"](candidate, uv_surface, payload, g["_native_surface_shell_factory"],
                                   dark_payload)
-            g["_hang_native_children"](self, specs)
+            if specs:
+                raise RuntimeError("a native textured surface unexpectedly returned children")
             self.__dict__.update(metadata)
             self.uv_surface = uv_surface
+            self.uv_func = uv_surface.uv_func
             self.image_file = self.image_path = path
             self.dark_image_file = dark
             self.num_textures = 1 if dark_payload is None else 2
-            self.compute_triangle_indices()
-            apply_options(self, values)
+            initialize(self, candidate, values)
 
     def geometry_init(self, geometry, texture_file, **kwargs):
         if self._is_bound():
@@ -141,16 +216,16 @@ def install_surface_textures(native: Any) -> None:
             payload, path = _source(g, texture_file, ffmpeg_bin)
             if path is not None:
                 path = str(g["_pathlib"].Path(path).resolve())
-            g["_install_live_state"](self)
-            specs = g["_build_textured_geometry"](self, vertices, faces.reshape(-1), uv, payload,
+            candidate = g["_native_surface_shell_factory"]()
+            specs = g["_build_textured_geometry"](candidate, vertices, faces.reshape(-1), uv, payload,
                                g["_native_surface_shell_factory"])
-            g["_hang_native_children"](self, specs)
+            if specs:
+                raise RuntimeError("a native textured mesh unexpectedly returned children")
             self.geometry = geometry
             self.image_file = self.image_path = self.texture_file = path
             self.dark_image_file = path
             self.num_textures = 1
-            self.triangle_indices = np.arange(self.n_records(), dtype=int)
-            apply_options(self, values)
+            initialize(self, candidate, values)
 
     def get_opacities(self):
         return self.data["opacity"][:, 0]
@@ -200,6 +275,8 @@ def install_surface_textures(native: Any) -> None:
     _method(Geometry, "__init__", geometry_init)
     for name, function in (("get_opacities", get_opacities), ("get_opacity", get_opacity),
                            ("set_opacity", set_opacity), ("set_color", set_color),
+                           ("init_points", init_points), ("init_uniforms", init_uniforms),
+                           ("init_colors", init_colors),
                            ("set_image_coords_by_uv_func", set_image_coords)):
         _method(Textured, name, function)
     _method(Geometry, "compute_triangle_indices", mesh_indices)
