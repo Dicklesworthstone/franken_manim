@@ -93,11 +93,8 @@ def install_vector_field_lifecycle(native: Any) -> None:
             if norm_to_opacity_func is not None and not callable(norm_to_opacity_func):
                 raise TypeError("VectorField norm_to_opacity_func must be callable")
             if color is None and color_map is None and color_map_name not in (None, "3b1b_colormap"):
-                raise NotImplementedError(
-                    "VectorField color_map_name requires a non-bundled matplotlib "
-                    f"map: {color_map_name!r}; pass color=, color_map=, or "
-                    "color_map_name=None"
-                )
+                from .colormaps import listed_map
+                color_map = listed_map(color_map_name)
             g["_preflight_vmobject_style_kwargs"](kwargs)
             stroke_width = _finite_nonnegative(stroke_width, "stroke_width")
             stroke_opacity = _finite_nonnegative(stroke_opacity, "stroke_opacity")

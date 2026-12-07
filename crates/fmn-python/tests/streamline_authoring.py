@@ -41,6 +41,19 @@ class StreamlineAuthoringTests(unittest.TestCase):
         for line, duration in zip(lines, lines._stream_virtual_times):
             self.assertEqual(line.virtual_time, duration)
 
+    def test_named_palette_colors_survive_native_restyle_and_rebuild(self):
+        lines = self.lines(color_map="viridis", magnitude_range=(0., 2.), stroke_opacity=.5)
+        self.assertGreater(len(lines), 0)
+        for name in ("viridis", "magma_r"):
+            lines.color_map = name
+            for update in (lines.init_style, lines.draw_lines):
+                update()
+                expected = m.get_color_map(name)(.5)
+                expected[3] = .5
+                for line in lines:
+                    np.testing.assert_allclose(line.data["stroke_rgba"],
+                                               np.broadcast_to(expected, line.data["stroke_rgba"].shape))
+
     def test_native_magnitude_colors_and_taper_reach_live_records(self):
         lines = self.lines(taper_stroke_width=True, stroke_opacity=.4)
         expected = m.get_vectorized_rgb_gradient_function(0, 2, "3b1b_colormap")([1.])[0]

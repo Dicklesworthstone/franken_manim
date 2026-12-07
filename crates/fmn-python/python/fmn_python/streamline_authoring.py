@@ -36,12 +36,12 @@ def _magnitude_gradient(np, native_gradient, min_value, max_value, color_map):
     high = _finite(max_value, "field gradient maximum")
     if high < low:
         raise ValueError("field gradient range must be ordered")
+    if isinstance(color_map, str) and color_map != "3b1b_colormap":
+        from .colormaps import listed_map
+        color_map = listed_map(color_map)
     custom = callable(color_map)
-    if not custom and not (isinstance(color_map, str) and color_map == "3b1b_colormap"):
-        raise NotImplementedError(
-            "field gradients support the bundled '3b1b_colormap' or a callable "
-            "color map; other names require non-bundled matplotlib data"
-        )
+    if not custom and not isinstance(color_map, str):
+        raise TypeError("field gradients need a named palette or callable color map")
 
     def gradient(values):
         array = np.asarray(values)

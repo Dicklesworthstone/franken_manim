@@ -429,7 +429,58 @@ class StreamlineColorProtocolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.gradient(mapping, low, high)
         with self.assertRaises(NotImplementedError):
-            self.gradient("viridis")
+            self.gradient("unknown_palette")
+
+    def test_named_field_maps_use_published_colors_and_preserve_opacity(self):
+        expected = [[.267004, .004874, .329415],
+                    [.127568, .566949, .550556],
+                    [.993248, .906157, .143936]]
+        positions = [-10., 1., 20.]
+        np.testing.assert_array_equal(self.gradient("viridis")(positions), expected)
+        np.testing.assert_array_equal(self.gradient("viridis_r")(positions)[[0, 2]],
+                                      [expected[2], expected[0]])
+        native, owner = self.owner("plasma")
+        for _, points, colors, _ in color_module._style_plan(native, owner):
+            self.assertEqual(len(colors), len(points))
+            np.testing.assert_array_equal(colors[:, 3], owner.stroke_opacity)
+            self.assertTrue(np.isfinite(colors).all())
+
+    def test_owned_colormap_tables_custom_stops_and_rgb_lists(self):
+        from fmn_python.colormaps import color_list, gradient_map, listed_map
+
+        endpoints = {
+            "viridis": [[.267004, .004874, .329415], [.993248, .906157, .143936]],
+            "plasma": [[.050383, .029803, .527975], [.940015, .975158, .131326]],
+            "inferno": [[.001462, .000466, .013866], [.988362, .998364, .644924]],
+            "magma": [[.001462, .000466, .013866], [.987053, .991438, .749504]],
+        }
+        for name, rgb in endpoints.items():
+            with self.subTest(name=name):
+                palette = listed_map(name)
+                np.testing.assert_array_equal(palette([0, 255])[:, :3], rgb)
+                np.testing.assert_array_equal(palette([-.5, 1.5])[:, :3], rgb)
+                self.assertEqual(palette(np.empty((2, 0))).shape, (2, 0, 4))
+                np.testing.assert_array_equal(listed_map(name + "_r")([0., 1.])[:, :3], rgb[::-1])
+                exact = color_list(name, 256, (), None)
+                np.testing.assert_array_equal(palette(np.arange(256))[:, :3], exact)
+                expected_mid = (exact[127] + exact[128]) * .5
+                np.testing.assert_array_equal(color_list(name, 3, (), None)[1], expected_mid)
+                exact[0] = -1
+                np.testing.assert_array_equal(palette(0)[:3], rgb[0])
+
+        stops = np.array([[.1, .2, .3], [.7, .6, .5]])
+        custom = gradient_map(iter(stops), np.asarray)
+        stops[:] = 0
+        np.testing.assert_allclose(custom([-.1, .5, 1.1]), [
+            [.1, .2, .3, 1.], [.4, .4, .4, 1.], [.7, .6, .5, 1.]])
+        self.assertEqual(custom([]).shape, (0, 4))
+        np.testing.assert_array_equal(gradient_map([[1, 0, 1]], np.asarray)(.5), [1, 0, 1, 1])
+        for invalid in ([], [[1, 2, 3]], [[np.nan, 0, 0]], [[0, 0]], [(1, 0, 0)] * 4097):
+            with self.assertRaises(ValueError):
+                gradient_map(invalid, np.asarray)
+        for invalid in ([np.nan], [1j], ["0.5"]):
+            with self.assertRaises(ValueError):
+                custom(invalid)
 
     def test_uniform_style_does_not_evaluate_a_custom_color_map(self):
         def forbidden(alphas):

@@ -82,6 +82,15 @@ protocol is available through `get_rgb_gradient_function` and
 `get_vectorized_rgb_gradient_function`. The bundled
 `"3b1b_colormap"` continues to use Atlas's native interpolation.
 
+Both `StreamLines(color_map="viridis")` and
+`VectorField(..., color_map_name="viridis")` use the published 256-sample
+scientific palette. Plasma, inferno and magma are also bundled. A suffix
+of `_r` reverses any of these four tables. The same palettes are available
+as RGBA callables through `get_color_map` and as evenly resampled RGB arrays
+through `get_colormap_list`. `get_colormap_from_colors` copies an authored
+sequence of RGB stops and interpolates between adjacent stops as in Atlas
+field maps. Palette sampling and field coloring run without matplotlib.
+
 The callback receives a one-dimensional NumPy array of magnitudes normalized
 to `magnitude_range` and clipped to `[0, 1]`. It returns one RGB or RGBA row
 per value. RGB controls color; `stroke_opacity` controls opacity even when

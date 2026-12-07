@@ -9399,7 +9399,7 @@ try:
     vector_field.VectorField(
         lambda coords: coords,
         field_axes,
-        color_map_name="viridis",
+        color_map_name="unknown_palette",
     )
 except NotImplementedError as error:
     assert "non-bundled matplotlib map" in str(error)
@@ -9429,11 +9429,31 @@ scalar_gradient = vector_field.get_rgb_gradient_function(
 )
 assert np.allclose(scalar_gradient(1.0), manimlib.color_to_rgb(manimlib.GREEN))
 try:
-    vector_field.get_vectorized_rgb_gradient_function(0, 1, "viridis")
+    vector_field.get_vectorized_rgb_gradient_function(0, 1, "unknown_palette")
 except NotImplementedError as error:
-    assert "non-bundled matplotlib data" in str(error)
+    assert "non-bundled matplotlib map" in str(error)
 else:
     raise AssertionError("field gradient silently accepted unavailable map data")
+
+# Named palettes go through the same public lookup for field updates and
+# magnitude helpers. Named listed maps return exact, discrete published RGB.
+viridis = manimlib.get_color_map("viridis")
+viridis_samples = viridis([0., .5, 1.])
+assert np.array_equal(viridis_samples, [
+    [.267004, .004874, .329415, 1.],
+    [.127568, .566949, .550556, 1.],
+    [.993248, .906157, .143936, 1.],
+])
+assert np.array_equal(manimlib.get_colormap_list("viridis", 2), viridis_samples[[0, 2], :3])
+palette_field = vector_field.VectorField(
+    lambda coords: coords, field_axes, sample_coords=[[0., 0.], [1., 0.]],
+    magnitude_range=(0., 1.), color_map_name="viridis",
+)
+assert np.allclose(palette_field.data["stroke_rgba"][[0, -1]], viridis_samples[[0, 2]])
+palette_field.update_vectors()
+assert np.allclose(palette_field.data["stroke_rgba"][[0, -1]], viridis_samples[[0, 2]])
+custom_palette = manimlib.get_colormap_from_colors(iter([manimlib.BLACK, manimlib.WHITE]))
+assert np.array_equal(custom_palette([0., .25, 1.])[:, 0], [0., .25, 1.])
 
 pointwise_field = vector_field.vectorize(lambda x, y: (x + y, x - y))
 assert np.allclose(pointwise_field([[1.0, 2.0], [3.0, 1.0]]), [[3, -1], [4, 2]])

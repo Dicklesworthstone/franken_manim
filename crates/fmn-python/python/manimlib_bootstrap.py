@@ -20635,6 +20635,20 @@ def _install_color_functions():
     def interpolate_color_by_hsl(color1, color2, alpha):
         return interpolate_color(color1, color2, alpha, interp_by_hsl=True)
 
+    def get_colormap_from_colors(colors):
+        from fmn_python.colormaps import gradient_map
+        return gradient_map(colors, color_to_rgb)
+
+    def get_color_map(map_name):
+        if map_name == "3b1b_colormap":
+            return get_colormap_from_colors(_FMN_ROOT.COLORMAP_3B1B)
+        from fmn_python.colormaps import listed_map
+        return listed_map(map_name)
+
+    def get_colormap_list(map_name="viridis", n_colors=9):
+        from fmn_python.colormaps import color_list
+        return color_list(map_name, n_colors, _FMN_ROOT.COLORMAP_3B1B, color_to_rgb)
+
     def average_color(*colors):
         if not colors:
             # The pinned Reference reaches ``tuple(numpy.float64(nan))`` in
@@ -20652,6 +20666,9 @@ def _install_color_functions():
         "color_to_int_rgba": color_to_int_rgba,
         "color_to_rgb": color_to_rgb,
         "color_to_rgba": color_to_rgba,
+        "get_color_map": get_color_map,
+        "get_colormap_from_colors": get_colormap_from_colors,
+        "get_colormap_list": get_colormap_list,
         "hex_to_int": hex_to_int,
         "hex_to_rgb": hex_to_rgb,
         "int_to_hex": int_to_hex,
