@@ -201,6 +201,16 @@ stays addressable without the Reference's render-twice isolation. The
 `interactive.py` controls are compositions plus their value surface; the
 mouse/keyboard wiring is Proscenium's (W9), not the library's.
 
+The Python `BulletedList` constructor translates TeX hard breaks (`\\`
+and `\\*`) into native text lines. Numeric `[length]` adjustments accept
+`em`, `pt`, `pc`, `bp`, `in`, `cm`, `mm`, and `sp`, using the Reference's
+10-point document size before the list's `font_size` scaling. Signed
+adjustments add to the normal leading at that break. Native newline
+characters can occur in the same item. The marker aligns to the first
+line, and item-to-item `buff` uses visible bounds. Original item strings
+remain available through `items`. The Rust builder accepts plain text and
+optional per-break distances in ems through `build_with_break_spacing`.
+
 ## Migration guidance
 
 - **Metrics differ.** These constructions are ours, so their exact

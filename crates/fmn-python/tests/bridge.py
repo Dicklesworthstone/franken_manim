@@ -14120,14 +14120,32 @@ def _bulleted_hard_break_acceptance():
             assert actual[0] is first
             assert copy[0][0].get_height() > actual[0][0].get_height()
 
-    refused = manimlib.BulletedList.__new__(manimlib.BulletedList)
-    try:
-        manimlib.BulletedList.__init__(refused, r"alpha\\[1em]beta")
-    except ValueError as error:
-        assert "hard-break spacing is unsupported" in str(error)
-    else:
-        raise AssertionError("unsupported break spacing must not render literal syntax")
-    assert not hasattr(refused, "submobjects")
+    for numbered in (False, True):
+        def line_offsets(source):
+            item = manimlib.BulletedList(source, font_size=72, numbered=numbered)
+            label, body = item[0]
+            # Repeated identical glyphs expose the baselines independently
+            # of ink height, item re-centering or the label's geometry.
+            assert len(body) == 3 and item.items == (source,)
+            return np.array([glyph.get_center()[1] - label.get_center()[1] for glyph in body])
+
+        plain = line_offsets("x\nx\nx")
+        padded = line_offsets(r"x\\*[1em] x\\[-5pt]x")
+        em = (plain[0] - plain[1]) / 1.2
+        np.testing.assert_allclose(padded - plain, [0, -em, -.5 * em], atol=1e-6)
+        np.testing.assert_allclose(line_offsets("x\n" + r"x\\[10pt]x") - plain,
+                                   [0, 0, -em], atol=1e-6)
+        assert abs(plain[0]) < 1e-6
+
+    for invalid in (r"x\\[stretch]x", r"x\\[1em", r"x\\[16384pt]x"):
+        refused = manimlib.BulletedList.__new__(manimlib.BulletedList)
+        try:
+            manimlib.BulletedList.__init__(refused, invalid)
+        except ValueError as error:
+            assert "hard-break spacing" in str(error)
+        else:
+            raise AssertionError("invalid break spacing must fail before installing a family")
+        assert not hasattr(refused, "submobjects")
 
     def render(destination, text, numbered, threads):
         scene = manimlib.Scene()

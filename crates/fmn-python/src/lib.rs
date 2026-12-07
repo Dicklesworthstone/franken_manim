@@ -7671,12 +7671,13 @@ impl BridgeMobject {
     fn _build_bulleted_list<'py>(
         slf: &Bound<'py, Self>,
         factory: &Bound<'py, PyAny>,
-        items: Vec<String>,
+        items: Vec<(String, Vec<f64>)>,
         buff: f64,
         aligned_edge: [f64; 3],
         numbered: bool,
         font_size: f64,
     ) -> PyResult<Bound<'py, PyList>> {
+        let (items, spacing): (Vec<_>, Vec<_>) = items.into_iter().unzip();
         let item_refs: Vec<&str> = items.iter().map(String::as_str).collect();
         let built = with_font_book(|book| {
             fmn_library::BulletedList::new(&item_refs)
@@ -7684,7 +7685,7 @@ impl BridgeMobject {
                 .aligned_edge(aligned_edge)
                 .numbered(numbered)
                 .font_size(font_size)
-                .build(book)
+                .build_with_break_spacing(book, &spacing)
                 .map_err(native_error)
         })?;
         install_native_tree(slf, factory, built.vmob)

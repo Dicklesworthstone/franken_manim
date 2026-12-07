@@ -8417,20 +8417,43 @@ def _native_bullet_item_text(item):
     # plain-text layout. Keep the original item for public source identity.
     parts = item.split(r"\\")
     if len(parts) == 1:
-        return item
+        return item, []
+    spacing = []
     for index, part in enumerate(parts):
         if index:
+            extra = 0.
             part = part.lstrip(" \t\r\n")
             # The star controls page breaking, which has no meaning in the
             # list's single native text layout.
             if part.startswith("*"):
                 part = part[1:].lstrip(" \t\r\n")
             if part.startswith("["):
-                raise ValueError("BulletedList hard-break spacing is unsupported; use native newline layout without a spacing option")
+                # The Reference's standalone TeX document uses 10 pt type
+                # and scales the entire result by font_size after layout.
+                length = _re.match(
+                    r"\[\s*([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+))\s*"
+                    r"(em|pt|pc|bp|in|cm|mm|sp)\s*\]", part,
+                )
+                if length is None:
+                    raise ValueError(
+                        "BulletedList hard-break spacing requires a numeric length "
+                        "in em, pt, pc, bp, in, cm, mm or sp"
+                    )
+                points = {"em": 10., "pt": 1., "pc": 12., "bp": 72.27 / 72.,
+                          "in": 72.27, "cm": 72.27 / 2.54, "mm": 72.27 / 25.4,
+                          "sp": 1. / 65536}
+                value = float(length[1]) * points[length[2]]
+                if abs(value) >= 16384:
+                    raise ValueError("BulletedList hard-break spacing exceeds the TeX dimension limit")
+                extra = value / 10.
+                part = part[length.end():].lstrip(" \t\r\n")
+            spacing.append(extra)
         if index + 1 < len(parts):
             part = part.rstrip(" \t\r\n")
         parts[index] = part
-    return "\n".join(parts)
+        # Match Scribe's hard breaks, including CRLF as a single break.
+        spacing.extend(0. for _ in _re.finditer(r"\r\n|[\r\n\v\f\x85\u2028\u2029]", part))
+    return "\n".join(parts), spacing if any(spacing) else []
 
 
 class BulletedList(VGroup):

@@ -481,6 +481,14 @@ impl<'a> Text<'a> {
     /// [`TextMobjectError::Calibration`]: the default family maps no
     /// measurable "0".
     pub fn build(&self, book: &FontBook) -> Result<TextMobject, TextMobjectError> {
+        self.build_with_break_spacing(book, &[])
+    }
+
+    pub(crate) fn build_with_break_spacing(
+        &self,
+        book: &FontBook,
+        break_spacing: &[f64],
+    ) -> Result<TextMobject, TextMobjectError> {
         let req = TextRequest {
             text: self.text,
             markup: self.markup,
@@ -497,7 +505,12 @@ impl<'a> Text<'a> {
         if let Some(family) = &self.base_style.family {
             book.family(family)?;
         }
-        let layout = fmn_text::layout::layout_text_with_style(book, &req, &self.base_style)?;
+        let layout = fmn_text::layout::layout_text_with_break_spacing(
+            book,
+            &req,
+            &self.base_style,
+            break_spacing,
+        )?;
         let scale = calibrate(book, self.font_size, self.font_size_for_unit_height)?;
         let mut children = Vec::with_capacity(layout.glyphs.len() + layout.decorations.len());
         for glyph in &layout.glyphs {
@@ -534,11 +547,23 @@ impl<'a> Text<'a> {
         if !path.has_points() {
             return Ok(VMobject::new().with_style(style));
         }
-        let points: Vec<Vec3> = path
+        let points = path
             .points()
             .iter()
-            .map(|p| [p[0] * scale, p[1] * scale, p[2]])
-            .collect();
+            .map(|p| {
+                let point = [p[0] * scale, p[1] * scale, p[2]];
+                if point
+                    .iter()
+                    .all(|v| v.is_finite() && v.abs() <= f64::from(f32::MAX))
+                {
+                    Ok(point)
+                } else {
+                    Err(TextError::Style {
+                        what: "positioned text exceeds the finite f32 geometry range".into(),
+                    })
+                }
+            })
+            .collect::<Result<Vec<Vec3>, _>>()?;
         Ok(VMobject::from_points(points).with_style(style))
     }
 }

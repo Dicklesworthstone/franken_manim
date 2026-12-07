@@ -1355,6 +1355,105 @@ fn hard_breaks_keep_original_source_spans_and_empty_lines() {
 }
 
 #[test]
+fn explicit_break_spacing_preserves_wraps_spans_and_empty_lines() {
+    use fmn_text::layout::layout_text_with_break_spacing;
+    use fmn_text::markup::CharStyle;
+
+    let book = book();
+    let mut req = TextRequest::plain("aa aa\r\n\r\nbb");
+    req.width = Some(plain(&book, "aa").width + 0.01);
+    let original = lay(&book, &req);
+    let layout =
+        |spacing: &[f64]| layout_text_with_break_spacing(&book, &req, &CharStyle::base(), spacing);
+    let adjusted = layout(&[0.75, -0.25]).unwrap();
+    assert_eq!(original.lines.len(), 4); // soft wrap, hard break, empty line
+    assert_eq!(adjusted.lines.len(), original.lines.len());
+    for ((line, before), dy) in adjusted
+        .lines
+        .iter()
+        .zip(&original.lines)
+        .zip([0., 0., -0.75, -0.5])
+    {
+        assert_eq!(line.glyphs, before.glyphs);
+        assert!((line.baseline - before.baseline - dy).abs() < EPS);
+    }
+    assert_eq!(adjusted.glyphs.len(), original.glyphs.len());
+    for (glyph, old) in adjusted.glyphs.iter().zip(&original.glyphs) {
+        assert_eq!(
+            (glyph.line, glyph.span, glyph.x),
+            (old.line, old.span, old.x)
+        );
+        let dy = if old.line == 3 { -0.5 } else { 0. };
+        assert!((glyph.y - old.y - dy).abs() < EPS);
+    }
+    assert!(layout(&[0.5]).is_err());
+    assert!(layout(&[0.0, f64::NAN]).is_err());
+    assert_eq!(layout(&[0., 0.]).unwrap(), original);
+}
+
+#[test]
+fn signed_break_spacing_updates_extents_and_refuses_accumulated_overflow() {
+    use fmn_text::layout::layout_text_with_break_spacing;
+    use fmn_text::markup::CharStyle;
+
+    let book = book();
+    let base = plain(&book, "x");
+    let req = TextRequest::plain("x\nx");
+    let raised = layout_text_with_break_spacing(&book, &req, &CharStyle::base(), &[-2.0]).unwrap();
+    assert!((raised.lines[1].baseline - 0.8).abs() < EPS);
+    assert!((raised.height - base.height - 0.8).abs() < EPS);
+    assert_eq!(raised.depth, base.depth);
+    let req = TextRequest::plain("x\n\nx");
+    for spacing in [
+        [f64::MAX, f64::MAX],
+        [-f64::MAX, -f64::MAX],
+        [0.0, f64::INFINITY],
+    ] {
+        assert!(layout_text_with_break_spacing(&book, &req, &CharStyle::base(), &spacing).is_err());
+    }
+    let mut req = TextRequest::plain("xx xx\nx");
+    req.width = Some(base.width * 2.0 + 0.01);
+    req.line_spacing = f64::MAX;
+    assert!(layout_text_with_break_spacing(&book, &req, &CharStyle::base(), &[0.0]).is_err());
+}
+
+#[test]
+fn explicit_break_spacing_preserves_styled_glyphs_decorations_and_unicode_spans() {
+    use fmn_text::layout::layout_text_with_break_spacing;
+
+    let book = book();
+    let mut base = CharStyle::base();
+    base.size_factor = 1.75;
+    let mut req = TextRequest::markup("<u>éx</u>\u{2028}<big><s>x</s></big>\r\n<sub>x</sub>");
+    req.line_spacing = 1.4;
+    let original = layout_text_with_style(&book, &req, &base).unwrap();
+    let adjusted = layout_text_with_break_spacing(&book, &req, &base, &[0.25, -0.1]).unwrap();
+    assert_eq!(adjusted.lines.len(), 3);
+    assert_eq!(adjusted.glyphs.len(), original.glyphs.len());
+    assert_eq!(adjusted.decorations.len(), 2);
+    for (glyph, before) in adjusted.glyphs.iter().zip(&original.glyphs) {
+        let dy = [0.0, -0.25, -0.15][glyph.line];
+        assert!((glyph.y - before.y - dy).abs() < EPS);
+        let mut expected = before.clone();
+        expected.y = glyph.y;
+        assert_eq!(*glyph, expected);
+    }
+    for ((decoration, before), dy) in adjusted
+        .decorations
+        .iter()
+        .zip(&original.decorations)
+        .zip([0.0, -0.25])
+    {
+        assert!((decoration.y - before.y - dy).abs() < EPS);
+        let mut expected = before.clone();
+        expected.y = decoration.y;
+        assert_eq!(*decoration, expected);
+    }
+    assert!((adjusted.lines[1].baseline - (-1.4 * 1.2 - 0.25)).abs() < EPS);
+    assert!((adjusted.lines[2].baseline - (-2.8 * 1.2 - 0.15)).abs() < EPS);
+}
+
+#[test]
 fn tabbed_justification_keeps_anchored_columns() {
     let book = book();
     let prefix = "  a b\t c d";

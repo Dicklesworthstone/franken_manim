@@ -150,7 +150,8 @@ pub struct Decoration {
 /// One laid-out line.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Line {
-    /// Baseline y, ems (0 for the first line, descending).
+    /// Baseline y, ems (0 for the first line; signed break spacing can
+    /// move subsequent lines above an earlier baseline).
     pub baseline: f64,
     /// Natural width after alignment/justification, ems.
     pub width: f64,
@@ -224,6 +225,22 @@ pub fn layout_text_with_style(
     req: &TextRequest<'_>,
     base: &crate::markup::CharStyle,
 ) -> Result<TextLayout, TextError> {
+    layout_text_with_break_spacing(book, req, base, &[])
+}
+
+/// Lay out a paragraph with additional vertical space (in ems) at its
+/// explicit newlines. Soft wrapping keeps the request's usual line spacing.
+///
+/// # Errors
+/// A nonempty spacing list must contain one finite distance per hard break.
+/// The accumulated baselines must remain finite.
+/// Shaping and font errors propagate as in [`layout_text_with_style`].
+pub fn layout_text_with_break_spacing(
+    book: &FontBook,
+    req: &TextRequest<'_>,
+    base: &crate::markup::CharStyle,
+    break_spacing: &[f64],
+) -> Result<TextLayout, TextError> {
     let mut chars = if req.markup {
         crate::markup::parse_markup_with_scoped_styles(req.text, base, req.maps.scoped_styles)?
     } else {
@@ -246,7 +263,15 @@ pub fn layout_text_with_style(
         },
     };
     let lines = break_lines(&text, req);
-    place(book, &text, &lines, req)
+    if !break_spacing.is_empty()
+        && (lines.iter().filter(|line| line.hard_break).count() != break_spacing.len() + 1
+            || !break_spacing.iter().all(|space| space.is_finite()))
+    {
+        return Err(TextError::Style {
+            what: "expected one finite spacing adjustment per hard line break".into(),
+        });
+    }
+    place(book, &text, &lines, req, break_spacing)
 }
 
 struct ParagraphItems {
@@ -540,6 +565,7 @@ fn place(
     text: &ParagraphItems,
     lines: &[LineSpec],
     req: &TextRequest<'_>,
+    break_spacing: &[f64],
 ) -> Result<TextLayout, TextError> {
     let items = &text.shaped;
     let measure = req.width;
@@ -551,9 +577,20 @@ fn place(
     let mut layout = TextLayout::default();
     let mut baseline = 0.0_f64;
     let skip = BASELINE_SKIP * req.line_spacing;
+    let mut adjustments = break_spacing.iter();
     for (line_ix, spec) in lines.iter().enumerate() {
         if line_ix > 0 {
             baseline -= skip;
+            if lines[line_ix - 1].hard_break
+                && let Some(extra) = adjustments.next()
+            {
+                baseline -= extra;
+            }
+            if !baseline.is_finite() {
+                return Err(TextError::Style {
+                    what: "hard line break spacing exceeds the layout range".into(),
+                });
+            }
         }
         let extra = (frame - spec.natural_width).max(0.0);
         let (origin, space_stretch) = if req.justify && !spec.hard_break && spec.space_count > 0 {

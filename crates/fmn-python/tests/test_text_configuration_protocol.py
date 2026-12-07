@@ -241,5 +241,93 @@ class TextConfigurationProtocolTests(unittest.TestCase):
         self.assertEqual(source_configs, ({"weight": "bold"}, {"B": {"style": "italic"}}))
 
 
+class BulletedListBreakProtocolTests(unittest.TestCase):
+    """Real constructor and parser; native tree installation is a boundary probe."""
+
+    @classmethod
+    def setUpClass(cls):
+        path = ROOT / "python/manimlib_bootstrap.py"
+        tree = ast.parse(path.read_text())
+        names = {"_native_bullet_item_text", "BulletedList"}
+        definitions = [node for node in tree.body
+                       if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and node.name in names]
+        if {node.name for node in definitions} != names:
+            raise AssertionError("BulletedList production definitions are missing")
+        namespace = {
+            "_re": re, "VGroup": object, "_MED_LARGE_BUFF": 0.75, "_LEFT": (-1, 0, 0),
+            "_np": type("ArrayBoundary", (), {"array": staticmethod(tuple)}),
+            "_vec3": tuple, "_native_shell_factory": object(),
+            "_preflight_vmobject_style_kwargs": lambda options: None,
+            "_install_live_state": lambda obj: setattr(obj, "installed", True),
+            "_hang_native_children": lambda obj, specs: setattr(obj, "submobjects", specs),
+            "_apply_vmobject_style_kwargs": lambda obj, options: setattr(obj, "style_options", options),
+        }
+        # ubs:ignore -- executes selected definitions from the repository's fixed bootstrap.
+        exec(compile(ast.Module(definitions, []), str(path), "exec"), namespace)
+
+        def build(obj, factory, items, buff, aligned_edge, numbered, font_size):
+            obj.native_inputs = items, buff, aligned_edge, numbered, font_size
+            return []
+
+        cls.List = namespace["BulletedList"]
+        cls.List._build_bulleted_list = build
+        cls.parse = staticmethod(namespace["_native_bullet_item_text"])
+
+    def test_plain_text_and_zero_spacing_preserve_normal_layout(self):
+        for source in ("", "one line", "first\nsecond", "first\r\nsecond"):
+            with self.subTest(source=source):
+                self.assertEqual(self.parse(source), (source, []))
+        for source in (r"x\\x", r"x\\*[0pt]x", r"x\\[-0em] x", r"x\\[+0sp]x"):
+            with self.subTest(source=source):
+                self.assertEqual(self.parse(source), ("x\nx", []))
+
+    def test_signed_tex_dimensions_are_em_offsets(self):
+        cases = (("1em", 1.0), ("-5pt", -0.5), ("+.5em", 0.5),
+                 ("1pc", 1.2), ("72bp", 7.227), ("1in", 7.227),
+                 ("2.54cm", 7.227), ("25.4mm", 7.227), ("65536sp", 0.1))
+        for dimension, expected in cases:
+            with self.subTest(dimension=dimension):
+                text, spacing = self.parse("a\\\\*[ " + dimension + " ] b")
+                self.assertEqual(text, "a\nb")
+                self.assertEqual(len(spacing), 1)
+                self.assertAlmostEqual(spacing[0], expected, places=12)
+
+    def test_mixed_native_separators_keep_break_offsets_in_reading_order(self):
+        for separator in ("\n", "\r", "\r\n", "\v", "\f", "\x85", "\u2028", "\u2029"):
+            source = "a" + separator + "b" + r"\\[1em]c" + separator + "d" + r"\\[-.5em]e"
+            with self.subTest(separator=separator):
+                self.assertEqual(self.parse(source),
+                                 ("a" + separator + "b\nc" + separator + "d\ne",
+                                  [0.0, 1.0, 0.0, -0.5]))
+        self.assertEqual(self.parse(r"\\[1em]a\\[2pt]\\[-1em]b\\[3pt]"),
+                         ("\na\n\nb\n", [1.0, 0.2, -1.0, 0.3]))
+
+    def test_constructor_forwards_spacing_and_retains_authored_items_and_styles(self):
+        sources = [r"a\\[1em]b", "c\nd", "plain"]
+        original = sources.copy()
+        item = self.List(*sources, numbered=True, font_size=72, buff=0.125,
+                         aligned_edge=(1, 0, 0), fill_opacity=0.4)
+        self.assertEqual(sources, original)
+        self.assertEqual(item.items, tuple(original))
+        self.assertEqual(item.native_inputs, ([("a\nb", [1.0]), ("c\nd", []), ("plain", [])],
+                                              0.125, (1, 0, 0), True, 72.0))
+        self.assertEqual(item.style_options, {"fill_opacity": 0.4})
+
+    def test_invalid_lengths_refuse_before_native_family_installation(self):
+        invalid = ("1em", "", "nanpt", "infpt", "1e2pt", "1pt plus 2pt", "1px", "1ex",
+                   "16384pt", "-16384pt", "9" * 400 + "pt")
+        for dimension in invalid:
+            source = "a\\\\[" + dimension + "]b"
+            if dimension == "1em":
+                source = source.replace("]", "")
+            with self.subTest(source=source):
+                instance = self.List.__new__(self.List)
+                with self.assertRaisesRegex(ValueError, "hard-break spacing"):
+                    self.List.__init__(instance, "valid", source)
+                self.assertNotIn("installed", vars(instance))
+                self.assertNotIn("native_inputs", vars(instance))
+        self.assertAlmostEqual(self.parse(r"a\\[16383.99998pt]b")[1][0], 1638.399998)
+
+
 if __name__ == "__main__":
     unittest.main()

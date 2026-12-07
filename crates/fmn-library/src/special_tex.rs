@@ -19,8 +19,8 @@
 //!   `"2."`, … labels the same way, the `enumerate` counterpart.
 //! * **BN (label separation).** The gap between bullet and item is the
 //!   fixed [`BULLET_BUFF`] (`MED_SMALL_BUFF`); the Reference defers it
-//!   to LaTeX's `\labelsep`. Bullet and item are aligned centre to
-//!   centre vertically; the Reference aligns them on a baseline.
+//!   to LaTeX's `\labelsep`. Bullet and first line are aligned centre
+//!   to centre vertically; the Reference aligns them on a baseline.
 //! * **BN (fade).** [`BulletedList::fade_all_but`] is a builder setter
 //!   (this crate's value doctrine), applied to the arranged list at
 //!   `build` time with the Reference's exact formula: the selected item
@@ -154,6 +154,37 @@ impl<'a> BulletedList<'a> {
     /// (unmapped characters, font policy) surfaces at construction
     /// time, never as a blank render.
     pub fn build(&self, book: &FontBook) -> Result<BulletedListMobject, TextMobjectError> {
+        self.build_with_break_spacing(book, &[])
+    }
+
+    /// Build a list with extra spacing, in ems, after explicit newlines.
+    /// Pass one entry per item. An empty entry uses the normal leading.
+    /// Each nonempty entry has one signed distance per explicit hard break.
+    /// Item spacing still uses visible bounds, as in `arrange(DOWN)`.
+    ///
+    /// # Errors
+    /// Refuses mismatched spacing counts, non-finite layout parameters and
+    /// geometry outside the native record range. Scribe errors propagate.
+    pub fn build_with_break_spacing(
+        &self,
+        book: &FontBook,
+        spacing: &[Vec<f64>],
+    ) -> Result<BulletedListMobject, TextMobjectError> {
+        if !spacing.is_empty() && spacing.len() != self.items.len() {
+            return Err(fmn_text::TextError::Style {
+                what: "list break spacing must describe each item".into(),
+            }
+            .into());
+        }
+        if !self.font_size.is_finite()
+            || !self.buff.is_finite()
+            || !self.aligned_edge.iter().all(|value| value.is_finite())
+        {
+            return Err(fmn_text::TextError::Style {
+                what: "list layout dimensions must be finite".into(),
+            }
+            .into());
+        }
         let mut lines = Vec::with_capacity(self.items.len());
         for (i, item) in self.items.iter().enumerate() {
             let label;
@@ -167,11 +198,29 @@ impl<'a> BulletedList<'a> {
                 .font_size(self.font_size)
                 .build(book)?
                 .vmob;
+            let extra = spacing.get(i).map_or(&[][..], Vec::as_slice);
             let text = Text::new(item)
                 .font_size(self.font_size)
-                .build(book)?
-                .vmob
-                .next_to(&bullet, RIGHT, BULLET_BUFF, ORIGIN);
+                .build_with_break_spacing(book, extra)?;
+            let text = if text.layout.lines.len() > 1 {
+                // A list marker belongs to the first line. Extending an item
+                // with more lines must not pull its marker down the page.
+                let (_, end) = text.layout.lines[0].glyphs;
+                let first_line = text.vmob.children()[..end]
+                    .iter()
+                    .filter_map(VMobject::extent)
+                    .map(|(lo, hi)| (lo[1], hi[1]))
+                    .reduce(|(lo, hi), (next_lo, next_hi)| (lo.min(next_lo), hi.max(next_hi)));
+                let dx = bullet.bbox_point(RIGHT).unwrap_or(ORIGIN)[0] + BULLET_BUFF
+                    - text.vmob.bbox_point(LEFT).unwrap_or(ORIGIN)[0];
+                // Empty first lines have no ink to center. Both builds
+                // already share Scribe's first baseline in that case.
+                let dy =
+                    first_line.map_or(0.0, |(lo, hi)| bullet.center_point()[1] - 0.5 * (lo + hi));
+                text.vmob.shifted([dx, dy, 0.0])
+            } else {
+                text.vmob.next_to(&bullet, RIGHT, BULLET_BUFF, ORIGIN)
+            };
             lines.push(v_group([bullet, text]));
         }
         // `arrange(DOWN, buff, aligned_edge)` with its default
@@ -181,6 +230,17 @@ impl<'a> BulletedList<'a> {
             VMobject::arranged(lines, DOWN, self.buff, self.aligned_edge).moved_to(ORIGIN);
         if let Some((index, opacity, scale_factor)) = self.fade {
             group = fade_group(group, index, opacity, scale_factor);
+        }
+        if let Some((min, max)) = group.extent()
+            && min
+                .iter()
+                .chain(&max)
+                .any(|value| !value.is_finite() || value.abs() > f64::from(f32::MAX))
+        {
+            return Err(fmn_text::TextError::Style {
+                what: "list layout exceeds the finite f32 geometry range".into(),
+            }
+            .into());
         }
         Ok(BulletedListMobject { vmob: group })
     }
@@ -502,6 +562,142 @@ mod tests {
             let dy = (bullet.center_point()[1] - text.center_point()[1]).abs();
             assert!(dy < 1e-9, "item {i}: bullet off level by {dy}");
         }
+    }
+
+    #[test]
+    fn multiline_items_keep_the_marker_on_the_first_line_with_signed_spacing() {
+        let book = book();
+        for font_size in [24.0, 72.0, 144.0] {
+            let em = crate::text::calibrate(
+                &book,
+                font_size,
+                crate::text::DEFAULT_FONT_SIZE_FOR_UNIT_HEIGHT,
+            )
+            .unwrap();
+            for numbered in [false, true] {
+                let builder = BulletedList::new(&["x\nx\nx", "tail"])
+                    .font_size(font_size)
+                    .numbered(numbered)
+                    .buff(0.375);
+                let plain = builder.build(&book).unwrap();
+                assert_eq!(
+                    builder
+                        .build_with_break_spacing(&book, &[vec![0.0, 0.0], vec![]])
+                        .unwrap()
+                        .vmob,
+                    plain.vmob,
+                );
+                for spacing in [[1.0, -0.5], [0.25, -3.0]] {
+                    let built = builder
+                        .build_with_break_spacing(&book, &[spacing.to_vec(), vec![]])
+                        .unwrap();
+                    let items = built.vmob.children();
+                    let label = &items[0].children()[0];
+                    let body = &items[0].children()[1];
+                    assert_eq!(body.children().len(), 3);
+                    for (glyph, baseline) in body.children().iter().zip([
+                        0.0,
+                        -1.2 - spacing[0],
+                        -2.4 - spacing[0] - spacing[1],
+                    ]) {
+                        let offset = glyph.center_point()[1] - label.center_point()[1];
+                        assert!(
+                            close(offset, baseline * em),
+                            "{numbered} {font_size} {spacing:?}: {offset}"
+                        );
+                    }
+                    assert!(close(left_edge(body) - right_edge(label), BULLET_BUFF));
+                    assert!(close(bottom_edge(&items[0]) - top_edge(&items[1]), 0.375));
+                    assert!(close(left_edge(&items[0]), left_edge(&items[1])));
+                    assert!(
+                        built
+                            .vmob
+                            .center_point()
+                            .iter()
+                            .all(|coordinate| coordinate.abs() < 1e-9)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_lines_keep_their_baselines_and_items_keep_visible_bound_spacing() {
+        let book = book();
+        let font_size = 72.0;
+        let em = crate::text::calibrate(
+            &book,
+            font_size,
+            crate::text::DEFAULT_FONT_SIZE_FOR_UNIT_HEIGHT,
+        )
+        .unwrap();
+        for numbered in [false, true] {
+            let label = Text::new(if numbered { "1." } else { BULLET })
+                .font_size(font_size)
+                .build(&book)
+                .unwrap()
+                .vmob;
+            let glyph = Text::new("x")
+                .font_size(font_size)
+                .build(&book)
+                .unwrap()
+                .vmob;
+            let built = BulletedList::new(&["\n\nx", "tail"])
+                .font_size(font_size)
+                .numbered(numbered)
+                .build_with_break_spacing(&book, &[vec![0.5, -0.25], vec![]])
+                .unwrap();
+            let item = &built.vmob.children()[0];
+            let offset = item.children()[1].children()[0].center_point()[1]
+                - item.children()[0].center_point()[1];
+            let expected = glyph.center_point()[1] - label.center_point()[1] - 2.65 * em;
+            assert!(
+                close(offset, expected),
+                "empty first line {offset} != {expected}"
+            );
+
+            // Reference BulletedList arranges isolated item outlines. A final
+            // blank line therefore changes no visible bound or inter-item gap.
+            let trailing = BulletedList::new(&["x\n", "tail"])
+                .numbered(numbered)
+                .buff(0.25)
+                .build_with_break_spacing(&book, &[vec![1.0], vec![]])
+                .unwrap();
+            let items = trailing.vmob.children();
+            assert!(close(bottom_edge(&items[0]) - top_edge(&items[1]), 0.25));
+            let label = &items[0].children()[0];
+            let glyph = &items[0].children()[1].children()[0];
+            assert!(close(label.center_point()[1], glyph.center_point()[1]));
+        }
+    }
+
+    #[test]
+    fn list_spacing_refuses_invalid_counts_and_unrepresentable_geometry() {
+        let book = book();
+        let builder = BulletedList::new(&["x\nx", "tail"]);
+        for spacing in [
+            vec![vec![0.0]],
+            vec![vec![0.0, 0.0], vec![]],
+            vec![vec![f64::NAN], vec![]],
+            vec![vec![f64::INFINITY], vec![]],
+            vec![vec![1e40], vec![]],
+            vec![vec![-1e40], vec![]],
+        ] {
+            assert!(
+                builder.build_with_break_spacing(&book, &spacing).is_err(),
+                "{spacing:?}"
+            );
+        }
+        for invalid in [f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(builder.clone().font_size(invalid).build(&book).is_err());
+            assert!(builder.clone().buff(invalid).build(&book).is_err());
+        }
+        assert!(
+            builder
+                .aligned_edge([f64::NAN, 0.0, 0.0])
+                .build(&book)
+                .is_err()
+        );
     }
 
     #[test]
