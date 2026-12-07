@@ -165,15 +165,22 @@ def install_live_rates(native: Any) -> None:
             if isinstance(proto, Builder) and not isinstance(animation, Animation):
                 raise TypeError("AnimationBuilder.build must return an Animation")
             animations.append(animation)
-        live_override = custom(rate) and bool(animations) and all(
-            supported(animation) for animation in animations)
-        overridden = {id(animation) for animation in animations} if live_override else set()
+        live_override = custom(rate)
+        overridden = {}
+        if rate is not None:
+            for animation in animations:
+                if not isinstance(animation, Animation):
+                    continue
+                # An ordinary root curve can itself be the only reason a
+                # stock leaf or group requires Python. A catalog or declared
+                # pure override makes that old curve inactive before dispatch.
+                if (live_override and supported(animation)) or (
+                    not live_override and custom(animation.rate_func)
+                ):
+                    overridden[id(animation)] = animation
         # Determine callback roots without changing authored animations. A
         # malformed/cyclic composition must refuse before an easing override
         # leaks into a later, otherwise valid play of the same animation.
-        # A mixed play with an unsupported native kind keeps its old global
-        # lowering. Do not remove the native sibling's easing override or
-        # reinterpret a specialized animation as a generic Transform.
         # Older composition wrappers close over their original classifier.
         # Prepare newly callback-selected groups here with the same root and
         # context helpers, including nested groups and builder-returned groups.
@@ -200,17 +207,18 @@ def install_live_rates(native: Any) -> None:
             stack.extend((child, False) for child in reversed(animation.animations))
         absent, bound, changed_rates = object(), [], []
         try:
-            if live_override:
+            if overridden:
                 # Play-level easing belongs to each top-level timeline, not
                 # to its children a second time. Save shared roots once and
                 # keep successful play's updated options, as before.
-                changed = set()
-                for animation in animations:
-                    if id(animation) not in changed:
-                        changed.add(id(animation))
-                        changed_rates.append((animation, animation.rate_func))
-                        animation.rate_func = rate
-                kwargs = dict(kwargs, rate_func=None)
+                for animation in overridden.values():
+                    changed_rates.append((animation, animation.rate_func))
+                    animation.rate_func = rate
+                # Native-only siblings use the shared play-level payload. A
+                # callback slot receives raw alpha from Choreo and evaluates
+                # its own rate once at each actual family sample.
+                if live_override and all(id(animation) in overridden for animation in animations):
+                    kwargs = dict(kwargs, rate_func=None)
             for group in groups:
                 g["_fmn_ensure_composition_root"](group)
                 bound.append((group, group.__dict__.get("_composition_scene", absent)))

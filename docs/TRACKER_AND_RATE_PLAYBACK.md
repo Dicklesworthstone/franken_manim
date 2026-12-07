@@ -75,18 +75,20 @@ catalog callable when an authored Transform path needs the callback route.
 Callable objects need not be hashable, and classification does not call their
 `__call__` or equality methods.
 
-A play-level custom rate is assigned to the top-level animations without a
-redundant global lookup table when **all** top-level animations support the
-callback path. A group's curve controls its timeline; it is not assigned to
-its children again. Nested custom-rate groups acquire their root and Scene
+A play-level custom rate is assigned to each top-level animation that
+supports the callback path. A group's curve controls its timeline and its
+children keep their own easing. Nested custom-rate groups acquire their root and Scene
 context through the existing composition helpers and restore prior context
 after success or failure. Builders are prepared once in argument order.
 
-Mixed plays containing unsupported native kinds retain the prior global-rate
-lowering, including its table approximation. Target-less `CyclicReplace` and
-`Swap`, for example, are not silently converted into generic Transforms.
-Their independent native-only leaf-rate behavior is not repaired here. This
-is not a claim that every animation kind's arbitrary easing is complete.
+In a mixed play, native-only kinds share the existing 30 Hz table for an
+ordinary authored play-level rate. Callback animations in the same play
+evaluate that callable on their actual family clocks. The table is omitted
+when every root supports live callbacks. A play-level catalog or
+`PureRateFunction` override can also restore native execution for a stock
+animation constructed with an ordinary Python curve. Its inactive rate is
+skipped during lowering. Updaters and authored lifecycle hooks still
+participate in admission.
 
 ## Explicit exact-rate preparation for native rendering
 

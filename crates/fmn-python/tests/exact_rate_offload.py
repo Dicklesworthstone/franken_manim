@@ -64,7 +64,11 @@ def render_case(directory, fps, threads, declared, curve, reproducible):
         scene.play(group)
         # Reusing a declaration at a new duration/family layout must collect a
         # fresh grid, and a play-level override must use the same exact path.
-        scene.play(m.Transform(shapes[0], shapes[0].copy().shift((.1, 0, 0))),
+        def inactive_rate(alpha):
+            raise AssertionError(f"play evaluated the replaced constructor rate at {alpha}")
+
+        scene.play(m.Transform(shapes[0], shapes[0].copy().shift((.1, 0, 0)),
+                               rate_func=inactive_rate),
                    run_time=.137, rate_func=rate)
         scene.wait(1 / fps)
     frames = [path.read_bytes() for path in sorted(directory.glob("*.png"))]
@@ -509,6 +513,25 @@ def detached_composition_observers_stay_serial(root):
         np.testing.assert_allclose(square.get_center(), m.RIGHT, rtol=0, atol=1e-7)
 
 
+def declared_rotation_matches_native_catalog(root, reproducible):
+    frames = []
+    sources = {"exact_rate_offload.py": Path(__file__).read_bytes()} if reproducible else None
+    for declared in (False, True):
+        scene = m.Scene()
+        directory = root / ("rotation-declared" if declared else "rotation-catalog")
+        rate = PureRateFunction(lambda alpha: alpha) if declared else m.linear
+        with scene.render_session(directory, format="png_sequence", resolution=(64, 36),
+                                  fps=24, threads=1, reproducible=reproducible, sources=sources):
+            shape = m.Rectangle(width=2, height=.4, fill_opacity=1, stroke_width=0)
+            scene.add(shape)
+            scene.play(m.Rotate(shape, angle=.75), run_time=.25, rate_func=rate)
+        assert scene._render_performance["exact_rate_segments"] == int(declared)
+        sequence = [path.read_bytes() for path in sorted(directory.glob("*.png"))]
+        assert len(sequence) == 6 and len(set(sequence)) > 1
+        frames.append(sequence)
+    assert frames[0] == frames[1]
+
+
 def _run_exact_rate_cases(root, reproducible):
     record_geometry_oracle_rejects_drift()
     if not reproducible:
@@ -535,6 +558,7 @@ def _run_exact_rate_cases(root, reproducible):
             distinct_samples += native[5]["exact_rate_samples"]
     errors_precede_live_scene_mutation()
     preparation_preserves_first_failure()
+    declared_rotation_matches_native_catalog(root, reproducible)
     callback_lowering_preserves_declared_rate_refusal()
     camera_refusal_preserves_removed_frame()
     multi_object_refusal_preserves_membership()

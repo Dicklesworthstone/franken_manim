@@ -245,6 +245,7 @@ class LiveRateTests(unittest.TestCase):
 
     def test_catalog_string_global_override_works_on_callback(self):
         animation = self.n.Transform(rate_func=lambda t:t*t)
+        animation.authored = True
         self.scene.play(animation, rate_func="linear")
         self.assertAlmostEqual(animation.values[1][2], 1/60)
         self.assertEqual(self.scene.executions[0][4], "linear")
@@ -321,15 +322,46 @@ class LiveRateTests(unittest.TestCase):
         self.assertEqual(self.scene.executions[0][3], .5)
         self.assertEqual(self.scene.executions[0][5], .75)
 
-    def test_unsupported_native_kind_keeps_existing_global_easing(self):
-        self.scene.lower_only = True
-        seen = []
-        rate = lambda t:seen.append(t) or t
-        supported, unsupported = self.n.Transform(), self.n.Unsupported()
-        self.scene.play(supported, unsupported, rate_func=rate)
-        self.assertEqual(len(seen), 31)
-        self.assertIsInstance(self.scene.executions[0][4], list)
-        self.assertEqual([spec[0] for spec in self.scene.executions[0][0]], ["transform", "cyclic_replace"])
+    def test_mixed_play_evaluates_supported_members_at_their_actual_sub_alpha(self):
+        class Curve:
+            __hash__ = None
+
+            def __eq__(self, other):
+                raise AssertionError("rate equality is not a catalog lookup")
+
+            def __call__(self, alpha):
+                return alpha ** 3
+
+        def inactive(alpha):
+            self.fail("the play override replaced this rate")
+
+        rate = Curve()
+        supported = self.n.Transform(family_size=2, lag_ratio=.5)
+        native = self.n.Unsupported(rate_func=inactive)
+        self.scene.play(supported, native, rate_func=rate)
+        specs, callbacks, _, _, table, _ = self.scene.executions[0]
+        self.assertEqual([spec[0] for spec in specs], ["python_callback", "cyclic_replace"])
+        self.assertEqual(callbacks, [supported, None])
+        self.assertIsNone(specs[1][4])
+        self.assertEqual(table, [(k / 30) ** 3 for k in range(31)])
+        first_sample = next(value for frame, member, value in supported.values
+                            if frame == 1 / 60 and member == 0)
+        self.assertEqual(first_sample, ((1 / 60) * 1.5) ** 3)
+
+    def test_native_sibling_rate_failure_restores_prior_callback_rate(self):
+        def prior(alpha):
+            return alpha
+
+        failure = ValueError("native rate sample failed")
+        def fail(alpha):
+            raise failure
+
+        supported = self.n.Transform(rate_func=prior)
+        with self.assertRaises(ValueError) as raised:
+            self.scene.play(self.n.Unsupported(), supported, rate_func=fail)
+        self.assertIs(raised.exception, failure)
+        self.assertIs(supported.rate_func, prior)
+        self.assertEqual(self.scene.executions, [])
 
     def test_unknown_native_leaf_is_not_reinterpreted(self):
         animation = self.n.Unsupported(rate_func=lambda t:t)
@@ -420,6 +452,34 @@ class LiveRateTests(unittest.TestCase):
         self.assertIs(specs[0][4], declaration)
         self.assertEqual(callbacks, [None])
         self.assertEqual(calls, [])
+
+    def test_replacing_live_easing_with_pure_or_catalog_rate_admits_native_root(self):
+        def inactive(alpha):
+            self.fail("the prior live easing was evaluated")
+
+        pure = self.n._PureRateFunction(lambda alpha: alpha ** 3)
+        self.scene.lower_only = True
+        for active, payload in ((pure, pure), (self.n.linear, "linear")):
+            for root in (self.n.Transform(rate_func=inactive),
+                         self.n.AnimationGroup(self.n.Transform(), rate_func=inactive)):
+                with self.subTest(rate=active, root=type(root).__name__):
+                    self.scene.play(root, rate_func=active)
+                    specs, callbacks, _, _, global_payload, _ = self.scene.executions[-1]
+                    self.assertEqual(callbacks, [None])
+                    self.assertEqual(specs[0][4], None if active is pure else "linear")
+                    self.assertEqual(global_payload, payload)
+                    self.assertIs(root.rate_func, active)
+
+    def test_pure_override_keeps_independent_authored_callback_visible_to_admission(self):
+        pure = self.n._PureRateFunction(lambda alpha: self.fail("unexpected probe"))
+        root = self.n.Transform(rate_func=lambda alpha: alpha)
+        root.authored = True
+        self.scene.lower_only = True
+        self.scene.play(root, rate_func=pure)
+        specs, callbacks, _, _, global_payload, _ = self.scene.executions[-1]
+        self.assertEqual(callbacks, [root])
+        self.assertIs(global_payload, pure)
+        self.assertIs(specs[0][4], pure)
 
     def test_callback_selection_retains_declaration_for_native_refusal(self):
         for reason in ("authored", "updater"):

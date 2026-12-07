@@ -619,9 +619,12 @@ def _changed_uncached(obj, protocols, memo):
 
 
 def _custom_rate(g, rate):
-    return rate is not None and not isinstance(rate, str) and all(
-        rate is not known for known in g["_RATE_FUNC_NAMES"]
-    )
+    # Explicit declarations are lowered by Choreo's exact rate rehearsal.
+    # Treating one as a live hook forces a callback slot that preparation
+    # must then refuse, even for stock Rotate or MoveAlongPath.
+    return (rate is not None and not isinstance(rate, str)
+            and not isinstance(rate, g.get("_PureRateFunction", ()))
+            and all(rate is not known for known in g["_RATE_FUNC_NAMES"]))
 
 
 def _install_path_motion(g, PathMotion):

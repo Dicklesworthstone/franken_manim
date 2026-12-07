@@ -13888,19 +13888,19 @@ class Scene(_SceneCore):
         def rate_payload(value, where, run_time_hint, nested=True):
             if value is None or isinstance(value, str):
                 return value
+            for known, name in _RATE_FUNC_NAMES.items():
+                if value is known:
+                    return name
+            # The play override replaces each root's rate. An inactive
+            # callable can have effects or raise; do not sample it. Nested
+            # composition members still own their independently applied rates.
+            if not nested and rate_func is not None:
+                return None
             if isinstance(value, globals().get("_PureRateFunction", ())):
-                # A play-level override replaces a root animation's rate.
-                # Do not register its inactive declaration with preparation;
-                # nested members retain their independently applied easing.
-                if not nested and rate_func is not None:
-                    return None
                 # Explicit opt-in: Choreo collects the actual native calls on
                 # an isolated stage, including lag, groups and time windows.
                 # Never reduce this declaration to an interpolated grid.
                 return value
-            name = _RATE_FUNC_NAMES.get(value)
-            if name is not None:
-                return name
             if not callable(value):
                 raise TypeError(
                     where + ": rate_func must be a callable or a catalog name"

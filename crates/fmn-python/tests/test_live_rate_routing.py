@@ -171,13 +171,14 @@ class FadeRateRouting(unittest.TestCase):
                 self.assertIs(fade.rate_func, rate)
                 self.assertIs(transform.rate_func, rate)
 
-    def test_unsupported_native_sibling_preserves_global_lowering(self):
+    def test_unsupported_native_sibling_keeps_its_own_global_lowering(self):
         fade, sibling = self.native.FadeIn(), self.native.NativeOnly()
         scene, rate = self.native.Scene(), Curve()
         scene.play(fade, sibling, rate_func=rate)
         self.assertIs(scene.received[1]["rate_func"], rate)
-        self.assertIs(fade.rate_func, self.native.linear)
-        self.assertEqual(scene.callbacks, (False, False))
+        self.assertIs(fade.rate_func, rate)
+        self.assertIs(sibling.rate_func, self.native.linear)
+        self.assertEqual(scene.callbacks, (True, False))
 
     def test_bare_fade_is_not_promoted_without_a_target(self):
         self.assertFalse(self.native._requires_python_animation(self.native.Fade(Curve())))

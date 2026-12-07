@@ -314,6 +314,23 @@ class RotationProtocolTests(unittest.TestCase):
         self.scene.play(animation)
         self.assertEqual(self.scene.calls[-1][2], [False])
 
+    def test_declared_pure_rate_reaches_native_rotation_admission(self):
+        class Declared:
+            def __call__(self, alpha):
+                raise AssertionError("admission sampled a rate")
+
+        self.native._PureRateFunction = Declared
+        rate = Declared()
+        for animation, kwargs in (
+            (self.native.Rotate(self.mob, rate_func=rate), {}),
+            (self.native.Rotate(self.mob), {"rate_func": rate}),
+        ):
+            self.scene.play(animation, **kwargs)
+            self.assertEqual(self.scene.calls[-1][2], [False])
+        authored = self.native.Rotate(self.mob, rate_func=rate)
+        authored.interpolate = lambda alpha: None
+        self.assertTrue(self.native._requires_python_animation(authored))
+
     def test_custom_rate_and_endpoint_options_route_callback(self):
         self.assertTrue(vars(self.native)["_requires_python_animation"](
             self.native.Rotating(self.mob, rate_func=lambda t: t * t)
