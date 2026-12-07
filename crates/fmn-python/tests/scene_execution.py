@@ -204,6 +204,182 @@ def native_play_wait_and_writer_hooks_have_one_ordered_public_lifecycle():
     assert events == before
 
 
+def scene_animation_phase_overrides_surround_the_real_native_lifecycle_once():
+    events = []
+
+    class Observed(Animation):
+        def begin(self):
+            events.append("animation-begin")
+            super().begin()
+
+        def finish(self):
+            events.append("animation-finish")
+            super().finish()
+
+        def clean_up_from_scene(self, scene):
+            events.append("animation-cleanup")
+            super().clean_up_from_scene(scene)
+
+    class Phases(Scene):
+        def begin_animations(self, animations):
+            assert tuple(animations) == self.expected_animations
+            events.append("scene-begin")
+            super().begin_animations(animations)
+            assert self.expected_animations[0].mobject in self.mobjects
+            events.append("scene-begun")
+
+        def progress_through_animations(self, animations):
+            assert tuple(animations) == self.expected_animations
+            assert self.expected_animations[0].mobject._is_updating_suspended()
+            events.append("scene-progress")
+            super().progress_through_animations(animations)
+            assert self.get_frame_count() == 3
+            events.append("scene-progressed")
+
+        def finish_animations(self, animations):
+            assert tuple(animations) == self.expected_animations
+            events.append("scene-finish")
+            super().finish_animations(animations)
+            events.append("scene-finished")
+
+    scene, mob = Phases(), Square()
+    animation = Observed(mob, run_time_frames=3, rate_func=linear,
+                         suspend_mobject_updating=True)
+    scene.expected_animations = (animation,)
+    scene.play(animation)
+    assert events == [
+        "scene-begin", "animation-begin", "scene-begun",
+        "scene-progress", "scene-progressed", "scene-finish",
+        "animation-finish", "animation-cleanup", "scene-finished",
+    ], events
+    assert scene.get_frame_count() == 3 and scene.num_plays == 1
+    assert not mob._is_updating_suspended()
+    before = list(events)
+    scene.wait_frames(1)
+    scene.play()
+    assert events == before, "wait or empty play invoked animation phase hooks"
+    assert scene.get_frame_count() == 4 and scene.num_plays == 2
+
+
+def scene_phase_failures_release_begun_callbacks_and_preserve_the_exception():
+    for phase in ("begin", "progress", "progressed", "finish", "finished"):
+        failure = LookupError("authored scene phase " + phase)
+
+        class Phases(Scene):
+            def begin_animations(self, animations):
+                super().begin_animations(animations)
+                if phase == "begin":
+                    raise failure
+
+            def progress_through_animations(self, animations):
+                if phase == "progress":
+                    raise failure
+                super().progress_through_animations(animations)
+                if phase == "progressed":
+                    raise failure
+
+            def finish_animations(self, animations):
+                if phase == "finish":
+                    raise failure
+                super().finish_animations(animations)
+                if phase == "finished":
+                    raise failure
+
+        scene, mob = Phases(), Square()
+        mob.locked_data_keys.add("retained")
+        locks = mob.locked_data_keys
+        scene.add(mob)
+        animation = Probe(mob)
+        capture_error(lambda: scene.play(animation, run_time_frames=3), failure)
+        assert_released(mob, locks)
+        assert animation.events.count("begin") == 1
+        assert animation.events.count("finish") == int(phase == "finished")
+        assert animation.events.count("cleanup") == int(phase == "finished")
+        assert animation.events.count("abort") == int(phase != "finished")
+        assert scene.num_plays == 0
+        assert "_fmn_scene_execution" not in vars(scene)
+        scene.wait_frames(1)
+        assert scene.num_plays == 1
+
+
+def instance_phase_hooks_and_invalid_delegation_cannot_duplicate_native_work():
+    scene, mob = Scene(), Square()
+    original = scene.begin_animations
+    seen = []
+
+    def begin(animations):
+        seen.append(tuple(animations))
+        return original(animations)
+
+    scene.begin_animations = begin
+    animation = Probe(mob)
+    scene.play(animation, run_time_frames=2)
+    assert seen == [(animation,)]
+    assert animation.events.count("begin") == 1
+    assert scene.get_frame_count() == 2 and scene.num_plays == 1
+
+    for mode in ("missing", "duplicate", "out-of-order"):
+        class Invalid(Scene):
+            def begin_animations(self, animations):
+                if mode == "missing":
+                    return
+                super().begin_animations(animations)
+                if mode == "duplicate":
+                    super().begin_animations(animations)
+                else:
+                    self.finish_animations(animations)
+
+        scene, mob = Invalid(), Square()
+        mob.locked_data_keys.add("retained")
+        locks = mob.locked_data_keys
+        scene.add(mob)
+        animation = Probe(mob)
+        try:
+            scene.play(animation, run_time_frames=2)
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("invalid scene phase delegation was accepted: " + mode)
+        assert_released(mob, locks)
+        assert animation.events.count("begin") == int(mode != "missing")
+        assert "finish" not in animation.events and "cleanup" not in animation.events
+        assert scene.get_frame_count() == 0 and scene.num_plays == 0
+
+
+def scene_phase_delegation_preserves_camera_only_zero_and_skipped_plays():
+    phases = []
+
+    class Phases(Scene):
+        def begin_animations(self, animations):
+            phases.append((self.num_plays, "begin"))
+            super().begin_animations(animations)
+
+        def progress_through_animations(self, animations):
+            phases.append((self.num_plays, "progress"))
+            super().progress_through_animations(animations)
+
+        def finish_animations(self, animations):
+            phases.append((self.num_plays, "finish"))
+            super().finish_animations(animations)
+
+    scene = Phases()
+    scene.play(scene.frame.animate.shift(RIGHT), run_time_frames=2, rate_func=linear)
+    assert scene.get_frame_count() == 2
+    np.testing.assert_allclose(scene.frame.get_center(), RIGHT, atol=1e-6)
+    mob = Square()
+    scene.add(mob)
+    scene.play(mob.animate.shift(RIGHT), run_time_frames=0, rate_func=linear)
+    assert scene.get_frame_count() == 2
+    np.testing.assert_allclose(mob.get_center(), RIGHT, atol=1e-6)
+    scene.skip_animations = True
+    scene.play(mob.animate.shift(RIGHT), run_time_frames=3, rate_func=linear)
+    assert scene.get_frame_count() == 5
+    np.testing.assert_allclose(mob.get_center(), 2 * RIGHT, atol=1e-6)
+    assert scene.num_plays == 3
+    assert phases == [(play, name) for play in range(3)
+                      for name in ("begin", "progress", "finish")], phases
+
+
 def invalid_input_is_refused_before_a_public_pre_hook():
     calls = []
     scene = Scene()
@@ -318,6 +494,53 @@ def hooks_drive_real_frames_and_preserve_one_four_thread_output():
         assert outputs[0] == outputs[1]
 
 
+def delegated_scene_phases_preserve_native_camera_motion_and_rendered_frames():
+    class Motion(Scene):
+        default_camera_config = {"background_color": "#000000"}
+
+        def construct(self):
+            self.box = Square(side_length=1, fill_opacity=1, stroke_width=0)
+            self.box.move_to([-2, .8, 0])
+            self.add(self.box)
+            self.play(self.box.animate.shift(RIGHT),
+                      self.frame.animate.shift(.25 * manimlib.UP),
+                      run_time_frames=4, rate_func=linear)
+
+    class Hooked(Motion):
+        def begin_animations(self, animations):
+            self.phase_events = ["begin"]
+            assert len(animations) == 2
+            public = {id(self.box), id(self.frame)}
+            assert all(id(root) in public for root in self.mobjects)
+            super().begin_animations(animations)
+            assert {id(root) for root in self.mobjects} == public
+            assert len(self.mobjects) == 2, "a private camera timing slot reached the hook"
+
+        def progress_through_animations(self, animations):
+            self.phase_events.append("progress")
+            super().progress_through_animations(animations)
+
+        def finish_animations(self, animations):
+            self.phase_events.append("finish")
+            super().finish_animations(animations)
+
+    with tempfile.TemporaryDirectory() as directory:
+        outputs = []
+        for scene_type, threads in ((Motion, 1), (Hooked, 1), (Hooked, 4)):
+            scene = scene_type()
+            path = Path(directory) / f"phases-{scene_type.__name__}-{threads}.y4m"
+            result = scene.render(path, format="y4m", resolution=(128, 72),
+                                  fps=8, threads=threads)
+            assert result.frame_count == 4 and len(y4m_luma(path)) == 4
+            assert scene.get_frame_count() == 4 and scene.num_plays == 1
+            np.testing.assert_allclose(scene.box.get_center(), [-1, .8, 0], atol=1e-6)
+            np.testing.assert_allclose(scene.frame.get_center(), .25 * manimlib.UP, atol=1e-6)
+            if isinstance(scene, Hooked):
+                assert scene.phase_events == ["begin", "progress", "finish"]
+            outputs.append(path.read_bytes())
+        assert outputs[0] == outputs[1] == outputs[2], "scene hook dispatch changed native output"
+
+
 def failed_render_does_not_publish_a_successful_artifact():
     failure = LookupError("render interrupted by authored animation")
     class Failed(Scene):
@@ -424,10 +647,15 @@ CASES = (
     abort_failure_preserves_primary_exception_and_still_recovers,
     interrupts_preserve_identity_and_release_suspension,
     native_play_wait_and_writer_hooks_have_one_ordered_public_lifecycle,
+    scene_animation_phase_overrides_surround_the_real_native_lifecycle_once,
+    scene_phase_failures_release_begun_callbacks_and_preserve_the_exception,
+    instance_phase_hooks_and_invalid_delegation_cannot_duplicate_native_work,
+    scene_phase_delegation_preserves_camera_only_zero_and_skipped_plays,
     invalid_input_is_refused_before_a_public_pre_hook,
     callback_cannot_reenter_the_same_scene_segment,
     end_at_animation_terminates_before_the_excluded_segment_and_publishes,
     hooks_drive_real_frames_and_preserve_one_four_thread_output,
+    delegated_scene_phases_preserve_native_camera_motion_and_rendered_frames,
     failed_render_does_not_publish_a_successful_artifact,
     planar_content_takes_the_retained_route_and_matches_the_camera_route,
 )

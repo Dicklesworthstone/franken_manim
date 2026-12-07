@@ -320,6 +320,101 @@ def callback_lowering_preserves_declared_rate_refusal():
         _assert_play_state(scene, before, first, second)
 
 
+def scene_phase_hooks_refuse_exact_rehearsal_before_callbacks():
+    # Even an alpha-only declaration cannot rehearse a family which an
+    # authored Scene hook may edit before native begin. A changed family size
+    # changes its lagged raw alphas, invalidating the previously collected
+    # exact table. Every public phase is an authored callback boundary.
+    for phase in ("begin_animations", "progress_through_animations", "finish_animations"):
+        for placement in ("animation", "play", "nested"):
+            events = []
+
+            class Phases(m.Scene):
+                pass
+
+            def hook(self, animations):
+                events.append(("phase", phase))
+                if phase == "begin_animations":
+                    # This geometry/family edit is permitted by the public
+                    # phase protocol; animation configuration is untouched.
+                    animations[0].mobject.add(m.Square(side_length=.2))
+                return getattr(super(Phases, self), phase)(animations)
+
+            setattr(Phases, phase, hook)
+            scene = Phases()
+            shape = m.Square()
+            scene.add(shape)
+
+            def observed(alpha):
+                events.append(("rate", alpha))
+                return cubic(alpha)
+
+            declaration = PureRateFunction(observed)
+            animation = m.Transform(shape, shape.copy().shift(m.RIGHT), lag_ratio=.5,
+                                    rate_func=declaration if placement != "play" else m.linear)
+            animations = ([m.AnimationGroup(animation)] if placement == "nested"
+                          else [animation])
+            before = _play_state(scene, shape)
+            kwargs = {"run_time_frames": 3}
+            if placement == "play":
+                kwargs["rate_func"] = declaration
+            try:
+                scene.play(*animations, **kwargs)
+            except ValueError as error:
+                assert "PureRateFunction" in str(error), (phase, placement, str(error))
+                assert "Scene animation phase hooks" in str(error), str(error)
+            else:
+                raise AssertionError(f"{phase}/{placement} rehearsed through a Scene hook")
+            assert not events, (phase, placement, events)
+            _assert_play_state(scene, before, shape)
+            assert "_fmn_scene_phase_dispatch" not in vars(scene)
+            assert "_fmn_scene_execution" not in vars(scene)
+
+
+def ordinary_rates_observe_public_scene_phase_edits():
+    # The recommended .function route must remain live. Each phase changes
+    # state read by the same callable; no rate/configuration replacement is
+    # needed and no early sampling may consume the pre-hook value.
+    observations = []
+
+    class Phases(m.Scene):
+        def begin_animations(self, animations):
+            self.factor, self.rate_phase = .5, "begin"
+            super().begin_animations(animations)
+
+        def progress_through_animations(self, animations):
+            self.factor, self.rate_phase = .25, "progress"
+            super().progress_through_animations(animations)
+            np.testing.assert_allclose(self.shape.get_center(), .5 * m.RIGHT,
+                                       rtol=0, atol=1e-6)
+
+        def finish_animations(self, animations):
+            self.factor, self.rate_phase = .75, "finish"
+            super().finish_animations(animations)
+
+    scene = Phases()
+    scene.factor, scene.rate_phase = 99, "before-play"
+    scene.shape = m.Square()
+    scene.add(scene.shape)
+
+    def live(alpha):
+        observations.append((scene.rate_phase, float(alpha), scene.factor))
+        return scene.factor * alpha
+
+    declaration = PureRateFunction(live)
+    animation = m.Transform(scene.shape, scene.shape.copy().shift(2 * m.RIGHT),
+                            rate_func=declaration.function)
+    scene.play(animation, run_time_frames=4)
+    assert observations == [("begin", 0.0, .5),
+                            ("progress", .25, .25), ("progress", .5, .25),
+                            ("progress", .75, .25), ("progress", 1.0, .25),
+                            ("finish", 1.0, .75)], observations
+    np.testing.assert_allclose(scene.shape.get_center(), 1.5 * m.RIGHT, rtol=0, atol=1e-6)
+    assert animation.rate_func is live
+    assert scene.get_frame_count() == 4 and scene.num_plays == 1
+    assert not scene.shape._is_updating_suspended()
+
+
 def camera_refusal_preserves_removed_frame():
     for mode in ("explicit", "builder", "drawable"):
         scene = m.Scene()
@@ -560,6 +655,8 @@ def _run_exact_rate_cases(root, reproducible):
     preparation_preserves_first_failure()
     declared_rotation_matches_native_catalog(root, reproducible)
     callback_lowering_preserves_declared_rate_refusal()
+    scene_phase_hooks_refuse_exact_rehearsal_before_callbacks()
+    ordinary_rates_observe_public_scene_phase_edits()
     camera_refusal_preserves_removed_frame()
     multi_object_refusal_preserves_membership()
     undeclared_stateful_rates_keep_live_semantics()

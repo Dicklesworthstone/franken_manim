@@ -184,7 +184,8 @@ impl Preparation {
     pub(super) fn refusal() -> PyErr {
         PyValueError::new_err(
             "PureRateFunction preparation requires a callback-free native play with no \
-             scene/mobject updaters or camera track; pass its .function for ordinary Python playback",
+             scene/mobject updaters, camera track, or authored Scene animation phase hooks; \
+             pass its .function for ordinary Python playback",
         )
     }
 

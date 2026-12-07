@@ -206,6 +206,8 @@ def install_scene_execution(native: Any) -> None:
     original_play, original_core = Scene.play, Scene._play_animations
     original_wait = Scene.wait
     original_wait_frames = getattr(Scene, "wait_frames", None)
+    from fmn_python.scene_phases import install_scene_phases
+    play_phases = install_scene_phases(g)
 
     def enter(scene):
         if vars(scene).get(_OWNER_KEY) is not None:
@@ -229,6 +231,9 @@ def install_scene_execution(native: Any) -> None:
         if owner.native_active:
             raise RuntimeError("cannot reenter this Scene's active native animation segment")
         try:
+            phases = vars(self).get("_fmn_scene_phase_dispatch")
+            if phases is not None:
+                phases.bind_callbacks(callbacks)
             wrapped = owner.wrap(callbacks)
             owner.native_active = True
             timing = () if run_time_frames is None else (run_time_frames,)
@@ -286,7 +291,10 @@ def install_scene_execution(native: Any) -> None:
                     # not publish an endpoint still for skipped preroll or an
                     # empty play(), and do not run authored pre_play twice.
                     segment.select(hooks and not scene.skip_animations)
-                result = operation(scene, *args, **kwargs)
+                phases = (play_phases(scene, args) if operation is original_play
+                          else nullcontext())
+                with phases:
+                    result = operation(scene, *args, **kwargs)
                 if hooks:
                     scene.post_play()
                 return result

@@ -453,6 +453,69 @@ class LiveRateTests(unittest.TestCase):
         self.assertEqual(callbacks, [None])
         self.assertEqual(calls, [])
 
+    def test_live_rate_observes_public_phase_changes_without_early_sampling(self):
+        from fmn_python.scene_phases import install_scene_phases
+
+        Scene, events = self.n.Scene, []
+        def direct_helper(self, animations):
+            raise AssertionError("active phase must delegate to the native controller")
+        for name in ("begin_animations", "progress_through_animations", "finish_animations"):
+            setattr(Scene, name, direct_helper)
+        context = install_scene_phases(vars(self.n))
+
+        class Phases(Scene):
+            def begin_animations(self, animations):
+                self.factor, self.phase = .5, "begin"
+                super().begin_animations(animations)
+
+            def progress_through_animations(self, animations):
+                self.factor, self.phase = .25, "progress"
+                super().progress_through_animations(animations)
+
+            def finish_animations(self, animations):
+                self.factor, self.phase = .75, "finish"
+                super().finish_animations(animations)
+
+            def _play_animations(self, specs, callbacks, camera, duration, rate, lag):
+                self.executions.append((specs, callbacks, camera, duration, rate, lag))
+                # Only the native clock/controller is modeled. Actual shipped
+                # lowering, family-alpha evaluation and Scene dispatch run.
+                class Controller:
+                    def begin(self):
+                        for callback in callbacks:
+                            callback.begin()
+                    def progress(self):
+                        for alpha in (.25, .5, .75, 1.0):
+                            for callback in callbacks:
+                                callback.interpolate(alpha)
+                    def finish(self):
+                        for callback in callbacks:
+                            callback.finish()
+                vars(self)["_fmn_scene_phase_dispatch"](Controller())
+
+        scene = Phases(fps=4)
+        scene.factor, scene.phase = 99, "before-play"
+        def live(alpha):
+            events.append((scene.phase, float(alpha), scene.factor))
+            return scene.factor * alpha
+        declaration = self.n._PureRateFunction(live)
+        animation = self.n.Transform(rate_func=declaration.function)
+        with context(scene, (animation,)):
+            scene.play(animation)
+        specs, callbacks, _, _, payload, _ = scene.executions[-1]
+        self.assertEqual(specs[0][0], "python_callback")
+        self.assertEqual(callbacks, [animation])
+        self.assertIsNone(payload)
+        self.assertIsNone(specs[0][4])
+        self.assertIs(animation.rate_func, live)
+        self.assertEqual(events, [("begin", 0.0, .5),
+                                 ("progress", .25, .25), ("progress", .5, .25),
+                                 ("progress", .75, .25), ("progress", 1.0, .25),
+                                 ("finish", 1.0, .75)])
+        self.assertEqual([value for _, _, value in animation.values],
+                         [0, .0625, .125, .1875, .25, .75])
+        self.assertNotIn("_fmn_scene_phase_dispatch", vars(scene))
+
     def test_replacing_live_easing_with_pure_or_catalog_rate_admits_native_root(self):
         def inactive(alpha):
             self.fail("the prior live easing was evaluated")

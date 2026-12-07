@@ -44,6 +44,7 @@ pub use portal_ode::run_portal_gauntlet_ode_solution;
 #[cfg(feature = "gauntlet")]
 pub use portal_rates::run_portal_gauntlet_exact_rates;
 mod portal_playback;
+mod portal_scene_phases;
 #[cfg(feature = "gauntlet")]
 pub use portal_playback::run_portal_gauntlet_presenter;
 mod portal_readback;
@@ -10198,6 +10199,7 @@ impl PyScene {
                 "animation callback table must align one-for-one with specs",
             ));
         }
+        let phase_dispatch = portal_scene_phases::requested(slf)?;
         // fm-5wq.4.97: a mixed play rides the same per-animation release
         // loop — the engine yields one boundary per animation in index
         // order (native ones already interpolated inside prepare), so
@@ -10232,7 +10234,12 @@ impl PyScene {
             lag_ratio,
         };
         if !rates.is_empty() {
-            if callback_count != 0
+            // Public Scene hooks can change native family geometry before
+            // begin, invalidating the raw-alpha set of a prior rehearsal.
+            // Declarations require the same callback-free boundary as pure
+            // playback; ordinary Python rates already use live callbacks.
+            if phase_dispatch.is_some()
+                || callback_count != 0
                 || host_updates
                 || camera.is_some()
                 || resolved.is_empty()
@@ -10294,7 +10301,8 @@ impl PyScene {
                 })
             })
             .transpose()?;
-        let pure_play = callback_count == 0
+        let pure_play = phase_dispatch.is_none()
+            && callback_count == 0
             && !host_updates
             && camera_lerp.is_none()
             && !animations.is_empty()
@@ -10333,7 +10341,17 @@ impl PyScene {
                 scene_error(error)
             }
         };
-        if animations.is_empty() {
+        if let Some(dispatch) = phase_dispatch {
+            sink = portal_scene_phases::drive(
+                slf,
+                dispatch,
+                animations,
+                overrides,
+                callbacks,
+                sink,
+                (effective_run_time, run_time_frames),
+            )?;
+        } else if animations.is_empty() {
             if sink.camera.is_none() {
                 return Ok(Vec::new());
             }
