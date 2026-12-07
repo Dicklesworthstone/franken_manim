@@ -2301,12 +2301,13 @@ def _install_camera_choreography(g):
 
     class ClockDriver:
         """One non-rendering timing slot; no independent sampling or clock."""
-        def __init__(self, scene, slot, children, animations):
+        def __init__(self, scene, slot, children, animations, drawable):
             self.scene, self.slot, self.children = scene, slot, children
             # Retain the actual public roots separately from the private
             # timing slot. The execution owner snapshots these BEFORE begin;
             # the point-free slot has none of their suspension/lock state.
             self.animations = tuple(animations)
+            self.drawable = tuple(drawable[id(animation)] for animation in animations)
             self.run_times = [float(child.get_run_time()) for child in children]
             if any(not math.isfinite(value) or value < 0 for value in self.run_times):
                 raise ValueError("Camera play runtimes must be finite and nonnegative")
@@ -2320,8 +2321,22 @@ def _install_camera_choreography(g):
 
         def begin(self):
             self.hide_slot()
-            for child in self.children:
+            present = set(self.scene.get_mobject_family_members())
+            for child, animation, drawable in zip(self.children, self.animations, self.drawable):
                 child.begin()
+                if drawable:
+                    roots = g["_fmn_animated_mobjects"](animation)
+                elif isinstance(animation.mobject, CameraFrame):
+                    roots = [animation.mobject]
+                else:
+                    roots = []
+                # An authored begin observes the old draw list; publish only
+                # after it succeeds, before the following animation begins.
+                # Existing roots keep their position in the draw order.
+                for root in roots:
+                    if root not in present:
+                        self.scene.add(root)
+                        present.update(root.get_family())
 
         def update_mobjects(self, dt):
             self.hide_slot()
@@ -2467,30 +2482,14 @@ def _install_camera_choreography(g):
                     for name in ("_composition_scene", "_matching_scene"):
                         contexts.append((animation, name, getattr(animation, name, None)))
                         setattr(animation, name, self)
-            # Keep the camera itself detached. Adopt ordinary animated roots
-            # through the existing arena path; the private point-free slot
-            # is removed before every user callback/updater and at teardown.
-            # Like the Reference's begin_animations, add only roots not yet
-            # in the scene: `add` re-appends, which would move a present
-            # root to the top of the draw order (fm-kpvx).
-            present = set(self.get_mobject_family_members())
+            # Driver construction binds required records without adding them
+            # to the scene. ClockDriver begins and then admits each public
+            # root in argument order, just like the native Choreo prologue.
+            # The private point-free slot is hidden at every host boundary.
             for animation in animations:
-                if drawable[id(animation)]:
-                    for root in g["_fmn_animated_mobjects"](animation):
-                        if root not in present:
-                            self.add(root)
-                            present.update(root.get_family())
-                elif (isinstance(animation.mobject, CameraFrame)
-                      and animation.mobject not in present):
-                    # The frame is a member of the scene list (fm-6l2i); once
-                    # clear() or remove() dropped it, animating it adds it
-                    # back, as begin_animations does. Its pose stays on the
-                    # camera track; the slot below carries no frame state.
-                    self.add(animation.mobject)
-                    present.add(animation.mobject)
                 children.append(make_driver(self, animation))
             self._adopt(slot)
-            clock = ClockDriver(self, slot, children, animations)
+            clock = ClockDriver(self, slot, children, animations, drawable)
             params = {"remover": True}
             if any(hasattr(animation, "_fmn_frame_descriptor") for animation in animations):
                 descriptors = [getattr(animation, "_fmn_frame_descriptor", (

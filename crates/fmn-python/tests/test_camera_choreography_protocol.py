@@ -550,6 +550,36 @@ class CameraChoreographyTests(unittest.TestCase):
         b = Mark(self.scene.frame, self.scene.frame.copy(), name="b")
         self.scene.play(a, b)
         self.assertEqual(events, [("a", "finish"), ("a", "cleanup"), ("b", "finish"), ("b", "cleanup")])
+
+    def test_camera_play_admits_new_drawables_after_each_successful_begin(self):
+        scene, Base = self.scene, self.g["Animation"]
+        first, second = self.g["Mobject"](), self.g["Mobject"]()
+        seen = []
+        class Observes(Base):
+            def begin(self):
+                seen.append((self.mobject, "before", list(scene.roots)))
+                super().begin()
+                seen.append((self.mobject, "after", list(scene.roots)))
+        scene.play(Observes(first), self.camera_move(1), Observes(second))
+        self.assertEqual(seen, [
+            (first, "before", []), (first, "after", []),
+            (second, "before", [first]), (second, "after", [first]),
+        ])
+        self.assertEqual(scene.roots, [first, second])
+
+    def test_failed_camera_play_begin_does_not_admit_the_failed_drawable(self):
+        scene, Base = self.scene, self.g["Animation"]
+        obj = self.g["Mobject"]()
+        failure = LookupError("drawable begin failed")
+        class Fails(Base):
+            def begin(self):
+                super().begin()
+                raise failure
+        with self.assertRaises(LookupError) as caught:
+            scene.play(self.camera_move(1), Fails(obj))
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(scene.roots, [])
+        self.assertFalse(obj.suspended)
     def test_begin_and_helper_hooks_keep_native_camera_identity(self):
         seen = []
         Base = self.Transform
