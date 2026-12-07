@@ -83,6 +83,31 @@ def test_stock_native_matches_and_unmatched_fades():
     assert len(target.family_members_with_points()) == 2
 
 
+def test_dense_repeated_shapes_match_and_play_in_source_order():
+    # Every source agrees with every target.  The first available partner,
+    # including the shift baked into that particular target, is observable.
+    source = ml.VGroup(*(ml.Square(side_length=.1).shift((i % 20) * .2 * ml.RIGHT)
+                         for i in range(257)))
+    target = ml.VGroup(*(token.copy().shift(ml.UP) for token in source))
+    from unittest.mock import patch
+    from fmn_python import matching
+    original = matching._pieces
+    traversals = 0
+    def counted(member):
+        nonlocal traversals
+        traversals += 1
+        return original(member)
+    with patch.object(matching, "_pieces", counted):
+        animation = ml.TransformMatchingShapes(source, target, run_time=1 / 30)
+    assert traversals < 12 * len(source), traversals
+    assert [(a.mobject, a.target_mobject) for a in animation.animations] == list(zip(source, target))
+    scene = ml.Scene()
+    scene.add(source)
+    scene.play(animation)
+    assert target in scene.mobjects and source not in scene.mobjects
+    assert all(np.isclose(token.get_center()[1], 1.0) for token in target)
+
+
 def test_matching_inside_mixed_succession():
     source = ml.Square()
     target = ml.Square().shift(ml.RIGHT)

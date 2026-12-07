@@ -61,10 +61,49 @@ def _pairs(values, mobject_type, name):
     return pairs
 
 
-def _validate_members(pairs, source_pieces, target_pieces):
+def _shape_operands(source_pieces, target_pieces):
+    sources = _bounded(source_pieces, "source pieces")
+    targets = _bounded(target_pieces, "target pieces")
+    if len(sources) * len(targets) > _MAX_COMPARISONS:
+        raise ValueError("shape matching exceeds the 1048576-comparison budget; supply explicit matched_pairs")
+    return sources, targets
+
+
+class _ShapeMatches:
+    """Freeze the source-major predicate results before any factory runs."""
+
+    def __init__(self, sources, targets):
+        self.sources, self.targets = _shape_operands(sources, targets)
+        # One byte per comparison (at most 1 MiB), independent of how many
+        # positive results the first-claim rule will ultimately discard.
+        self.rows = [bytes(bool(source.has_same_shape_as(target)) for target in self.targets)
+                     for source in self.sources] if self.targets else []
+
+    def first_leaf_pairs(self):
+        # Each successful claim removes exactly one independent target. A
+        # mutable list of available indices keeps ties in Reference order.
+        remaining = list(range(len(self.targets)))
+        for source, row in zip(self.sources, self.rows):
+            for position, index in enumerate(remaining):
+                if row[index]:
+                    yield source, self.targets[index]
+                    remaining.pop(position)
+                    break
+
+    def __iter__(self):
+        for source, row in zip(self.sources, self.rows):
+            index = row.find(b"\x01")
+            while index != -1:
+                yield source, self.targets[index]
+                index = row.find(b"\x01", index + 1)
+
+
+def _validate_members(pairs, source_pieces, target_pieces, mobject_type):
     allowed = [{id(member) for member in pieces} for pieces in (source_pieces, target_pieces)]
     for pair in pairs:
         for side, member in enumerate(pair):
+            if not isinstance(member, mobject_type):
+                raise TypeError("matching pairs must contain Mobjects")
             if any(id(piece) not in allowed[side] for piece in _pieces(member)):
                 raise ValueError("matching pair contains a foreign " + ("source" if side == 0 else "target") + " family member")
 
@@ -117,6 +156,40 @@ def install_matching(native: Any) -> None:
     Parts, Group = g["TransformMatchingParts"], g["AnimationGroup"]
     Mobject, Animation, Transform = g["Mobject"], g["Animation"], g["Transform"]
 
+    # The ordinary shape predicate and the geometry reads used by its
+    # factory-selection recheck must be free of authored callbacks before we
+    # can infer that a successful leaf claim leaves other families alone.
+    leaf_hooks = (
+        "__getattribute__", "__getattr__", "has_same_shape_as", "get_all_points",
+        "get_points", "get_width", "get_height", "get_center", "length_over_dim",
+        "get_bounding_box", "compute_bounding_box", "_bbox_rows", "get_family",
+        "family_members_with_points", "has_points", "_has_points", "_bake_placement", "points",
+    )
+    ordinary_hooks = {name: _implementation(Mobject, name) for name in leaf_hooks}
+    factory_hooks = {name: _implementation(Transform, name) for name in ("__init__", "__new__")}
+    shipped_types = {cls for cls in tuple(g.values())
+                     if isinstance(cls, type) and issubclass(cls, Mobject)}
+
+    def independent_leaves(pieces, allowed):
+        classes = {type(piece) for piece in pieces}
+        if not classes <= shipped_types or any(
+            _implementation(cls, name) is not expected
+            for cls in classes for name, expected in ordinary_hooks.items()
+        ):
+            return False
+        original = {id(piece) for piece in allowed}
+        for piece in pieces:
+            state = vars(piece)
+            if id(piece) not in original or ordinary_hooks.keys() & state.keys():
+                return False
+            if ("submobjects" in state
+                    and type(state["submobjects"]) not in (list, g.get("_LiveSubmobjects"))):
+                return False
+            family = piece.get_family()
+            if len(family) != 1 or family[0] is not piece or _pieces(piece) != [piece]:
+                return False
+        return True
+
     def matching_init(self, source, target, matched_pairs=(), match_animation=Transform,
                       mismatch_animation=Transform, run_time=_DefaultRunTime(2.0), lag_ratio=0, **kwargs):
         if not isinstance(source, Mobject) or not isinstance(target, Mobject):
@@ -128,7 +201,7 @@ def install_matching(native: Any) -> None:
         # The existing unmatched-piece fades cover creation/deletion; when
         # both sides are empty the shared composition still owns elapsed time.
         pairs = _pairs(matched_pairs, Mobject, type(self).__name__ + " matched_pairs")
-        _validate_members(pairs, source_pieces, target_pieces)
+        _validate_members(pairs, source_pieces, target_pieces, Mobject)
         _validate_owners((source, target))
         all_source, all_target = tuple(source_pieces), tuple(target_pieces)
         self.source, self.target = source, target
@@ -142,9 +215,28 @@ def install_matching(native: Any) -> None:
         # before consuming pieces, including when an override is a generator.
         for pair in pairs:
             self.add_transform(*pair)
-        candidates = _pairs(self.find_pairs_with_matching_shapes(self.source_pieces, self.target_pieces),
-                            Mobject, "find_pairs_with_matching_shapes")
-        _validate_members(candidates, all_source, all_target)
+        finder = self.find_pairs_with_matching_shapes
+        if (isinstance(finder, types.MethodType) and finder.__self__ is self
+                and finder.__func__ is find_pairs_with_matching_shapes):
+            matches = _ShapeMatches(self.source_pieces, self.target_pieces)
+            if not matches.rows:
+                candidates = ()
+            elif (type(self) in (Parts, g.get("TransformMatchingShapes"))
+                    and "add_transform" not in vars(self)
+                    and inspect.getattr_static(type(self), "add_transform") is add_transform
+                    and self.match_animation is Transform and self.mismatch_animation is Transform
+                    and all(_implementation(Transform, name) is expected
+                            for name, expected in factory_hooks.items())
+                    and not self.anim_config
+                    and independent_leaves(matches.sources, all_source)
+                    and independent_leaves(matches.targets, all_target)):
+                candidates = list(matches.first_leaf_pairs())
+            else:
+                candidates = matches
+        else:
+            candidates = _pairs(finder(self.source_pieces, self.target_pieces),
+                                Mobject, "find_pairs_with_matching_shapes")
+        _validate_members(candidates, all_source, all_target, Mobject)
         for pair in candidates:
             self.add_transform(*pair)
         claimed = {id(piece) for animation in self.anims
@@ -182,9 +274,7 @@ def install_matching(native: Any) -> None:
             pieces[:] = [obj for obj in pieces if id(obj) not in consumed]
 
     def find_pairs_with_matching_shapes(self, chars1, chars2):
-        sources, targets = _bounded(chars1, "source pieces"), _bounded(chars2, "target pieces")
-        if len(sources) * len(targets) > _MAX_COMPARISONS:
-            raise ValueError("shape matching exceeds the 1048576-comparison budget; supply explicit matched_pairs")
+        sources, targets = _shape_operands(chars1, chars2)
         return _bounded(((source, target) for source in sources for target in targets
                          if source.has_same_shape_as(target)), "shape matches")
 
@@ -338,7 +428,7 @@ def install_matching_strings(native: Any) -> None:
             self._matching_finished = self._matching_cleanup_started = False
             return
         blocks = _pairs(self.matching_blocks(source, target, keys, mapping), Mobject, "matching_blocks")
-        _validate_members(blocks, sources, targets)
+        _validate_members(blocks, sources, targets, Mobject)
         super(Strings, self).__init__(source, target, matched_pairs=explicit + blocks,
                                       lag_ratio=lag_ratio, **timing, **kwargs)
         # Preserve the public explicit-pair inventory and old _native_params

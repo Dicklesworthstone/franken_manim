@@ -20,6 +20,7 @@ def namespace():
     class Mobject:
         def __init__(self, shape="square", children=()):
             self.shape, self.children, self._scene = shape, list(children), None
+            self.submobjects = self.children
         def get_family(self):
             return [self, *(member for child in self.children for member in child.get_family())]
         def family_members_with_points(self):
@@ -267,6 +268,79 @@ class PlanningTests(unittest.TestCase):
                 self.assertEqual(animation.group_options["run_time"], 3)
                 animation.begin()
                 animation.finish()
+
+    def test_dense_shape_matches_claim_in_order_past_the_public_list_budget(self):
+        # 257² = 66,049 positive comparisons, but only 257 pairs survive.
+        sources = [self.g.Mobject() for _ in range(257)]
+        targets = [self.g.Mobject() for _ in range(257)]
+        with patch.object(matching, "_pieces", wraps=matching._pieces) as traversals:
+            animation = self.g.TransformMatchingShapes(
+                self.g.Mobject(None, sources), self.g.Mobject(None, targets),
+            )
+        # Stock leaf validation and claims scale with the output plan. Walking
+        # each positive pair would exceed this bound on the first source rows.
+        self.assertLess(traversals.call_count, 12 * len(sources))
+        self.assertEqual([(a.mobject, a.target_mobject) for a in animation.animations],
+                         list(zip(sources, targets)))
+        self.assertEqual((animation.source_pieces, animation.target_pieces), ([], []))
+
+    def test_patched_transform_constructor_can_change_the_next_claim(self):
+        sources = [self.g.Mobject() for _ in range(2)]
+        targets = [self.g.Mobject() for _ in range(3)]
+        original = self.g.Transform.__init__
+        def initialize(animation, source, target, **kwargs):
+            original(animation, source, target, **kwargs)
+            if source is sources[0]:
+                # The second target now contains a foreign piece. The next
+                # source must pass it over and still reach the third target.
+                targets[1].children.append(self.g.Mobject())
+        with patch.object(self.g.Transform, "__init__", initialize):
+            animation = self.g.TransformMatchingShapes(
+                self.g.Mobject(None, sources), self.g.Mobject(None, targets),
+            )
+        pairs = [(a.mobject, a.target_mobject) for a in animation.animations
+                 if a._native_kind == "transform"]
+        self.assertEqual(pairs, [(sources[0], targets[0]), (sources[1], targets[2])])
+
+    def test_empty_target_has_no_candidate_rows(self):
+        matches = matching._ShapeMatches([self.source] * matching._MAX_PARTS, [])
+        self.assertEqual(matches.rows, [])
+        self.assertEqual(list(matches), [])
+        self.assertEqual(list(matches.first_leaf_pairs()), [])
+
+    def test_default_discovery_finishes_before_factories_and_replays_all_add_hooks(self):
+        sources = [self.g.Mobject() for _ in range(2)]
+        targets = [self.g.Mobject() for _ in range(3)]
+        events = []
+        for source in sources:
+            def predicate(target, source=source):
+                events.append(("compare", source, target))
+                return True
+            source.has_same_shape_as = predicate
+
+        class Observe(self.g.TransformMatchingParts):
+            def add_transform(self, source, target):
+                events.append(("add", source, target))
+                super().add_transform(source, target)
+
+        Observe(self.g.Mobject(None, sources), self.g.Mobject(None, targets))
+        product = [(source, target) for source in sources for target in targets]
+        self.assertEqual(events[:6], [("compare", *pair) for pair in product])
+        self.assertEqual([event[1:] for event in events if event[0] == "add"], product)
+        self.assertEqual([event[1:] for event in events[6:] if event[0] == "compare"],
+                         list(zip(sources, targets)))
+
+    def test_late_predicate_failure_precedes_any_implicit_claim(self):
+        events = []
+        first, last = self.g.Mobject(), self.g.Mobject()
+        def broken(other):
+            raise ValueError("predicate failed")
+        last.has_same_shape_as = broken
+        target = self.g.Mobject(None, [self.target, self.g.Mobject()])
+        with self.assertRaisesRegex(ValueError, "predicate failed"):
+            self.g.TransformMatchingParts(self.g.Mobject(None, [first, last]), target,
+                                          match_animation=lambda *args: events.append(args))
+        self.assertEqual(events, [])
 
     def test_pair_and_comparison_budgets(self):
         with patch.object(matching, "_MAX_PARTS", 3), self.assertRaisesRegex(ValueError, "budget"):
