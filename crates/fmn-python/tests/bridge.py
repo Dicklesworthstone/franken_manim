@@ -21359,9 +21359,12 @@ assert len(_svg_family.submobjects) == 2 * _before
 _duck_path = manimlib.VMobjectFromSVGPath(type("_D", (), {"d": lambda self: "M 0 0 L 40 0"})())
 assert _duck_path.get_num_points() > 0
 
-# fm-5wq.11: the svgelements re-parse hooks refuse by name; they no longer
-# return silently while doing nothing (OOT-SVGELEMENTS-PARSER).
-for _hook in ("init_points", "handle_commands", "handle_arc"):
+# Parsing the whole path uses Chisel. The svgelements segment hooks remain
+# explicit refusals because the portal does not use that segment model.
+_duck_path.path_obj = NativeSvgPath("M 1 2 V 5")
+_duck_path.init_points()
+np.testing.assert_allclose(_duck_path.get_points()[[0, -1]], [[1, 2, 0], [1, 5, 0]])
+for _hook in ("handle_commands", "handle_arc"):
     try:
         getattr(_duck_path, _hook)()
     except NotImplementedError as error:

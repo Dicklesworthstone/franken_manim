@@ -22,6 +22,102 @@ def pixels(obj):
 
 
 class SvgLifecycleTests(unittest.TestCase):
+    def test_direct_path_runs_authored_hooks_on_the_actual_records(self):
+        events = []
+
+        class Recipe:
+            def d(self):
+                events.append("read path")
+                return "M1 2Q3 4 5 6"
+
+        class Authored(m.VMobjectFromSVGPath):
+            data_dtype = m.VMobject.data_dtype + [("weight", 1)]
+
+            def init_data(self):
+                events.append("data")
+                super().init_data()
+                self.marker = m.Square()
+                self.add(self.marker)
+
+            def init_points(self):
+                events.append("points")
+                super().init_points()
+                self.data["weight"][:] = 7
+
+            def init_uniforms(self):
+                events.append("uniforms")
+                super().init_uniforms()
+
+            def init_colors(self):
+                events.append("colors")
+                super().init_colors()
+
+        recipe = Recipe()
+        obj = Authored(recipe, stroke_color=m.BLUE, stroke_width=3,
+                       long_lines=True, use_simple_quadratic_approx=True)
+        self.assertEqual(events, ["data", "points", "read path", "uniforms", "colors"])
+        self.assertIs(obj.path_obj, recipe)
+        self.assertIs(obj[0], obj.marker)
+        self.assertTrue(obj.long_lines and obj.use_simple_quadratic_approx)
+        self.assertEqual(obj.get_stroke_color(), m.BLUE)
+        self.assertAlmostEqual(obj.get_stroke_width(), 3)
+        np.testing.assert_array_equal(obj.get_points(), [[1, 2, 0], [3, 4, 0], [5, 6, 0]])
+        self.assertTrue((obj.data["weight"] == 7).all())
+
+    def test_bound_path_refresh_preserves_records_and_rejects_invalid_replacement(self):
+        class Recipe:
+            text = "M0 0L1 0"
+            def d(self):
+                return self.text
+
+        class WeightedPath(m.VMobjectFromSVGPath):
+            data_dtype = m.VMobject.data_dtype + [("weight", 1)]
+
+        recipe = Recipe()
+        obj = WeightedPath(recipe, stroke_color=m.BLUE, stroke_width=3)
+        marker = m.Square()
+        obj.add(marker)
+        scene = m.Scene()
+        scene.add(obj)
+        records = obj.data
+        records["weight"][:] = 13
+        recipe.text = "M3 4Q5 6 7 8"
+        obj.init_points()
+        self.assertTrue(obj._is_bound())
+        self.assertIs(obj[0], marker)
+        np.testing.assert_array_equal(records["point"], [[3, 4, 0], [5, 6, 0], [7, 8, 0]])
+        self.assertTrue((obj.data["weight"] == 13).all())
+        self.assertEqual(obj.get_stroke_color(), m.BLUE)
+        self.assertAlmostEqual(obj.get_stroke_width(), 3)
+        before = obj.data.copy()
+        for value, error in (("M0 0 L nope", ValueError), (b"M0 0", TypeError)):
+            recipe.text = value
+            with self.assertRaises(error):
+                obj.init_points()
+            np.testing.assert_array_equal(obj.data, before)
+        recipe.text = ""
+        obj.init_points()
+        self.assertEqual(obj.get_num_points(), 0)
+        self.assertIs(obj[0], marker)
+        np.testing.assert_array_equal(records, before)
+
+    def test_replacement_hook_owns_geometry_and_generated_leaf_keeps_its_points(self):
+        class Replacement(m.VMobjectFromSVGPath):
+            def init_points(self):
+                self.set_points([[2, 3, 0]])
+
+        class NoRead:
+            def d(self):
+                raise AssertionError("replacement hook must own the path")
+
+        obj = Replacement(NoRead())
+        np.testing.assert_array_equal(obj.get_points(), [[2, 3, 0]])
+        leaf = m.SVGMobject(svg_string=SOURCE)[0]
+        before = leaf.get_points().copy()
+        with self.assertRaisesRegex(NotImplementedError, "authored path source"):
+            leaf.init_points()
+        np.testing.assert_array_equal(leaf.get_points(), before)
+
     def test_historical_svg_config_resolves_file_geometry_and_native_material(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "icon.svg"

@@ -5205,24 +5205,7 @@ impl BridgeMobject {
         factory: &Bound<'py, PyAny>,
         path_data: &str,
     ) -> PyResult<Bound<'py, PyList>> {
-        let limits = fmn_library::svg::SvgLimits::default();
-        let escaped = path_data
-            .replace('&', "&amp;")
-            .replace('<', "&lt;")
-            .replace('>', "&gt;")
-            .replace('"', "&quot;")
-            .replace('\'', "&apos;");
-        let source = format!("<svg><path d=\"{escaped}\"/></svg>");
-        if source.len() > limits.max_bytes {
-            return Err(native_error(fmn_library::svg::SvgError::TooLarge {
-                bytes: source.len(),
-                limit: limits.max_bytes,
-            }));
-        }
-        let document = fmn_library::svg::SvgDocument::parse_with_limits(source.as_bytes(), &limits)
-            .map_err(native_error)?;
-        let family = fmn_library::svg_document_mobject(&document);
-        let path = family.children().first().cloned().unwrap_or_default();
+        let path = fmn_library::vmobject_from_svg_path(path_data).map_err(native_error)?;
         install_native_tree(slf, factory, path)
     }
 

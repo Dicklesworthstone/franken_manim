@@ -4892,7 +4892,7 @@ def _set_native_vmobject_points(mobject, builder_name, *arguments):
     return mobject
 
 
-def _init_native_vmobject(mobject, kwargs):
+def _init_native_vmobject(mobject, kwargs, **vector_options):
     """Run native-backed geometry through the ordinary VMobject lifecycle.
 
     The geometry recipe is installed by the concrete constructor before this
@@ -4918,7 +4918,7 @@ def _init_native_vmobject(mobject, kwargs):
         for key in ("shading", "depth_test", "is_fixed_in_frame")
         if key in style
     }
-    VMobject.__init__(mobject, **style)
+    VMobject.__init__(mobject, **style, **vector_options)
     _apply_vmobject_style_kwargs(mobject, flags)
 
 
@@ -7746,76 +7746,38 @@ class VMobjectFromSVGPath(VMobject):
     """One svgelements-compatible path over Chisel's native SVG parser."""
 
     def __init__(self, path_obj, **kwargs):
+        if self._is_bound():
+            raise RuntimeError("SVG path construction requires a detached mobject")
         background_image_file = kwargs.pop("background_image_file", None)
         long_lines = bool(kwargs.pop("long_lines", False))
-        joint_type = kwargs.pop("joint_type", "auto")
-        scale_stroke_with_zoom = bool(
-            kwargs.pop("scale_stroke_with_zoom", False)
-        )
         use_simple_quadratic_approx = bool(
             kwargs.pop("use_simple_quadratic_approx", False)
         )
-        anti_alias_width = float(kwargs.pop("anti_alias_width", 1.5))
         _refuse_unrouted(
             "VMobjectFromSVGPath()",
             [("background_image_file", background_image_file is not None)],
         )
-        if joint_type not in self.joint_type_map:
-            raise ValueError(f"unknown VMobject joint type: {joint_type}")
-        style = dict(kwargs)
-        config = _pinned_vmobject_defaults()
-        color = style.get("color")
-        style.setdefault(
-            "fill_color", color if color is not None else config.default_fill_color
-        )
-        style.setdefault("fill_opacity", 0.0)
-        style.setdefault(
-            "stroke_color",
-            color if color is not None else config.default_stroke_color,
-        )
-        style.setdefault("stroke_opacity", 1.0)
-        style.setdefault("stroke_width", 4.0)
-        style.setdefault("fill_border_width", 0.0)
-        _preflight_vmobject_style_kwargs(style)
-        path_data = path_obj.d()
-        if not isinstance(path_data, str):
-            raise TypeError("VMobjectFromSVGPath path_obj.d() must return str")
-        _install_live_state(self)
-        _seed_vmobject_fields(
-            self,
-            fill_color=style["fill_color"],
-            fill_opacity=style["fill_opacity"],
-            stroke_color=style["stroke_color"],
-            stroke_opacity=style["stroke_opacity"],
-            stroke_width=style["stroke_width"],
-            stroke_behind=style.get("stroke_behind") or False,
-            long_lines=long_lines,
-            joint_type=joint_type,
-            flat_stroke=style.get("flat_stroke") or False,
-            scale_stroke_with_zoom=scale_stroke_with_zoom,
-            use_simple_quadratic_approx=use_simple_quadratic_approx,
-            anti_alias_width=anti_alias_width,
-            fill_border_width=style["fill_border_width"],
-        )
         self.transform_cache = None
         self.path_obj = path_obj
-        specs = self._build_svg_path(_native_shell_factory, path_data)
-        _hang_native_children(self, specs)
-        self.set_joint_type(joint_type)
-        self.set_anti_alias_width(anti_alias_width)
-        self.uniforms["scale_stroke_with_zoom"] = scale_stroke_with_zoom
-        _apply_vmobject_style_kwargs(self, style)
-
-    # Reference svg_mobject.py walks svgelements segments through these
-    # hooks. Chisel's native path processor builds the geometry once in
-    # __init__, so re-running them has no portal counterpart
-    # (OOT-SVGELEMENTS-PARSER) and refuses by name.
-    def init_points(self):
-        raise NotImplementedError(
-            "VMobjectFromSVGPath.init_points re-parses through svgelements; "
-            "Chisel builds the path natively at construction "
-            "(OOT-SVGELEMENTS-PARSER); construct a new VMobjectFromSVGPath"
+        _init_native_vmobject(
+            self, kwargs, long_lines=long_lines,
+            use_simple_quadratic_approx=use_simple_quadratic_approx,
         )
+
+    def init_points(self):
+        if self.path_obj is None:
+            raise NotImplementedError(
+                "VMobjectFromSVGPath.init_points requires an authored path source; "
+                "this generated leaf has no path_obj (OOT-SVGELEMENTS-PARSER)"
+            )
+        data = self.path_obj.d()
+        if not isinstance(data, str):
+            raise TypeError("VMobjectFromSVGPath path_obj.d() must return str")
+        # Only publish points after the entire native parse succeeds. The
+        # receiver may already have children, custom records or a scene handle.
+        candidate = _native_shell_factory()
+        candidate._build_svg_path(_native_shell_factory, data)
+        self.set_points(candidate.get_points())
 
     def handle_arc(self, arc=None):
         raise NotImplementedError(
