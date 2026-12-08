@@ -13,6 +13,7 @@ use fmn_text::{
     Align, FontBook, LineBreaker, StyleMaps, TextError, TextLayout, TextRequest, glyph_quadpath,
     layout_text,
 };
+use std::collections::BTreeMap;
 
 fn book() -> FontBook {
     FontBook::bundled().expect("bundled fonts parse")
@@ -205,6 +206,244 @@ fn bundled_family_aliases_resolve() {
     assert!(book.family("CMU Serif").is_ok());
     assert!(book.family("ibm-plex-sans").is_ok());
     assert!(book.family("Papyrus").is_err());
+}
+
+fn family_fallbacks(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
+    entries
+        .iter()
+        .map(|&(requested, target)| (requested.to_owned(), target.to_owned()))
+        .collect()
+}
+
+#[test]
+fn declared_family_fallbacks_share_native_layout_and_outlines_for_maps_and_markup() {
+    let strict = book();
+    let mapped = strict
+        .clone()
+        .with_family_fallbacks(&family_fallbacks(&[
+            ("Roboto", "Plex Sans"),
+            ("Consolas", "CMU Typewriter Text"),
+        ]))
+        .unwrap();
+    assert!(
+        strict.family("Roboto").is_err(),
+        "configuration is scoped to its book"
+    );
+    assert_eq!(
+        mapped.available(),
+        strict.available(),
+        "fallbacks are not installed fonts"
+    );
+
+    let authored_maps = [("AV fi", "ro_bo-to"), ("mono", "Consolas")];
+    let native_maps = [("AV fi", "IBM Plex Sans"), ("mono", "CM Typewriter")];
+    let mut authored = TextRequest::plain("AV fi and mono");
+    authored.maps.t2f = &authored_maps;
+    authored.ligatures = true;
+    let mut native = authored.clone();
+    native.maps.t2f = &native_maps;
+    let actual = lay(&mapped, &authored);
+    let expected = lay(&strict, &native);
+    assert_eq!(
+        actual, expected,
+        "resolved faces, spans, metrics and layout agree"
+    );
+    for (actual, expected) in actual.glyphs.iter().zip(&expected.glyphs) {
+        assert_eq!(
+            glyph_quadpath(&mapped, actual).unwrap().points(),
+            glyph_quadpath(&strict, expected).unwrap().points()
+        );
+    }
+
+    let source = r#"<span font_family="Roboto"><b><i>AV fi</i></b></span><span font_family="Consolas"> mono</span>"#;
+    let canonical = source
+        .replace("Roboto", "IBM Plex Sans")
+        .replace("Consolas", "CM Typewriter");
+    let actual = lay(&mapped, &TextRequest::markup(source));
+    let expected = lay(&strict, &TextRequest::markup(&canonical));
+    assert_eq!(actual.width, expected.width);
+    assert_eq!(actual.glyphs.len(), expected.glyphs.len());
+    for (actual, expected) in actual.glyphs.iter().zip(&expected.glyphs) {
+        assert_eq!(actual.face, expected.face);
+        assert_eq!(&source[actual.span.0..actual.span.1], actual.ch.to_string());
+        assert_eq!(
+            glyph_quadpath(&mapped, actual).unwrap().points(),
+            glyph_quadpath(&strict, expected).unwrap().points()
+        );
+    }
+
+    let mut uncovered = TextRequest::plain("\u{4E2D}");
+    let maps = [("\u{4E2D}", "Roboto")];
+    uncovered.maps.t2f = &maps;
+    assert!(matches!(
+        layout_text(&mapped, &uncovered),
+        Err(TextError::UnmappedChar {
+            ch: '\u{4E2D}',
+            span: (0, 3)
+        })
+    ));
+}
+
+#[test]
+fn declared_family_fallbacks_never_override_real_registered_families_or_aliases() {
+    let mut mapped = book()
+        .with_family_fallbacks(&family_fallbacks(&[
+            ("Roboto", "Plex Sans"),
+            ("Computer Modern", "Plex Sans"),
+            ("CMU Serif", "Plex Sans"),
+        ]))
+        .unwrap();
+    assert_eq!(mapped.family("Roboto").unwrap().name, "IBM Plex Sans");
+    assert_eq!(
+        mapped.family("Computer Modern").unwrap().name,
+        "Computer Modern"
+    );
+    assert_eq!(mapped.family("cmu_serif").unwrap().name, "Computer Modern");
+
+    mapped
+        .add_family("RoBoTo", fmd_font::bundled::CM_TYPEWRITER.to_vec())
+        .unwrap();
+    assert_eq!(mapped.family("ro-boto").unwrap().name, "RoBoTo");
+    let mut request = TextRequest::plain("o");
+    let maps = [("o", "Roboto")];
+    request.maps.t2f = &maps;
+    let previous = lay(&mapped, &request);
+    let original_outline = glyph_quadpath(&mapped, &previous.glyphs[0]).unwrap();
+    let retained = mapped.clone();
+    mapped.remove_user_family("RoBoTo");
+    assert_eq!(mapped.family("Roboto").unwrap().name, "IBM Plex Sans");
+    assert_eq!(retained.family("Roboto").unwrap().name, "RoBoTo");
+    assert_eq!(lay(&mapped, &request).glyphs[0].face.family, "IBM Plex Sans");
+    assert!(
+        matches!(
+            glyph_quadpath(&mapped, &previous.glyphs[0]),
+            Err(TextError::FontUnavailable { ref family, .. }) if family == "RoBoTo"
+        ),
+        "a shaped glyph id cannot be reinterpreted after its face leaves"
+    );
+    assert_eq!(
+        glyph_quadpath(&retained, &previous.glyphs[0])
+            .unwrap()
+            .points(),
+        original_outline.points()
+    );
+}
+
+#[test]
+fn invalid_family_fallback_maps_fail_atomically_and_never_follow_other_rules() {
+    let mut mapped = book()
+        .with_family_fallbacks(&family_fallbacks(&[("Roboto", "IBM Plex Sans")]))
+        .unwrap();
+    let initial_families = mapped.available();
+    let invalid = [
+        family_fallbacks(&[("", "IBM Plex Sans")]),
+        family_fallbacks(&[(" -_ ", "IBM Plex Sans")]),
+        family_fallbacks(&[("Bad\nName", "IBM Plex Sans")]),
+        family_fallbacks(&[("Valid", "IBM Plex Sans\0")]),
+        family_fallbacks(&[("Valid", "")]),
+        BTreeMap::from([("é".repeat(129), "IBM Plex Sans".to_owned())]),
+        BTreeMap::from([("Valid".to_owned(), "x".repeat(257))]),
+        family_fallbacks(&[("Roboto", "IBM Plex Sans"), ("ro_bo-to", "Computer Modern")]),
+        family_fallbacks(&[("A New", "Computer Modern"), ("Z Bad", "Not Installed")]),
+        family_fallbacks(&[("Another", "Roboto")]),
+        family_fallbacks(&[("New", "Indirect"), ("Indirect", "IBM Plex Sans")]),
+        family_fallbacks(&[("Ghost", "Ghost")]),
+        family_fallbacks(&[("Symbols", "Noto Sans Math")]),
+    ];
+    for invalid in invalid {
+        let error = mapped.set_family_fallbacks(&invalid).unwrap_err();
+        assert!(
+            matches!(error, TextError::InvalidFontFallback { .. }),
+            "{error}"
+        );
+        assert_eq!(mapped.family("Roboto").unwrap().name, "IBM Plex Sans");
+        assert!(
+            mapped.family("A New").is_err(),
+            "a valid prefix was not published"
+        );
+        assert_eq!(mapped.available(), initial_families);
+    }
+    mapped.set_family_fallbacks(&BTreeMap::new()).unwrap();
+    assert!(
+        mapped.family("Roboto").is_err(),
+        "an empty map restores strict lookup"
+    );
+}
+
+#[test]
+fn declared_family_fallbacks_enforce_entry_and_byte_budgets() {
+    use fmn_text::font::{FAMILY_FALLBACK_MAX_ENTRIES, FAMILY_FALLBACK_MAX_NAME_BYTES};
+    let mut mapped = book();
+    let entries: BTreeMap<_, _> = (0..FAMILY_FALLBACK_MAX_ENTRIES)
+        .map(|i| (format!("Legacy {i:03}"), "IBM Plex Sans".to_owned()))
+        .collect();
+    mapped.set_family_fallbacks(&entries).unwrap();
+    assert_eq!(mapped.family("Legacy 255").unwrap().name, "IBM Plex Sans");
+    let mut too_many = entries;
+    too_many.insert("One Too Many".to_owned(), "Computer Modern".to_owned());
+    assert!(matches!(
+        mapped.set_family_fallbacks(&too_many),
+        Err(TextError::InvalidFontFallback { .. })
+    ));
+    let too_large: BTreeMap<_, _> = (0..FAMILY_FALLBACK_MAX_ENTRIES)
+        .map(|i| {
+            (
+                format!("{i:03}{}", "x".repeat(FAMILY_FALLBACK_MAX_NAME_BYTES - 3)),
+                "IBM Plex Sans".to_owned(),
+            )
+        })
+        .collect();
+    assert!(matches!(
+        mapped.set_family_fallbacks(&too_large),
+        Err(TextError::InvalidFontFallback { .. })
+    ));
+    assert_eq!(mapped.family("Legacy 255").unwrap().name, "IBM Plex Sans");
+}
+
+#[test]
+fn restoring_family_fallback_scope_preserves_live_font_registration_lifetimes() {
+    let mut mapped = book();
+    mapped
+        .add_family("Project Face", fmd_font::bundled::CM_REGULAR.to_vec())
+        .unwrap();
+    mapped
+        .set_family_fallbacks(&family_fallbacks(&[("Title", "Project Face")]))
+        .unwrap();
+    let outer = mapped.clone();
+    let mut request = TextRequest::plain("AV");
+    let maps = [("AV", "Title")];
+    request.maps.t2f = &maps;
+    let previous = lay(&outer, &request);
+    let original_outline = glyph_quadpath(&outer, &previous.glyphs[0]).unwrap();
+    mapped
+        .set_family_fallbacks(&family_fallbacks(&[("Code", "CM Typewriter")]))
+        .unwrap();
+    mapped.remove_user_family("Project Face");
+    mapped
+        .add_family("Later Face", fmd_font::bundled::PLEX_REGULAR.to_vec())
+        .unwrap();
+
+    mapped.restore_family_fallbacks(&outer);
+    assert!(
+        mapped.family("Title").is_err(),
+        "scope exit cannot resurrect a removed target"
+    );
+    assert!(mapped.family("Code").is_err(), "the inner map has ended");
+    assert_eq!(mapped.family("Later Face").unwrap().name, "Later Face");
+    assert_eq!(outer.family("Title").unwrap().name, "Project Face");
+    mapped
+        .add_family("Project Face", fmd_font::bundled::CM_BOLD.to_vec())
+        .unwrap();
+    assert_eq!(mapped.family("Title").unwrap().name, "Project Face");
+    let current = lay(&mapped, &request);
+    assert_ne!(
+        glyph_quadpath(&mapped, &current.glyphs[0]).unwrap().points(),
+        original_outline.points()
+    );
+    assert_eq!(
+        glyph_quadpath(&outer, &previous.glyphs[0]).unwrap().points(),
+        original_outline.points()
+    );
 }
 
 #[test]

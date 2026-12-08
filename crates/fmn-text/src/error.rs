@@ -33,6 +33,12 @@ pub enum TextError {
         /// The existing canonical family that wins lookup for that name.
         existing: String,
     },
+    /// An explicit family fallback map is malformed, ambiguous, over budget,
+    /// or names a target that is not directly available in the font book.
+    InvalidFontFallback {
+        /// The invalid name, target, or resource limit.
+        what: String,
+    },
     /// A user font file failed to parse.
     FontParse {
         /// The path as given.
@@ -78,6 +84,9 @@ impl core::fmt::Display for TextError {
                 "font family '{requested}' conflicts with already registered family \
                  '{existing}' after canonical name and alias normalization"
             ),
+            Self::InvalidFontFallback { what } => {
+                write!(f, "invalid font family fallback: {what}")
+            }
             Self::FontParse { path, what } => {
                 write!(f, "font file '{path}' failed to parse: {what}")
             }

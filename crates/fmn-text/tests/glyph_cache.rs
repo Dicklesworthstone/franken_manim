@@ -221,6 +221,57 @@ fn actual_faces_not_requested_variants_or_glyph_ids_own_the_cache() {
 }
 
 #[test]
+fn declared_family_fallbacks_share_actual_face_caches_and_keep_resolved_glyphs_stable() {
+    use std::collections::BTreeMap;
+    let strict = FontBook::bundled().unwrap();
+    let mut mapped = strict
+        .clone()
+        .with_family_fallbacks(&BTreeMap::from([(
+            "Authored Face".to_owned(),
+            "CMU Serif".to_owned(),
+        )]))
+        .unwrap();
+    let mut request = TextRequest::plain("o");
+    let maps = [("o", "Authored Face")];
+    request.maps.t2f = &maps;
+    let layout = layout_text(&mapped, &request).unwrap();
+    let glyph = &layout.glyphs[0];
+    assert_eq!(
+        layout,
+        layout_text(&strict, &TextRequest::plain("o")).unwrap()
+    );
+    let face = strict
+        .family("Computer Modern")
+        .unwrap()
+        .face(glyph.face.key);
+    assert!(std::ptr::eq(
+        face,
+        mapped.family("Authored Face").unwrap().face(glyph.face.key)
+    ));
+    let expected = bits(&glyph_quadpath(&strict, glyph).unwrap());
+    assert_eq!(bits(&glyph_quadpath(&mapped, glyph).unwrap()), expected);
+    assert_eq!(face.glyph_cache_stats().decodes, 1);
+    assert_eq!(face.glyph_cache_stats().hits, 1);
+
+    mapped
+        .set_family_fallbacks(&BTreeMap::from([(
+            "Authored Face".to_owned(),
+            "IBM Plex Sans".to_owned(),
+        )]))
+        .unwrap();
+    let changed = layout_text(&mapped, &request).unwrap();
+    assert_eq!(changed.glyphs[0].face.family, "IBM Plex Sans");
+    assert_eq!(glyph.face.family, "Computer Modern");
+    assert_eq!(bits(&glyph_quadpath(&mapped, glyph).unwrap()), expected);
+    assert_ne!(
+        bits(&glyph_quadpath(&mapped, &changed.glyphs[0]).unwrap()),
+        expected
+    );
+    assert_eq!(face.glyph_cache_stats().decodes, 1);
+    assert_eq!(face.glyph_cache_stats().hits, 2);
+}
+
+#[test]
 fn concurrent_cold_requests_decode_once_and_return_identical_geometry() {
     let book = FontBook::bundled().unwrap();
     let layout = layout_text(&book, &TextRequest::plain("B")).unwrap();
