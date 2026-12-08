@@ -78,6 +78,25 @@ class CertifiedParallelCliTests(unittest.TestCase):
         self.assertIn("authored discovery/render log", process.stderr)
         self.assertIn("authored fd log", process.stderr)
 
+    def test_camera_flags_reach_discovery_import_and_each_certified_scene(self):
+        self.source.write_text(
+            "from manimlib import Scene, Dot, manim_config\n"
+            "camera = manim_config.camera\n"
+            "assert (tuple(camera.resolution), camera.fps, camera.background_opacity) == "
+            "((64, 48), 4, 0.)\n"
+            "class First(Scene):\n"
+            "    def construct(self):\n"
+            "        assert self.camera.fps == 4 and self.camera.background_rgba[3] == 0.\n"
+            "        self.add(Dot())\n"
+            "class Second(First): pass\n")
+        pixels = []
+        for workers in (None, 2):
+            receipt, _, _ = self.command("--write_all", workers=workers, extra=("-t",))
+            batch = self.publications(receipt)
+            self.assertTrue(batch["all_scenes_certified"])
+            pixels.append([Path(row["destination"]).read_bytes() for row in batch["outcomes"]])
+        self.assertEqual(*pixels)
+
     def test_write_all_and_sequential_path_render_identical_native_pngs(self):
         parallel, _, _ = self.command("--write_all")
         # The existing sequential robot boundary redirects print, not fd-level

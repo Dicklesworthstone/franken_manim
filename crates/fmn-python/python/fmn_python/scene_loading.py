@@ -62,9 +62,19 @@ def resolve_render_configuration(native, options, width, height, fps):
                 "CAPABILITY: --config_file and --color require a standard render; "
                 "certified configuration-file/color provenance is not connected"
             )
-        # Preserve the existing audited camera-file reads in certified scenes.
-        # C4 file-layer ownership is tracked separately from these CLI options.
-        return None, width, height, fps
+        if not (options.get("_resolution_explicit") or options.get("_quality")
+                or options.get("fps") is not None or options.get("transparent")):
+            return None, width, height, fps
+        # Transport only admitted invocation values. Each render worker reads
+        # its camera defaults inside its own certified effect capture.
+        camera = {"resolution": [width, height]}
+        if options.get("fps") is not None:
+            camera["fps"] = fps
+        if options.get("transparent"):
+            camera["background_opacity"] = 0.0
+        configuration = {"values": {"camera": camera}, "overrides": {}, "certified_camera": True}
+        options["_configuration"] = configuration
+        return configuration, width, height, fps
     if explicit is not None and (not isinstance(explicit, str) or not explicit or "\0" in explicit):
         raise ValueError("--config_file requires a nonempty path without NUL")
     custom = Path("custom_config.yml")
@@ -278,6 +288,12 @@ class SceneSource:
         self.scene_type = scene_type
         self._configuration = (None if configuration is None else
                                json.loads(json.dumps(configuration, allow_nan=False)))
+        self._certified_camera_input = None
+        if self._configuration is not None and self._configuration.get("certified_camera"):
+            # Freeze before authored code can mutate the live configuration.
+            self._certified_camera_input = json.dumps(
+                self._configuration["values"]["camera"], sort_keys=True, separators=(",", ":"),
+            ).encode("ascii")
         self._configuration_native = None
         self._configuration_snapshots = []
         # The render resolution the frame constants follow while the source
@@ -612,6 +628,11 @@ class SceneSource:
 
         remember(live)
         values = self._configuration["values"]
+        if self._certified_camera_input is not None:
+            # Resolve the cwd camera under the source owner's effect recorder
+            # so a custom_config.yml read remains a hashed, rechecked input.
+            engine = vars(native).get("_native", native)
+            _merge_configuration(live["camera"], engine._reference_camera_layer())
         values["camera"]["resolution"] = tuple(values["camera"]["resolution"])
         native._portal_cli_configuration = self._configuration
         _merge_configuration(live, {key: value for key, value in self._configuration["overrides"].items()
@@ -651,8 +672,8 @@ class SceneSource:
         Snapshots do not reread files and remain valid after context exit,
         edits, or deletion. Local-only projects keep their root-relative names.
         Declared external helpers expand the common root instead of collapsing
-        to basenames and overwriting other inputs. These are source-only
-        observations, not a claim to capture assets or arbitrary host effects.
+        to basenames and overwriting other inputs. Certified CLI camera flags
+        contribute a frozen invocation input alongside the executed source.
         """
         if self._source_capture_error is not None:
             raise RuntimeError(self._source_capture_error)
@@ -662,7 +683,11 @@ class SceneSource:
             root = Path(os.path.commonpath((self.root, *self._source_bytes)))
         except ValueError as error:
             raise RuntimeError("scene source capture cannot span filesystem volumes") from error
-        return {
-            path.relative_to(root).as_posix(): source
-            for path, source in sorted(self._source_bytes.items())
-        }
+        sources = {path.relative_to(root).as_posix(): source
+                   for path, source in sorted(self._source_bytes.items())}
+        if self._certified_camera_input is not None:
+            name = "__fmn_cli__/camera.json"
+            if name in sources:
+                raise ValueError("scene sources collide with the CLI camera invocation")
+            sources[name] = self._certified_camera_input
+        return sources

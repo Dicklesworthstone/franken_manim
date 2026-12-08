@@ -19,7 +19,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "python"))
 from fmn_python.camera_lifecycle import install_scene_camera_configuration
-from fmn_python.scene_loading import SceneSource
+from fmn_python.scene_loading import SceneSource, resolve_render_configuration
 
 BOOTSTRAP = ROOT / "python" / "manimlib_bootstrap.py"
 TREE = ast.parse(BOOTSTRAP.read_text())
@@ -139,6 +139,35 @@ class SceneConfigurationProtocolTests(unittest.TestCase):
             self.assertIs(scene.mobjects[0], scene.frame)
             self.assertEqual(self.native.clock_preparations, [(scene, 24)])
             self.assertNotIn("_camera", vars(scene))
+
+    def test_certified_cli_camera_scopes_import_and_initial_clock_and_binds_flags(self):
+        options = {"reproducible": True, "_resolution_explicit": True, "fps": "12",
+                   "transparent": True}
+        config, *_ = resolve_render_configuration(self.native, options, 72, 48, 12)
+        camera = self.native.manim_config["camera"]
+        initial = dict(camera)
+        reads = []
+        self.native._cwd_custom_config = lambda: reads.append("custom_config.yml") or "configured"
+        self.native._resolved_camera = lambda text: dict(initial, background_color="#123456")
+        self.path.write_text(
+            "import manimlib as m\n"
+            "camera = m.manim_config['camera']\n"
+            "at_import = (camera['resolution'], camera['fps'], camera['background_opacity'], "
+            "camera['background_color'])\nclass Lesson(m.Scene): pass\n")
+        with SceneSource(self.path, self.native.Scene, configuration=config) as loaded:
+            self.assertEqual(loaded.module.at_import, ((72, 48), 12, 0., "#123456"))
+            scene = loaded.scenes["Lesson"]()
+            self.assertEqual(self.native.clock_preparations, [(scene, 12)])
+            self.assertEqual(scene.camera_config, dict(initial, resolution=(72, 48), fps=12,
+                                                       background_color="#123456", background_opacity=0.))
+            self.assertEqual(self.native._portal_configuration_section("scene"), {})
+            self.assertEqual(self.native._portal_configuration_section("file_writer"), {})
+            self.native.manim_config["camera"]["fps"] = 20
+            self.assertEqual(loaded.sources["__fmn_cli__/camera.json"],
+                             b'{"background_opacity":0.0,"fps":12,"resolution":[72,48]}')
+        self.assertEqual(reads, ["custom_config.yml"])
+        self.assertIs(self.native.manim_config["camera"], camera)
+        self.assertEqual(camera, initial)
 
     def test_scope_installed_on_a_distinct_package_reaches_the_native_reader(self):
         # In the installed wheel the manimlib package is not the native module

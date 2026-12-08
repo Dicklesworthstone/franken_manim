@@ -21840,11 +21840,14 @@ def _portal_configuration_section(name):
     # flag only here (the native module) dropped every --config_file scene:
     # value, such as default_wait_time (fm-upbk).
     holders = (_FMN_ROOT, _sys.modules.get("manimlib"))
-    if all(holder is None or vars(holder).get("_portal_cli_configuration") is None
-           for holder in holders):
-        return {}
-    # The scoped live mapping also observes authored import-time edits.
-    return dict(_FMN_ROOT.manim_config.get(name, {}))
+    for holder in holders:
+        scope = None if holder is None else vars(holder).get("_portal_cli_configuration")
+        if scope is not None:
+            if scope.get("certified_camera") and name != "camera":
+                return {}
+            # The scoped live mapping also observes authored import-time edits.
+            return dict(_FMN_ROOT.manim_config.get(name, {}))
+    return {}
 
 
 def _reference_camera_layer():
