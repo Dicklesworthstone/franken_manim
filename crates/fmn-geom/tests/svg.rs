@@ -1095,7 +1095,6 @@ fn css_unsupported_constructs_refuse_by_name_instead_of_mispainting() {
             "mask",
         ),
         ("<style>rect { filter:url(#filter) }</style>", "filter"),
-        ("<style>rect { marker-end:url(#marker) }</style>", "marker"),
         (
             "<style title='alternate'>rect { fill:red }</style>",
             "alternate stylesheet",
@@ -1125,6 +1124,461 @@ fn css_unsupported_constructs_refuse_by_name_instead_of_mispainting() {
         matches!(SvgDocument::parse(br##"<svg><defs><linearGradient id="paint"/></defs><style>rect {fill:URL('#paint')}</style><rect width="1" height="1"/></svg>"##),
         Err(SvgError::UnsupportedFeature { feature, .. }) if feature == "gradient")
     );
+}
+
+// Markers are expanded from authored vertices into ordinary resolved paths.
+// A tiny asymmetric triangle makes its origin and orientation independently
+// observable without a renderer or a control-point-count golden.
+fn marker_fixture(definition: &str, content: &str) -> String {
+    format!("<svg width='200' height='200'><defs>{definition}</defs>{content}</svg>")
+}
+
+fn marker_triangle(attributes: &str) -> String {
+    format!(
+        "<marker id='m' markerUnits='userSpaceOnUse' overflow='visible' {attributes}>\
+         <path d='M0 0L2 0L0 1Z'/></marker>"
+    )
+}
+
+#[track_caller]
+fn marker_point(actual: [f64; 3], expected: [f64; 2]) {
+    for axis in 0..2 {
+        assert!(
+            (actual[axis] - expected[axis]).abs() < 1e-9,
+            "{actual:?} differs from {expected:?} on axis {axis}"
+        );
+    }
+    assert_eq!(actual[2], 0.0);
+}
+
+#[test]
+fn markers_follow_authored_cubic_vertices_and_endpoint_derivatives() {
+    let source = marker_fixture(
+        &marker_triangle("orient='auto'"),
+        "<path fill='none' d='M10 20C10 30 20 30 20 20L30 20'\
+         marker-start='url(#m)' marker-mid='url(#m)' marker-end='url(#m)'/>",
+    );
+    for tolerance in [0.1, 0.0001] {
+        let document =
+            SvgDocument::parse_with_tolerance(source.as_bytes(), &SvgLimits::default(), tolerance)
+                .unwrap();
+        assert!(document.shapes[0].path.num_curves() > 2);
+        assert_eq!(document.shapes.len(), 4, "subdivision must not add markers");
+        let marks = &document.shapes[1..];
+        marker_point(marks[0].path.points()[0], [10.0, 20.0]);
+        marker_point(marks[0].path.points()[2], [10.0, 22.0]);
+        marker_point(marks[1].path.points()[0], [20.0, 20.0]);
+        marker_point(
+            marks[1].path.points()[2],
+            [
+                20.0 + std::f64::consts::SQRT_2,
+                20.0 - std::f64::consts::SQRT_2,
+            ],
+        );
+        marker_point(marks[2].path.points()[0], [30.0, 20.0]);
+        marker_point(marks[2].path.points()[2], [32.0, 20.0]);
+    }
+}
+
+#[test]
+fn markers_use_whole_path_endpoints_and_keep_move_and_close_vertices() {
+    let definitions = [("start", "red"), ("middle", "green"), ("end", "blue")]
+        .map(|(id, color)| {
+            format!(
+                "<marker id='{id}' markerUnits='userSpaceOnUse' overflow='visible'>\
+             <path fill='{color}' d='M0 0L1 0L0 1Z'/></marker>"
+            )
+        })
+        .join("");
+    let source = marker_fixture(
+        &definitions,
+        "<path fill='none' d='M0 0L5 0L5 5Z M10 0L15 0'\
+         marker-start='url(#start)' marker-mid='url(#middle)' marker-end='url(#end)'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 7);
+    let mut middle_origins = Vec::new();
+    for shape in &document.shapes[1..] {
+        match shape.style.fill {
+            Some(Paint::Color(color)) if color == Srgb::from_rgb8(255, 0, 0) => {
+                marker_point(shape.path.points()[0], [0.0, 0.0]);
+            }
+            Some(Paint::Color(color)) if color == Srgb::from_rgb8(0, 0, 255) => {
+                marker_point(shape.path.points()[0], [15.0, 0.0]);
+            }
+            Some(Paint::Color(color)) if color == Srgb::from_rgb8(0, 128, 0) => {
+                middle_origins.push(shape.path.points()[0]);
+            }
+            other => fail(format!("unexpected marker paint: {other:?}")),
+        }
+    }
+    middle_origins.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    assert_eq!(
+        middle_origins,
+        [
+            [0.0, 0.0, 0.0],
+            [5.0, 0.0, 0.0],
+            [5.0, 5.0, 0.0],
+            [10.0, 0.0, 0.0]
+        ]
+    );
+}
+
+#[test]
+fn marker_orientation_handles_lines_polylines_and_start_reversal() {
+    for host in [
+        "<line x1='10' y1='20' x2='30' y2='20'",
+        "<polyline points='10,20 30,20'",
+    ] {
+        let source = marker_fixture(
+            &marker_triangle("orient='auto-start-reverse'"),
+            &format!("{host} marker-start='url(#m)' marker-end='url(#m)'/>"),
+        );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        assert_eq!(document.shapes.len(), 3);
+        marker_point(document.shapes[1].path.points()[2], [8.0, 20.0]);
+        marker_point(document.shapes[2].path.points()[2], [32.0, 20.0]);
+    }
+    for angle in ["90", "90deg", "100grad", "0.25turn"] {
+        let source = marker_fixture(
+            &marker_triangle(&format!("orient='{angle}'")),
+            "<line x2='10' marker-end='url(#m)'/>",
+        );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        marker_point(document.shapes[1].path.points()[2], [10.0, 2.0]);
+    }
+}
+
+#[test]
+fn marker_units_are_applied_before_the_complete_host_affine() {
+    for (units, expected) in [
+        ("", [33.0, 7.0]),
+        ("markerUnits='userSpaceOnUse'", [29.0, 7.0]),
+    ] {
+        let source = marker_fixture(
+            &format!(
+                "<marker id='m' {units} overflow='visible' orient='auto'>\
+                 <path d='M0 0L2 0L0 1Z'/></marker>"
+            ),
+            "<path d='M0 0L10 0' stroke-width='2' transform='matrix(2 0 1 3 5 7)'\
+             marker-end='url(#m)'/>",
+        );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        marker_point(document.shapes[1].path.points()[0], [25.0, 7.0]);
+        marker_point(document.shapes[1].path.points()[2], expected);
+        let y = if units.is_empty() { 13.0 } else { 10.0 };
+        let x = if units.is_empty() { 27.0 } else { 26.0 };
+        marker_point(document.shapes[1].path.points()[4], [x, y]);
+    }
+}
+
+#[test]
+fn marker_viewbox_alignment_and_reference_point_define_the_same_anchor() {
+    for (aspect, delta) in [("xMidYMid meet", 2.0), ("none", 4.0)] {
+        let source = marker_fixture(
+            &format!(
+                "<marker id='m' markerUnits='userSpaceOnUse' markerWidth='8' markerHeight='4'\
+                 viewBox='0 0 4 4' preserveAspectRatio='{aspect}' refX='2' refY='2'>\
+                 <path d='M2 2L4 2L2 4Z'/></marker>"
+            ),
+            "<line x1='10' y1='20' x2='30' y2='20' marker-end='url(#m)'/>",
+        );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        marker_point(document.shapes[1].path.points()[0], [30.0, 20.0]);
+        marker_point(document.shapes[1].path.points()[2], [30.0 + delta, 20.0]);
+        marker_point(document.shapes[1].path.points()[4], [30.0, 22.0]);
+    }
+}
+
+#[test]
+fn marker_shorthand_cascades_with_longhands_importance_and_inheritance() {
+    let source = marker_fixture(
+        &marker_triangle(""),
+        "<g marker='url(#m)'><polyline class='trace' points='0,0 10,0 10,10'\
+         marker-start='none' style='marker-end:none'/></g>\
+         <style>.trace { marker-start:inherit; marker-end:url(#m) !important }\
+         .trace { marker-mid:initial }</style>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 3);
+    marker_point(document.shapes[1].path.points()[0], [0.0, 0.0]);
+    marker_point(document.shapes[2].path.points()[0], [10.0, 10.0]);
+    let source = marker_fixture(
+        &marker_triangle(""),
+        "<polyline points='0,0 10,0 10,10'\
+         style='marker-start:url(#m); marker:none; marker-end:url(#m)'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(
+        document.shapes.len(),
+        2,
+        "later shorthand resets earlier longhands"
+    );
+    marker_point(document.shapes[1].path.points()[0], [10.0, 10.0]);
+}
+
+#[test]
+fn marker_styles_inherit_from_definitions_and_context_paints_keep_intrinsic_alpha() {
+    let source = r##"<svg><defs fill="green" opacity=".2">
+      <marker id="plain" markerUnits="userSpaceOnUse" overflow="visible" opacity=".5">
+        <path d="M0 0L2 0L0 1Z"/>
+      </marker>
+      <marker id="context" markerUnits="userSpaceOnUse" overflow="visible" opacity=".5">
+        <path fill="context-fill" d="M0 0L2 0L0 1Z"/>
+        <path fill="context-stroke" d="M0 2L2 2L0 3Z"/>
+      </marker>
+      <style>defs marker path { stroke:none }</style>
+    </defs><g fill="rgba(255,0,0,.5)" stroke="rgba(0,0,255,.25)"
+              fill-opacity=".4" stroke-opacity=".6" opacity=".5">
+      <path d="M10 20L30 20" marker-start="url(#plain)" marker-end="url(#context)"/>
+    </g></svg>"##;
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 4);
+    let colors = [
+        Srgb::from_rgb8(0, 128, 0),
+        Srgb::from_rgb8(255, 0, 0),
+        Srgb::from_rgb8(0, 0, 255),
+    ];
+    for (index, (color, alpha)) in colors.into_iter().zip([1.0, 0.5, 0.25]).enumerate() {
+        let style = &document.shapes[index + 1].style;
+        assert_eq!(style.fill, Some(Paint::Color(color)));
+        assert_eq!(style.fill_opacity, alpha);
+        assert_eq!(
+            style.opacity, 0.25,
+            "definition ancestor opacity is not inherited"
+        );
+        assert!(style.stroke.is_none());
+    }
+}
+
+#[test]
+fn marker_expansions_follow_use_instances_and_keep_independent_context_colors() {
+    let source = marker_fixture(
+        "<marker id='m' markerUnits='userSpaceOnUse' overflow='visible'>\
+         <path fill='context-stroke' d='M0 0L2 0L0 1Z'/></marker>\
+         <path id='edge' d='M0 0L10 0' marker-end='url(#m)'/>",
+        "<use href='#edge' stroke='red' x='10' y='20'/>\
+         <use href='#edge' stroke='blue' x='40' y='50'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 4);
+    marker_point(document.shapes[1].path.points()[0], [20.0, 20.0]);
+    marker_point(document.shapes[3].path.points()[0], [50.0, 50.0]);
+    assert_eq!(
+        document.shapes[1].style.fill,
+        Some(Paint::Color(Srgb::from_rgb8(255, 0, 0)))
+    );
+    assert_eq!(
+        document.shapes[3].style.fill,
+        Some(Paint::Color(Srgb::from_rgb8(0, 0, 255)))
+    );
+}
+
+#[test]
+fn markers_share_reference_command_and_output_budgets() {
+    let source = marker_fixture(
+        &marker_triangle(""),
+        "<line x2='10' marker-start='url(#m)' marker-end='url(#m)'/>",
+    );
+    assert!(matches!(
+        SvgDocument::parse_with_limits(
+            source.as_bytes(),
+            &SvgLimits {
+                max_use_expansions: 1,
+                ..Default::default()
+            }
+        ),
+        Err(SvgError::TooManyUseExpansions { .. })
+    ));
+    assert!(matches!(
+        SvgDocument::parse_with_limits(
+            source.as_bytes(),
+            &SvgLimits {
+                max_output_points: 9,
+                ..Default::default()
+            }
+        ),
+        Err(SvgError::TooManyPoints { .. })
+    ));
+    assert!(matches!(
+        SvgDocument::parse_with_limits(
+            source.as_bytes(),
+            &SvgLimits {
+                max_path_commands: 3,
+                ..Default::default()
+            }
+        ),
+        Err(SvgError::TooManyCommands { .. })
+    ));
+    assert!(SvgDocument::parse(source.as_bytes()).is_ok());
+}
+
+#[test]
+fn marker_reference_failures_remain_typed_and_cycles_are_bounded() {
+    let missing = b"<svg><line x2='10' marker-end='url(#missing)'/></svg>";
+    assert!(matches!(
+        SvgDocument::parse(missing),
+        Err(SvgError::MissingReference { .. })
+    ));
+    for reference in [
+        "url(https://example.invalid/marker.svg#m)",
+        "url(file:///marker.svg#m)",
+    ] {
+        let source = format!("<svg><line x2='10' marker-end='{reference}'/></svg>");
+        assert!(matches!(
+            SvgDocument::parse(source.as_bytes()),
+            Err(SvgError::ExternalRef { .. })
+        ));
+    }
+    let wrong_kind = marker_fixture(
+        "<path id='m' d='M0 0L2 0L0 1Z'/>",
+        "<line x2='10' marker-end='url(#m)'/>",
+    );
+    assert!(SvgDocument::parse(wrong_kind.as_bytes()).is_err());
+    let cycle = marker_fixture(
+        "<marker id='m' overflow='visible'><path d='M0 0L2 0' marker-end='url(#m)'/></marker>",
+        "<line x2='10' marker-end='url(#m)'/>",
+    );
+    assert!(matches!(
+        SvgDocument::parse(cycle.as_bytes()),
+        Err(SvgError::Cycle { .. })
+    ));
+    let use_cycle = marker_fixture(
+        "<marker id='m' overflow='visible'><use href='#edge'/></marker>\
+         <path id='edge' d='M0 0L2 0' marker-end='url(#m)'/>",
+        "<use href='#edge'/>",
+    );
+    assert!(matches!(
+        SvgDocument::parse(use_cycle.as_bytes()),
+        Err(SvgError::Cycle { .. })
+    ));
+}
+
+#[test]
+fn marker_default_viewport_refuses_required_clipping_but_visible_overflow_is_explicit() {
+    for (overflow, allowed) in [
+        ("", false),
+        ("overflow='hidden'", false),
+        ("overflow='visible'", true),
+    ] {
+        let source = marker_fixture(
+            &format!(
+                "<marker id='m' markerUnits='userSpaceOnUse' {overflow}><path d='M-1 0L4 0L0 1Z'/></marker>"
+            ),
+            "<line x2='10' marker-end='url(#m)'/>",
+        );
+        let result = SvgDocument::parse(source.as_bytes());
+        if allowed {
+            assert_eq!(result.unwrap().shapes.len(), 2);
+        } else {
+            assert!(
+                matches!(result, Err(SvgError::UnsupportedFeature { feature, .. }) if feature == "marker overflow clipping")
+            );
+        }
+    }
+    let contained = marker_fixture(
+        "<marker id='m'><path d='M0 0L2 0L0 1Z'/></marker>",
+        "<line x2='10' marker-end='url(#m)'/>",
+    );
+    assert_eq!(
+        SvgDocument::parse(contained.as_bytes())
+            .unwrap()
+            .shapes
+            .len(),
+        2
+    );
+}
+
+#[test]
+fn zero_size_markers_and_zero_stroke_units_do_not_emit_degenerate_geometry() {
+    for (marker_size, host_style) in [
+        ("markerWidth='0'", ""),
+        ("markerHeight='0'", ""),
+        ("", "stroke-width='0'"),
+    ] {
+        let source = marker_fixture(
+            &format!("<marker id='m' {marker_size}><path d='M0 0L2 0L0 1Z'/></marker>"),
+            &format!("<line x2='10' {host_style} marker-end='url(#m)'/>"),
+        );
+        assert_eq!(
+            SvgDocument::parse(source.as_bytes()).unwrap().shapes.len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn marker_fanout_charges_inherited_style_payload_before_large_repeated_clones() {
+    let dash = std::iter::repeat_n("1", 256).collect::<Vec<_>>().join(" ");
+    let definition = format!(
+        "<marker id='m' markerUnits='userSpaceOnUse' overflow='visible'\
+         stroke-dasharray='{dash}'><path d='M0 0L2 0L0 1Z'/></marker>"
+    );
+    let limits = SvgLimits {
+        max_css_match_work: 25_000,
+        max_output_points: 128,
+        max_path_commands: 64,
+        max_use_expansions: 16,
+        ..Default::default()
+    };
+    let single = marker_fixture(&definition, "<line x2='10' marker-end='url(#m)'/>");
+    assert_eq!(
+        SvgDocument::parse_with_limits(single.as_bytes(), &limits)
+            .unwrap()
+            .shapes
+            .len(),
+        2,
+        "one ordinary instance fits the declared budget"
+    );
+    let fanout = marker_fixture(
+        &definition,
+        "<polyline points='0,0 10,0 20,0 30,0 40,0' marker='url(#m)'/>",
+    );
+    assert!(matches!(
+        SvgDocument::parse_with_limits(fanout.as_bytes(), &limits),
+        Err(SvgError::TooMuchCssWork { limit: 25_000 })
+    ));
+    assert_eq!(
+        SvgDocument::parse(fanout.as_bytes()).unwrap().shapes.len(),
+        6,
+        "the refusal is bounded repeated style work, not unsupported geometry"
+    );
+}
+
+#[test]
+fn marker_strokes_keep_finite_inverse_scales_when_the_naive_determinant_overflows() {
+    // The large-output case declares its rounding tolerance explicitly. Both
+    // source triangles have distinct ordinary-or-large anchors, independently
+    // of the path builder's separate tiny-anchor equality policy.
+    for (units, size, stroke, tolerance, output_scale) in [
+        ("1e155", "1", "1e-155", 1e145, 1e155),
+        ("1e-200", "1e200", "1e200", 0.1, 1.0),
+    ] {
+        let source = marker_fixture(
+            &format!(
+                "<marker id='m' overflow='visible'><path fill='none' stroke='red'\
+                 stroke-width='{stroke}' d='M0 0L{size} 0L0 {size}Z'/></marker>"
+            ),
+            &format!("<line x2='10' stroke-width='{units}' marker-end='url(#m)'/>"),
+        );
+        let document =
+            SvgDocument::parse_with_tolerance(source.as_bytes(), &SvgLimits::default(), tolerance)
+                .unwrap();
+        let shape = &document.shapes[1];
+        marker_point(shape.path.points()[0], [10.0, 0.0]);
+        for (index, expected) in [(2, [1.0, 0.0]), (4, [0.0, 1.0])] {
+            let point = shape.path.points()[index];
+            marker_point(
+                [
+                    (point[0] - 10.0) / output_scale,
+                    point[1] / output_scale,
+                    point[2],
+                ],
+                expected,
+            );
+        }
+        assert!((shape.style.stroke_width - 1.0).abs() < 1e-12);
+    }
 }
 
 #[test]

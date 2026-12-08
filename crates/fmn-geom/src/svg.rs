@@ -41,7 +41,8 @@
 //! | `linearGradient`/`radialGradient`/`meshgradient`, and `fill`/`stroke` `url(#…)` resolving to one | **rejected** — `"gradient"` |
 //! | `pattern`/`hatch`, and `url(#…)` resolving to one  | **rejected** — `"pattern"` |
 //! | `filter` attributes and filter primitives          | **rejected** — `"filter"` |
-//! | `marker*` attributes and `marker` elements         | **rejected** — `"marker"` |
+//! | `marker-start`/`mid`/`end`, `marker` shorthand and definitions | accepted; authored vertices, automatic/explicit orientation, units, reference points, viewBox and context paints; bounded expansion |
+//! | Marker viewport overflow | `visible` accepted; default `hidden` accepted when the painted control hull fits, otherwise named `"marker overflow clipping"` refusal |
 //! | CSS sibling combinators, attribute/pseudo selectors, escapes, at-rules, conditional media, external stylesheets | **rejected** — [`SvgError::UnsupportedFeature`] naming the CSS feature |
 //! | `text`/`tspan`/`textPath`, `image`, `foreignObject`, `script`, `animate*`/`set`/`mpath`, `switch`, `view`, fonts, audio/video, and any other element | **rejected** — [`SvgError::UnsupportedFeature`] naming the element |
 //! | `title`, `desc`, `metadata`                        | ignored (non-rendering metadata) |
@@ -53,7 +54,7 @@
 //! CSS identifiers use unescaped ASCII names. Sheets are collected in document
 //! order before rendering, including sheets in `defs` or after a shape. Unknown
 //! sheet properties are refused; unrelated unknown inline properties retain
-//! their documented ignored behavior, but inline clipping/filter/marker/mask
+//! their documented ignored behavior, but inline clipping/filter/mask
 //! properties are refused just like their presentation attributes. Text outside
 //! `style` is ignored. Text layout, raster images, scripting, animation, and paint
 //! servers remain outside the subset. The cubic→quadratic tolerance
@@ -70,7 +71,7 @@
 //! allocation ([`SvgLimits`]); DOCTYPE is refused by name, so there are no
 //! custom entities and no entity-expansion attacks; every coordinate is
 //! validated finite ([`SvgError::NonFinite`]); nesting depth, element count,
-//! path-command count, and `use` expansion are all bounded; and the only
+//! path-command count, and shared `use`/marker expansion are all bounded; and the only
 //! references are same-document `#fragment`s. Every failure is a typed
 //! [`SvgError`] — this module never panics on any byte stream.
 
@@ -80,6 +81,13 @@ use fmn_core::color::Srgb;
 use fmn_core::types::Vec3;
 
 use crate::{FillRule, GeomError, QuadPath, cubic, repair_projected_path_handles, scalar};
+
+#[path = "svg/marker_path.rs"]
+mod marker_path;
+#[path = "svg/markers.rs"]
+mod markers;
+
+use marker_path::{MarkerPosition, MarkerSite, marker_sites_for_polyline};
 
 /// The cubic→quadratic conversion tolerance for SVG ingress, in resulting
 /// viewport user units: the G0-2 tolerance applied to SVG's px-scaled space.
@@ -166,7 +174,7 @@ pub enum SvgError {
         /// The configured budget.
         limit: usize,
     },
-    /// The `use`-expansion count exceeded the budget.
+    /// The shared `use`/marker expansion count exceeded the budget.
     TooManyUseExpansions {
         /// The configured budget.
         limit: usize,
@@ -197,12 +205,12 @@ pub enum SvgError {
         /// `"filter"`, `"marker"`, or an element name.
         feature: String,
     },
-    /// A `use` reference cycle (`#a` → … → `#a`).
+    /// A `use` or marker reference cycle (`#a` → … → `#a`).
     Cycle {
         /// The id that closed the cycle.
         id: String,
     },
-    /// A `use` or paint-server reference to an id that does not exist.
+    /// A `use`, marker or paint-server reference to an id that does not exist.
     MissingReference {
         /// 1-based line number.
         line: usize,
@@ -317,15 +325,16 @@ pub struct SvgLimits {
     /// Maximum input size. Default 1 MiB — generous for any real icon or
     /// figure, far too small for a decompression-style bomb.
     pub max_bytes: usize,
-    /// Maximum element nesting depth (root is depth 1). Default 32.
+    /// Maximum element nesting depth (root is depth 1) and reference-chain
+    /// depth. Default 32.
     pub max_depth: usize,
     /// Maximum path-data commands across the whole document (implicit
     /// repetitions count). Default `1 << 20`.
     pub max_path_commands: usize,
     /// Maximum derived path points across all shapes, including subdivision
-    /// and `use` instances. Default `1 << 20`.
+    /// and `use`/marker instances. Default `1 << 20`.
     pub max_output_points: usize,
-    /// Maximum `use`-element expansions across the whole document.
+    /// Maximum combined `use` and marker expansions across the whole document.
     /// Default 1024.
     pub max_use_expansions: usize,
     /// Maximum element count. Default `1 << 16`.
@@ -333,7 +342,7 @@ pub struct SvgLimits {
     /// Maximum compound selectors across all embedded CSS rule lists. Default 4096.
     pub max_css_rules: usize,
     /// Maximum CSS matching/declaration work, charged conservatively for
-    /// compared bytes and visited declarations, including `use` expansions.
+    /// compared bytes and visited declarations, including `use`/marker expansions.
     /// Default `1 << 24`.
     pub max_css_match_work: usize,
 }
@@ -695,6 +704,33 @@ impl Affine {
 
     fn determinant(self) -> f64 {
         self.a * self.d - self.b * self.c
+    }
+
+    /// Preserve ordinary emission bits, but do not mistake an overflowing or
+    /// underflowing determinant for a unit stroke scale. Normalizing each column
+    /// separately also handles very different horizontal and vertical scales.
+    fn stroke_scale(self, line: usize) -> Result<f64, SvgError> {
+        let determinant = self.determinant();
+        let scale = if determinant.is_finite() && determinant != 0.0 {
+            determinant.abs().sqrt()
+        } else {
+            let x = self.a.abs().max(self.b.abs());
+            let y = self.c.abs().max(self.d.abs());
+            if x == 0.0 || y == 0.0 {
+                0.0
+            } else {
+                let normalized = (self.a / x) * (self.d / y) - (self.b / x) * (self.c / y);
+                x.sqrt() * y.sqrt() * normalized.abs().sqrt()
+            }
+        };
+        if !scale.is_finite() {
+            return Err(SvgError::NonFinite {
+                line,
+                context: "transformed stroke scale",
+            });
+        }
+        // Retain the document processor's existing collapsed-map policy.
+        Ok(if scale > 0.0 { scale } else { 1.0 })
     }
 
     fn is_finite(self) -> bool {
@@ -1609,6 +1645,9 @@ enum PaintInput {
     Url(String),
     /// `currentColor` — resolved from the cascaded `color` at emission.
     CurrentColor,
+    /// The corresponding paint of the shape that instantiated this marker.
+    ContextFill,
+    ContextStroke,
 }
 
 /// The cascading style state. Fields not set on an element inherit from its
@@ -1633,6 +1672,8 @@ struct Style {
     color_alpha: f64,
     display_none: bool,
     visibility_hidden: bool,
+    markers: [Option<String>; 3],
+    overflow_hidden: bool,
 }
 
 const BLACK: Srgb = Srgb {
@@ -1662,6 +1703,8 @@ impl Default for Style {
             color_alpha: 1.0,
             display_none: false,
             visibility_hidden: false,
+            markers: [None, None, None],
+            overflow_hidden: false,
         }
     }
 }
@@ -1782,6 +1825,11 @@ const PRESENTATION_PROPERTIES: &[&str] = &[
     "color",
     "display",
     "visibility",
+    "marker",
+    "marker-start",
+    "marker-mid",
+    "marker-end",
+    "overflow",
 ];
 
 // ------------------------------------------------------------- embedded CSS
@@ -1841,6 +1889,16 @@ struct CssWinner<'a> {
 }
 
 fn offer_css<'a>(winners: &mut [Option<CssWinner<'a>>], property: usize, candidate: CssWinner<'a>) {
+    // Expand the shorthand when offering declarations, not after the cascade:
+    // source order and !important must compete independently for each longhand.
+    if PRESENTATION_PROPERTIES[property] == "marker" {
+        for (index, name) in PRESENTATION_PROPERTIES.iter().enumerate() {
+            if matches!(*name, "marker-start" | "marker-mid" | "marker-end") {
+                offer_css(winners, index, candidate);
+            }
+        }
+        return;
+    }
     if winners[property].is_none_or(|current| candidate.priority >= current.priority) {
         winners[property] = Some(candidate);
     }
@@ -2162,7 +2220,6 @@ fn css_declarations(
         else {
             let refused = match name.as_str() {
                 "clip-path" | "mask" | "filter" => Some(name.as_str()),
-                "marker" | "marker-start" | "marker-mid" | "marker-end" => Some("marker"),
                 _ => None,
             };
             if let Some(feature) = refused {
@@ -2262,6 +2319,23 @@ impl StyleSheet {
 }
 
 impl Style {
+    /// Inherited owned values spend the same budget as authored declarations:
+    /// short use/marker fan-outs must not duplicate large dash or URL payloads.
+    fn payload_work(&self) -> usize {
+        let paint_bytes = |paint: &PaintInput| match paint {
+            PaintInput::Url(id) => id.len(),
+            _ => 0,
+        };
+        self.markers.iter().flatten().fold(
+            self.dash
+                .len()
+                .saturating_mul(std::mem::size_of::<Length>())
+                .saturating_add(paint_bytes(&self.fill))
+                .saturating_add(paint_bytes(&self.stroke)),
+            |work, id| work.saturating_add(id.len()),
+        )
+    }
+
     /// Resolve each property once, then apply its winning value to the inherited
     /// computed style. Applying every candidate in sequence would incorrectly
     /// multiply overridden opacities and make `display:none` irreversible.
@@ -2343,19 +2417,25 @@ impl Style {
         let parent_opacity = self.opacity;
         let parent_local_opacity = self.local_opacity;
         let parent_display_none = self.display_none;
+        let parent_overflow_hidden = self.overflow_hidden;
         // Opacity and display do not inherit. Ancestor display:none is handled
         // by subtree elision; ancestor opacity is folded after local resolution.
         self.local_opacity = 1.0;
         self.display_none = false;
+        // SVG's user-agent default clips marker viewports. Other elements keep
+        // the existing document processor's explicit viewport-overflow policy.
+        self.overflow_hidden = local_name(&el.name) == "marker";
         for (name, winner) in PRESENTATION_PROPERTIES.iter().zip(winners) {
             let Some(winner) = winner else { continue };
             let value = winner.value.trim();
-            let inherited = !matches!(*name, "opacity" | "display");
+            let inherited = !matches!(*name, "opacity" | "display" | "overflow");
             if value.eq_ignore_ascii_case("inherit") {
                 if *name == "opacity" {
                     self.local_opacity = parent_local_opacity;
                 } else if *name == "display" {
                     self.display_none = parent_display_none;
+                } else if *name == "overflow" {
+                    self.overflow_hidden = parent_overflow_hidden;
                 }
             } else if value.eq_ignore_ascii_case("initial")
                 || (value.eq_ignore_ascii_case("unset") && !inherited)
@@ -2396,6 +2476,10 @@ impl Style {
             }
             "display" => self.display_none = initial.display_none,
             "visibility" => self.visibility_hidden = initial.visibility_hidden,
+            "marker-start" => self.markers[0] = None,
+            "marker-mid" => self.markers[1] = None,
+            "marker-end" => self.markers[2] = None,
+            "overflow" => self.overflow_hidden = false,
             _ => {}
         }
     }
@@ -2519,6 +2603,21 @@ impl Style {
                 "visible" => self.visibility_hidden = false,
                 _ => {}
             },
+            "marker-start" | "marker-mid" | "marker-end" => {
+                let index = match name {
+                    "marker-start" => 0,
+                    "marker-mid" => 1,
+                    _ => 2,
+                };
+                self.markers[index] = markers::parse_reference(value, line)?;
+            }
+            "overflow" => {
+                self.overflow_hidden = match keyword.as_str() {
+                    "visible" => false,
+                    "hidden" => true,
+                    _ => return Err(unsupported(line, "overflow value (use visible or hidden)")),
+                };
+            }
             _ => {}
         }
         Ok(())
@@ -2537,6 +2636,12 @@ fn parse_paint(text: &str, line: usize) -> Result<Option<(PaintInput, f64)>, Svg
     }
     if t.eq_ignore_ascii_case("currentcolor") {
         return Ok(Some((PaintInput::CurrentColor, 1.0)));
+    }
+    if t.eq_ignore_ascii_case("context-fill") {
+        return Ok(Some((PaintInput::ContextFill, 1.0)));
+    }
+    if t.eq_ignore_ascii_case("context-stroke") {
+        return Ok(Some((PaintInput::ContextStroke, 1.0)));
     }
     if t.eq_ignore_ascii_case("transparent") {
         return Ok(Some((PaintInput::Color(BLACK, 0.0), 0.0)));
@@ -2570,6 +2675,7 @@ fn parse_paint(text: &str, line: usize) -> Result<Option<(PaintInput, f64)>, Svg
 /// A QuadPath under construction with the document's command budget.
 struct PathSink<'a> {
     path: QuadPath,
+    markers: Option<marker_path::MarkerPath>,
     line: usize,
     commands: &'a mut usize,
     limit: usize,
@@ -2588,10 +2694,16 @@ impl PathSink<'_> {
 
     fn move_to(&mut self, x: f64, y: f64) {
         self.path.start_new_path([x, y, 0.0]);
+        if let Some(markers) = &mut self.markers {
+            markers.move_to([x, y]);
+        }
     }
 
     fn line_to(&mut self, x: f64, y: f64) -> Result<(), SvgError> {
         self.path.add_line_to([x, y, 0.0], false).map_err(geom)?;
+        if let Some(markers) = &mut self.markers {
+            markers.line_to([x, y]);
+        }
         Ok(())
     }
 
@@ -2601,6 +2713,9 @@ impl PathSink<'_> {
         self.path
             .add_authored_quadratic_bezier_curve_to([hx, hy, 0.0], [x, y, 0.0])
             .map_err(geom)?;
+        if let Some(markers) = &mut self.markers {
+            markers.quad_to([hx, hy], [x, y]);
+        }
         Ok(())
     }
 
@@ -2613,6 +2728,9 @@ impl PathSink<'_> {
                 self.tolerance,
             )
             .map_err(geom)?;
+        if let Some(markers) = &mut self.markers {
+            markers.cubic_to([h1.0, h1.1], [h2.0, h2.1], [to.0, to.1]);
+        }
         Ok(())
     }
 
@@ -2621,6 +2739,9 @@ impl PathSink<'_> {
             return Err(malformed(self.line, "close command with no open subpath"));
         }
         self.path.close_path(false).map_err(geom)?;
+        if let Some(markers) = &mut self.markers {
+            markers.close();
+        }
         Ok(())
     }
 }
@@ -2890,6 +3011,44 @@ fn arc_to(
         sink.path.append_points(&[handle, end]).map_err(geom)?;
         start = end;
     }
+    if let Some(markers) = &mut sink.markers {
+        // Analytic endpoint tangents belong to the authored ellipse, not its
+        // quadratic approximation. Normalize the tangent before rotation,
+        // preserving a minor-axis tangent even when rx/ry underflows.
+        let map_tangent = |v: (f64, f64)| -> Result<[f64; 2], SvgError> {
+            let travel = if sweep { 1.0 } else { -1.0 };
+            let (mut x, mut y) = (-rx * v.1, ry * v.0);
+            let scale = x.abs().max(y.abs());
+            if scale == 0.0 || !scale.is_finite() {
+                // Products can overflow at huge radii or both underflow at
+                // tiny radii; only then move the common scale into the radii.
+                x = -(rx / radius) * v.1;
+                y = (ry / radius) * v.0;
+            }
+            let scale = x.abs().max(y.abs());
+            if scale == 0.0 || !scale.is_finite() {
+                return Err(SvgError::NonFinite {
+                    line: sink.line,
+                    context: "arc marker tangent",
+                });
+            }
+            let (x, y) = (travel * x / scale, travel * y / scale);
+            let (x, y) = (cos_phi * x - sin_phi * y, sin_phi * x + cos_phi * y);
+            let scale = x.abs().max(y.abs());
+            let (x, y) = (x / scale, y / scale);
+            let length = (x * x + y * y).sqrt();
+            Ok([x / length, y / length])
+        };
+        let end_radius = (
+            -half_chord * direction.0 - sign * center_distance * direction.1,
+            -half_chord * direction.1 + sign * center_distance * direction.0,
+        );
+        markers.segment_to(
+            [to.0, to.1],
+            Some(map_tangent(u)?),
+            Some(map_tangent(end_radius)?),
+        );
+    }
     Ok(())
 }
 
@@ -2902,8 +3061,34 @@ fn parse_path_data(
     tolerance: f64,
     point_limit: usize,
 ) -> Result<QuadPath, SvgError> {
+    parse_path_data_impl(d, line, commands, limit, tolerance, point_limit, false)
+        .map(|(path, _)| path)
+}
+
+/// The same parser with authored vertices retained before curve conversion.
+fn parse_path_data_with_markers(
+    d: &str,
+    line: usize,
+    commands: &mut usize,
+    limit: usize,
+    tolerance: f64,
+    point_limit: usize,
+) -> Result<(QuadPath, Vec<marker_path::MarkerSite>), SvgError> {
+    parse_path_data_impl(d, line, commands, limit, tolerance, point_limit, true)
+}
+
+fn parse_path_data_impl(
+    d: &str,
+    line: usize,
+    commands: &mut usize,
+    limit: usize,
+    tolerance: f64,
+    point_limit: usize,
+    track_markers: bool,
+) -> Result<(QuadPath, Vec<marker_path::MarkerSite>), SvgError> {
     let mut sink = PathSink {
         path: QuadPath::new(),
+        markers: track_markers.then(marker_path::MarkerPath::default),
         line,
         commands,
         limit,
@@ -3053,7 +3238,11 @@ fn parse_path_data(
             cmd = b'l';
         }
     }
-    Ok(sink.path)
+    Ok((
+        sink.path,
+        sink.markers
+            .map_or_else(Vec::new, marker_path::MarkerPath::finish),
+    ))
 }
 
 // ------------------------------------------------------------ basic shapes
@@ -3364,6 +3553,10 @@ struct Interpreter<'a, 'tree> {
     limits: &'a SvgLimits,
     tolerance: f64,
     ids: HashMap<String, &'tree Element>,
+    marker_paths: HashMap<&'tree str, Vec<&'tree Element>>,
+    marker_styles: HashMap<String, Style>,
+    definition_defaults: Style,
+    context_paints: Option<markers::ContextPaints>,
     commands: usize,
     points: usize,
     expansions: usize,
@@ -3379,10 +3572,15 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
     fn new(limits: &'a SvgLimits, root: &'tree Element, tolerance: f64) -> Self {
         let mut ids = HashMap::new();
         collect_ids(root, &mut ids);
+        let marker_paths = markers::collect_paths(root, &ids);
         Self {
             limits,
             tolerance,
             ids,
+            marker_paths,
+            marker_styles: HashMap::new(),
+            definition_defaults: Style::default(),
+            context_paints: None,
             commands: 0,
             points: 0,
             expansions: 0,
@@ -3409,6 +3607,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         }
         self.check_refusals(root)?;
         self.stylesheet.collect(root, self.limits)?;
+        self.definition_defaults = defaults.style.clone();
         let view_box = parse_viewbox(attr(root, "viewBox"), line)?;
         let width = root_dimension(root, "width", view_box.map(|vb| vb[2]), line)?;
         let height = root_dimension(root, "height", view_box.map(|vb| vb[3]), line)?;
@@ -3485,14 +3684,6 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                         feature: "filter".to_owned(),
                     });
                 }
-                "marker" | "marker-start" | "marker-mid" | "marker-end"
-                    if value.trim() != "none" =>
-                {
-                    return Err(SvgError::UnsupportedFeature {
-                        line: el.line,
-                        feature: "marker".to_owned(),
-                    });
-                }
                 _ => {}
             }
         }
@@ -3539,10 +3730,11 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         let line = el.line;
         let name = local_name(el.name.as_str());
         self.check_refusals(el)?;
-        if name == "style" || (name == "symbol" && use_host.is_none()) {
-            // Style sheets are collected before rendering. A symbol draws only at a use site.
+        if matches!(name, "style" | "marker") || (name == "symbol" && use_host.is_none()) {
+            // Definitions do not draw in the ordinary document traversal.
             return Ok(());
         }
+        self.css_work.charge(parent.payload_work())?;
         let mut style = parent.clone();
         style.cascade(
             el,
@@ -3603,21 +3795,35 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             "use" => self.render_use(el, affine, &style, vp)?,
             "path" => {
                 let d = attr(el, "d").ok_or_else(|| malformed(line, "path element without `d`"))?;
-                let path = parse_path_data(
-                    d,
-                    line,
-                    &mut self.commands,
-                    self.limits.max_path_commands,
-                    affine.local_tolerance(self.tolerance, line)?,
-                    self.limits.max_output_points.saturating_sub(self.points),
-                )
-                .map_err(|error| match error {
+                let marked = style.markers.iter().any(Option::is_some);
+                let result = if marked {
+                    parse_path_data_with_markers(
+                        d,
+                        line,
+                        &mut self.commands,
+                        self.limits.max_path_commands,
+                        affine.local_tolerance(self.tolerance, line)?,
+                        self.limits.max_output_points.saturating_sub(self.points),
+                    )
+                } else {
+                    parse_path_data(
+                        d,
+                        line,
+                        &mut self.commands,
+                        self.limits.max_path_commands,
+                        affine.local_tolerance(self.tolerance, line)?,
+                        self.limits.max_output_points.saturating_sub(self.points),
+                    )
+                    .map(|path| (path, Vec::new()))
+                };
+                let (path, sites) = result.map_err(|error| match error {
                     SvgError::TooManyPoints { .. } => SvgError::TooManyPoints {
                         limit: self.limits.max_output_points,
                     },
                     other => other,
                 })?;
                 self.emit(path, SvgShapeKind::Path, affine, &style, vp, line)?;
+                self.render_markers(&sites, affine, &style, vp, line)?;
                 self.render_children(el, affine, &style, vp)?;
             }
             "rect" => {
@@ -3654,6 +3860,10 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                         vp,
                         line,
                     )?;
+                    if style.markers.iter().any(Option::is_some) {
+                        let sites = marker_path::marker_sites_for_rect(x, y, w, h, rx, ry);
+                        self.render_markers(&sites, affine, &style, vp, line)?;
+                    }
                 }
                 self.render_children(el, affine, &style, vp)?;
             }
@@ -3667,6 +3877,10 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                     if r > 0.0 {
                         let path = ellipse_path(cx, cy, r, r)?;
                         self.emit(path, SvgShapeKind::Circle, affine, &style, vp, line)?;
+                        if style.markers.iter().any(Option::is_some) {
+                            let sites = marker_path::marker_sites_for_ellipse(cx, cy, r, r);
+                            self.render_markers(&sites, affine, &style, vp, line)?;
+                        }
                     }
                 }
                 self.render_children(el, affine, &style, vp)?;
@@ -3684,6 +3898,10 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 if rx > 0.0 && ry > 0.0 {
                     let path = ellipse_path(cx, cy, rx, ry)?;
                     self.emit(path, SvgShapeKind::Ellipse, affine, &style, vp, line)?;
+                    if style.markers.iter().any(Option::is_some) {
+                        let sites = marker_path::marker_sites_for_ellipse(cx, cy, rx, ry);
+                        self.render_markers(&sites, affine, &style, vp, line)?;
+                    }
                 }
                 self.render_children(el, affine, &style, vp)?;
             }
@@ -3696,6 +3914,10 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 path.start_new_path([x1, y1, 0.0]);
                 path.add_line_to([x2, y2, 0.0], false).map_err(geom)?;
                 self.emit(path, SvgShapeKind::Line, affine, &style, vp, line)?;
+                if style.markers.iter().any(Option::is_some) {
+                    let sites = marker_sites_for_polyline(&[[x1, y1], [x2, y2]], false);
+                    self.render_markers(&sites, affine, &style, vp, line)?;
+                }
                 self.render_children(el, affine, &style, vp)?;
             }
             "polyline" | "polygon" => {
@@ -3720,6 +3942,11 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                         SvgShapeKind::Polyline
                     };
                     self.emit(path, kind, affine, &style, vp, line)?;
+                    if style.markers.iter().any(Option::is_some) {
+                        let (vertices, _) = numbers.as_chunks::<2>();
+                        let sites = marker_sites_for_polyline(vertices, name == "polygon");
+                        self.render_markers(&sites, affine, &style, vp, line)?;
+                    }
                 }
                 self.render_children(el, affine, &style, vp)?;
             }
@@ -3764,12 +3991,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 line,
                 id: id.to_owned(),
             })?;
-        self.expansions += 1;
-        if self.expansions > self.limits.max_use_expansions {
-            return Err(SvgError::TooManyUseExpansions {
-                limit: self.limits.max_use_expansions,
-            });
-        }
+        self.admit_reference()?;
         let x = opt_length(el, "x", vp, Viewport::x, line)?.unwrap_or(0.0);
         let y = opt_length(el, "y", vp, Viewport::y, line)?.unwrap_or(0.0);
         let placed = affine.then(Affine::translate(x, y));
@@ -3849,24 +4071,14 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         let mut path = path;
         path.set_points(points).map_err(geom)?;
         // Documented flattening: stroke geometry lengths scale by sqrt|det|.
-        let det_sqrt = affine.determinant().abs().sqrt();
-        let scale = if det_sqrt.is_finite() && det_sqrt > 0.0 {
-            det_sqrt
-        } else {
-            1.0
-        };
+        let scale = affine.stroke_scale(line)?;
         let fill = self.resolve_paint(&style.fill, style.color, line)?;
         let stroke = self.resolve_paint(&style.stroke, style.color, line)?;
-        let fill_opacity = match style.fill {
-            PaintInput::Color(_, alpha) => style.fill_opacity * alpha,
-            PaintInput::CurrentColor => style.fill_opacity * style.color_alpha,
-            _ => style.fill_opacity,
-        };
-        let stroke_opacity = match style.stroke {
-            PaintInput::Color(_, alpha) => style.stroke_opacity * alpha,
-            PaintInput::CurrentColor => style.stroke_opacity * style.color_alpha,
-            _ => style.stroke_opacity,
-        };
+        let fill_opacity = style.fill_opacity * self.paint_alpha(&style.fill, style.color_alpha);
+        let stroke_opacity =
+            style.stroke_opacity * self.paint_alpha(&style.stroke, style.color_alpha);
+        self.css_work
+            .charge(style.dash.len().saturating_mul(std::mem::size_of::<f64>()))?;
         self.shapes.push(SvgShape {
             path,
             style: SvgStyle {
@@ -3902,6 +4114,16 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             PaintInput::None => Ok(None),
             PaintInput::Color(c, _) => Ok(Some(Paint::Color(*c))),
             PaintInput::CurrentColor => Ok(Some(Paint::Color(color))),
+            PaintInput::ContextFill | PaintInput::ContextStroke => {
+                let context = self
+                    .context_paints
+                    .ok_or_else(|| unsupported(line, "context paint outside a marker"))?;
+                Ok(if matches!(input, PaintInput::ContextFill) {
+                    context.fill.0
+                } else {
+                    context.stroke.0
+                })
+            }
             PaintInput::Url(id) => {
                 let target = self.ids.get(id).ok_or_else(|| SvgError::MissingReference {
                     line,
@@ -4663,10 +4885,6 @@ mod tests {
             (
                 "<svg><rect width=\"1\" height=\"1\" filter=\"url(#f)\"/></svg>",
                 "filter",
-            ),
-            (
-                "<svg><path d=\"M0 0L1 1\" marker-end=\"url(#m)\"/></svg>",
-                "marker",
             ),
         ];
         for (doc, feature) in cases {

@@ -83,7 +83,7 @@ stylesheet processing instructions are refused. The supported media value is
 unconditional `all` (or an omitted/empty attribute); the supported type is
 `text/css`. At-rules, sibling combinators, attribute selectors,
 pseudo selectors, CSS escapes, variables and unsupported sheet properties have
-named errors. Clipping, masks, filters, markers and paint servers retain their
+named errors. Clipping, masks, filters and paint servers retain their
 named refusals when expressed through CSS as well. Unrelated unknown properties
 in legacy inline `style` attributes keep their earlier documented ignored
 behavior; embedded rules use the stricter property admission.
@@ -108,8 +108,8 @@ crosses a closed contour's seam is joined rather than acquiring two extra caps.
 The all-zero list is solid. Zero-length *painted* dash entries currently produce a
 named refusal because native dot-cap support is not yet connected to this importer.
 
-There is still one top-level native child per pointful authored SVG shape, in
-original order. Ordinary nonzero, solid shapes retain their original flat path.
+Each pointful authored SVG shape becomes a top-level native child, followed by
+its expanded marker shapes in paint order. Ordinary nonzero, solid shapes retain their original flat path.
 An even-odd or dashed shape instead contains a fill layer followed by stroke
 layers. Empty or initially hidden roles remain present so later styling cannot
 silently restore a solid path or double-wound fill.
@@ -122,6 +122,75 @@ alphas; use `fade` for relative fading that leaves originally unpainted channels
 unpainted. As with other native
 mobjects, explicit low-level record edits can alter the underlying geometry and
 paint data; role metadata is not a restriction on writable record views.
+
+## Arrowheads and other markers
+
+Imported diagrams can retain their SVG arrowheads and vertex decorations:
+
+```python
+source = '''<svg width="12" height="8">
+  <defs>
+    <marker id="arrow" markerUnits="userSpaceOnUse"
+            markerWidth="2" markerHeight="2" refX="0" refY="0"
+            orient="auto-start-reverse" overflow="visible">
+      <path fill="context-stroke" d="M0 0L-1 -.5L-1 .5Z"/>
+    </marker>
+  </defs>
+  <path fill="none" stroke="#4263eb" stroke-width=".1"
+        marker-start="url(#arrow)" marker-end="url(#arrow)"
+        d="M2 6C2 2 8 2 10 6"/>
+</svg>'''
+diagram = SVGMobject(svg_string=source, width=8, stroke_width=None)
+```
+
+Paths and basic shapes accept `marker-start`, `marker-mid`,
+`marker-end` and the `marker` shorthand through presentation attributes, inline
+styles and embedded CSS. The usual inheritance, specificity, source order and
+`!important` rules apply. References must identify a same-document `marker`.
+Unused marker definitions do not produce visible geometry.
+
+Markers attach to authored path vertices. Cubic and elliptical-arc subdivision
+does not create extra decorations. Start and end refer to the first and last
+vertex of the complete path; intermediate vertices include subpath boundaries
+and closed-contour endpoints. `orient="auto"` follows endpoint tangents and
+bisects incoming and outgoing directions at intermediate vertices.
+`auto-start-reverse` reverses only the start marker, allowing one arrowhead
+definition to serve both ends. Fixed SVG angles are also accepted.
+Basic shapes use their SVG equivalent-path vertices, including the four
+quarter-ellipse vertices of a circle or ellipse. Zero-length segments search
+for a usable direction within their current subpath, following the SVG 1.1
+degenerate-direction rule; they do not borrow a direction from an unrelated
+subpath. Exactly opposite incoming and outgoing tangents retain the incoming
+direction.
+
+`markerUnits="strokeWidth"` is the default; `userSpaceOnUse` gives dimensions
+in the host path's coordinate system. Both follow the complete host transform.
+Marker width and height default to 3. A marker's `viewBox`,
+`preserveAspectRatio`, `refX` and `refY` determine its local mapping and anchor.
+A zero-size marker paints nothing.
+
+Ordinary paint properties inherit from the marker's original definition
+ancestors. The host path's color does not replace that inheritance.
+`context-fill` and `context-stroke` explicitly select the host's fill or stroke
+paint, including intrinsic color alpha; the host's separate `fill-opacity` and
+`stroke-opacity` do not become marker opacity. Host element opacity multiplies
+the marker's local opacity under the processor's existing flattened group model.
+As with other imported geometry, constructor style overrides apply after SVG
+paint resolution.
+
+Expanded markers become ordinary editable native shapes. They participate in
+family transforms, animations, copying and native output with no retained SVG
+renderer. They consume the document's existing reference-expansion, command,
+point and CSS-work budgets. Reference cycles, missing targets, wrong target
+kinds, external references and invalid geometry fail before a document is
+published.
+
+Marker overflow is explicit. The default `overflow="hidden"` is accepted when
+the complete painted geometry can be conservatively shown to stay inside the
+marker viewport. Geometry that would require clipping is refused as
+`marker overflow clipping`. Use `overflow="visible"` when the decoration is
+intended to extend outside its viewport. This does not add general SVG clipping,
+masking, filters or gradient paint servers.
 
 ## Ownership and input boundaries
 
