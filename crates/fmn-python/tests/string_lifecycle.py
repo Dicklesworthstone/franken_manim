@@ -605,6 +605,57 @@ class ModernTexFamilies(unittest.TestCase):
                     self.assertNotIn(marker, obj.select_parts('ab').get_family())
                     self.assertIs(obj.select_part('cd')[0], obj[4])
 
+    def test_edited_tex_replays_authored_paint_before_new_source_map(self):
+        for cls in (m.Tex, m.TexText):
+            with self.subTest(cls=cls):
+                class Styled(cls):
+                    def init_colors(self):
+                        super().init_colors()
+                        self.set_stroke(color=m.YELLOW)
+                obj = Styled('ab', fill_color=m.GREEN, stroke_width=2, t2c={'b': m.RED})
+                scene = m.Scene().add(obj)
+                obj.tex_strings = ['bc']
+                obj.init_points()
+                self.assertIn(obj, scene.mobjects)
+                self.assertEqual(obj.string, 'bc')
+                self.assertEqual(obj.select_part('c')[0].get_fill_color(), m.GREEN)
+                self.assertEqual(obj.select_part('c')[0].get_stroke_color(), m.YELLOW)
+                self.assertEqual(obj.select_part('b')[0].get_fill_color(), m.RED)
+                self.assertEqual(obj.select_part('b')[0].get_stroke_color(), m.RED)
+
+    def test_failed_isolate_on_an_edited_formula_preserves_published_glyphs(self):
+        obj = m.Tex('x+y', isolate='x')
+        old = tuple(obj.submobjects)
+        spans = list(obj._string_sub_spans)
+        obj.tex_strings = [r'\phantom{x}+z']
+        with self.assertRaisesRegex(Exception, "is not in the native span map"):
+            obj.init_points()
+        self.assertEqual((obj.string, obj.tex_string), ('x+y', 'x+y'))
+        self.assertEqual(tuple(obj.submobjects), old)
+        self.assertEqual(obj._string_sub_spans, spans)
+        self.assertIs(obj.select_part('x')[0], old[0])
+        obj.tex_strings = ['x+z']
+        obj.init_points()
+        self.assertIs(obj.select_part('z')[0], obj[-1])
+
+    def test_rebuilt_old_tex_groups_keep_labels_colors_and_extra_children(self):
+        from manimlib.mobject.svg.old_tex_mobject import OldTex
+        class Decorated(OldTex):
+            def init_data(self):
+                super().init_data()
+                self.marker = m.Dot()
+                self.add(self.marker)
+        formula = Decorated('x', '+', 'y', tex_to_color_map={'y': m.RED})
+        formula.tex_strings = ['z', r'\quad', '+', 'y']
+        scene = m.Scene().add(formula)
+        formula.init_points()
+        self.assertIn(formula, scene.mobjects)
+        self.assertIn(formula.marker, formula.submobjects)
+        self.assertEqual([part.get_tex() for part in formula._fmn_string_children], ['z', '+', 'y'])
+        self.assertIs(formula.get_part_by_tex('z'), formula[1])
+        self.assertIs(formula.select_part('y')[0], formula.get_part_by_tex('y')[0])
+        self.assertEqual(formula.get_part_by_tex('y')[0].get_fill_color(), m.RED)
+
     def test_native_failure_does_not_publish_half_a_new_family(self):
         obj = m.Tex('x', '+', 'y')
         children = tuple(obj.submobjects)

@@ -181,29 +181,43 @@ def install_string_lifecycle(native):
             return self
 
     def tex_points(self):
-        separator = getattr(self, "_tex_arg_separator", " ")
-        if self._native_group_single_part:
-            # OldTex owns argument groups. Modern Tex/TexText expose the
-            # native glyph family directly, even with several arguments or
-            # isolate=. Their logical parts are selections over source spans,
-            # not extra scene-graph nodes (Reference Tex/StringMobject).
-            parts, separator = self._isolate_segments(separator)
-        else:
-            parts, separator = [separator.join(self.tex_strings).strip()], ""
-        candidate = g["_native_shell_factory"]()
-        specs = candidate._build_tex(
-            g["_native_shell_factory"], parts, separator,
-            bool(self._native_text_mode), self.font_size, None,
-            bool(self._native_group_single_part),
-            typesetting_value(g, self, "tex", "template"), self.additional_preamble,
-            g["_tex_line_align"](self.alignment, bool(self._native_text_mode)),
-        )
-        _publish(g, self, candidate, specs)
-        self.string = self.tex_string = separator.join(parts)
-        if not _initializing.busy(self):
-            # A direct regeneration has no following constructor color pass.
-            self.set_color_by_tex_to_color_map(self.tex_to_color_map)
-        return self
+        with _text_regenerating.hold(self, message="Tex regeneration is already active"):
+            separator = getattr(self, "_tex_arg_separator", " ")
+            source = separator.join(self.tex_strings).strip()
+            previous_source = self.string
+            # Selectors and OldTex isolation hooks read self.string. Resolve
+            # them against the edited recipe; keep the old published source
+            # and family intact if parsing or isolate validation fails.
+            self.string = source
+            try:
+                if self._native_group_single_part:
+                    parts, separator = self._isolate_segments(separator)
+                else:
+                    parts, separator = [source], ""
+                source = separator.join(parts)
+                candidate = g["_native_shell_factory"]()
+                specs = candidate._build_tex(
+                    g["_native_shell_factory"], parts, separator,
+                    bool(self._native_text_mode), self.font_size, None,
+                    bool(self._native_group_single_part),
+                    typesetting_value(g, self, "tex", "template"), self.additional_preamble,
+                    g["_tex_line_align"](self.alignment, bool(self._native_text_mode)),
+                )
+                if not _initializing.busy(self) and not self._native_group_single_part:
+                    self.string = source
+                    self._check_isolate_spans(candidate._string_sub_spans)
+            finally:
+                self.string = previous_source
+            _publish(g, self, candidate, specs)
+            self.string = self.tex_string = source
+            if not _initializing.busy(self):
+                # Match construction and Text regeneration: establish the
+                # authored base style before source-specific color overrides.
+                if self._native_group_single_part and hasattr(self, "break_up_by_substrings"):
+                    self.break_up_by_substrings(parts)
+                self.init_colors()
+                self.set_color_by_tex_to_color_map(self.tex_to_color_map)
+            return self
 
     def tex_path_count(self, substr):
         if not isinstance(substr, str):

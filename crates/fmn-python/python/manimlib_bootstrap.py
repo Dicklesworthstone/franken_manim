@@ -8356,6 +8356,9 @@ class Tex(StringMobject):
                     yield start, end
 
     def _validate_isolate_spans(self):
+        self._check_isolate_spans(self._string_sub_spans)
+
+    def _check_isolate_spans(self, primitive_spans):
         """A labelled isolate occurrence that resolves to no span-map
         primitive is a named error, never a silent no-op selection."""
         entries = self.isolate
@@ -8368,7 +8371,7 @@ class Tex(StringMobject):
                 start, end = self._byte_span(span)
                 if not any(
                     start <= sub_start and sub_end <= end
-                    for sub_start, sub_end in self._string_sub_spans
+                    for sub_start, sub_end in primitive_spans
                 ):
                     raise _TexError(
                         "isolate "
@@ -10339,27 +10342,33 @@ class OldTex(Tex):
         native build already grouped the glyphs by piece through the span
         map; this labels and prunes those groups."""
         pieces = [str(piece).strip() for piece in tex_strings]
-        parts = list(self.submobjects)
+        generated = {id(part) for part in self._fmn_string_children}
+        parts = [child for child in self.submobjects if id(child) in generated]
         if len(parts) != len(pieces):
             raise RuntimeError(
                 f"OldTex built {len(parts)} parts for {len(pieces)} pieces"
             )
+        discarded = set()
         for part, piece in zip(parts, pieces):
             part.__class__ = _OldTexPart
             part.tex_string = piece
-        if len(pieces) == 1:
-            return self
-        kept, remap = [], {}
-        for index, (part, piece) in enumerate(zip(parts, pieces)):
-            if not piece or not part.submobjects:
-                continue
-            remap[index] = len(kept)
-            kept.append(part)
-        if len(kept) != len(parts):
+            if len(pieces) > 1 and (not piece or not part.submobjects):
+                discarded.add(id(part))
+        if discarded:
+            # Hook-created decorations remain in the family. Rebase the span
+            # paths using actual child indices, which include those decorations.
+            kept, remap = [], {}
+            for index, child in enumerate(self.submobjects):
+                if id(child) not in discarded:
+                    remap[index] = len(kept)
+                    kept.append(child)
             self._string_sub_paths = [
                 [remap[path[0]], *path[1:]] for path in self._string_sub_paths
             ]
             self.set_submobjects(kept)
+            self._fmn_string_children = type(self._fmn_string_children)(
+                part for part in parts if id(part) not in discarded
+            )
         return self
 
     def get_parts_by_tex(self, tex, substring=True, case_sensitive=True):
