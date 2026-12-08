@@ -287,6 +287,38 @@ fn zero_area_extreme_faces_do_not_erase_valid_shared_normals() {
 }
 
 #[test]
+fn cancelling_faces_preserve_smaller_incident_areas_in_every_order() {
+    // The slanted triangle has area vector (0, 1, 1). The other
+    // triangles contribute opposite Z areas. Even when their products
+    // exceed binary64, the shared origin has the slanted normal.
+    for scale in [1e8, 1e10, 1e200] {
+        let vertices =
+            format!("v 0 0 0\nv 1 0 0\nv 0 1 -1\nv {scale:e} 0 0\nv 0 {scale:e} 0\ns 1\n");
+        let faces = ["f 1 2 3\n", "f 1 4 5\n", "f 1 5 4\n"];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let source = format!(
+                "{vertices}{}{}{}",
+                faces[order[0]], faces[order[1]], faces[order[2]]
+            );
+            let mesh = ObjMesh::parse(source.as_bytes()).unwrap();
+            for triangle in 0..3 {
+                near(
+                    mesh.corner_normal(triangle, 0),
+                    [0.0, 0.5_f64.sqrt(), 0.5_f64.sqrt()],
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn oblique_zero_area_faces_never_contribute_to_smoothing() {
     for exponent in [-700, 0, 700] {
         let scale = 2.0_f64.powi(exponent);

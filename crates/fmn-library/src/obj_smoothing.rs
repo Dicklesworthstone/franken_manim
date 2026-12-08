@@ -46,6 +46,32 @@ impl Scaled {
         Self::new(self.at(exponent) + other.at(exponent), exponent)
     }
 
+    /// FastTwoSum on scaled values. Preserve the rounding residual so a
+    /// later face with opposite winding can expose a smaller contribution.
+    fn add_with_residual(self, other: Self) -> (Self, Self) {
+        if self.significand == 0.0 || other.significand == 0.0 {
+            return (self.add(other), Self::default());
+        }
+        let (large, small) = if self.exponent > other.exponent
+            || (self.exponent == other.exponent
+                && self.significand.abs() >= other.significand.abs())
+        {
+            (self, other)
+        } else {
+            (other, self)
+        };
+        if large.exponent - small.exponent > 54 {
+            return (large, small);
+        }
+        let addend = small.at(large.exponent);
+        let sum = large.significand + addend;
+        let residual = addend - (sum - large.significand);
+        (
+            Self::new(sum, large.exponent),
+            Self::new(residual, large.exponent),
+        )
+    }
+
     fn at(self, exponent: i32) -> f64 {
         scalbn(self.significand, self.exponent - exponent)
     }
@@ -245,8 +271,51 @@ struct SmoothFace {
     area: Area,
 }
 
+/// A floating-point expansion per area component. Most vertices need only
+/// the leading area. Retain lower terms only when adding faces rounds, so
+/// a large cancelling pair cannot erase real geometry between its members.
+#[derive(Default)]
+struct SmoothArea {
+    leading: Area,
+    residuals: Vec<Area>,
+}
+
+impl SmoothArea {
+    fn add(&mut self, mut incoming: Area, line: usize) -> Result<(), ObjError> {
+        let mut accumulate = |term: &mut Area| {
+            for (carry, value) in incoming.0.iter_mut().zip(&mut term.0) {
+                (*carry, *value) = carry.add_with_residual(*value);
+            }
+            term.0.iter().any(|value| value.significand != 0.0)
+        };
+        self.residuals.retain_mut(&mut accumulate);
+        let mut residual = self.leading;
+        if accumulate(&mut residual) {
+            self.residuals
+                .try_reserve(1)
+                .map_err(|_| ObjError::AllocationFailed {
+                    line,
+                    resource: "smoothing area residual",
+                    requested: self.residuals.len().saturating_add(1),
+                })?;
+            self.residuals.push(residual);
+        }
+        self.leading = incoming;
+        Ok(())
+    }
+
+    fn normal(&self) -> Vec3 {
+        let mut total = Area::default();
+        for &residual in &self.residuals {
+            total.add(residual);
+        }
+        total.add(self.leading);
+        total.normal()
+    }
+}
+
 struct SmoothNormal {
-    area: Area,
+    area: SmoothArea,
     last_face: usize,
     output: usize,
 }
@@ -310,7 +379,7 @@ impl Smoothing {
                     });
                 }
                 entry.insert(SmoothNormal {
-                    area: Area::default(),
+                    area: SmoothArea::default(),
                     last_face: usize::MAX,
                     output: 0,
                 });
@@ -345,7 +414,7 @@ impl Smoothing {
                     // A triangulation diagonal can repeat a vertex many times;
                     // the source polygon contributes its full area just once.
                     if normal.last_face != index {
-                        normal.area.add(face.area);
+                        normal.area.add(face.area, face.line)?;
                         normal.last_face = index;
                     }
                 }
