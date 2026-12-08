@@ -105,6 +105,22 @@ def install_camera_capture(native: Any) -> None:
         # scene view. Return an independently writable Reference-shaped array.
         return np.frombuffer(snapshot.pixels(), dtype=np.uint8).reshape(height, width, 4).copy()
 
+    def raw_data(self, dtype="f1"):
+        """Read the last presentation frame as tightly packed bottom-up RGBA.
+
+        f1 returns normalized unsigned bytes; f2/f4 return native-endian IEEE
+        floats in [0, 1] from those same channels. This observes the immutable
+        sample, including the previous capture when called from an updater.
+        Use get_pixel_array() for a top-row-first, writable NumPy array.
+        """
+        # Reject an invalid request before consuming a pending sampled frame
+        # or lazily clearing a previously unread camera.
+        if not isinstance(dtype, str):
+            raise TypeError("camera raw readback dtype must be a string")
+        if dtype not in ("f1", "f2", "f4"):
+            raise ValueError("camera raw readback dtype must be 'f1', 'f2' or 'f4'")
+        return current(self).raw_data(dtype)
+
     def png(self):
         """Return the last immutable capture as native-encoded PNG bytes."""
         return current(self).png()
@@ -138,7 +154,8 @@ def install_camera_capture(native: Any) -> None:
 
     for name, method in {
         "capture": capture, "capture_snapshot": capture_snapshot,
-        "clear": clear, "get_pixel_array": pixels, "get_png": png, "save_png": save_png,
+        "clear": clear, "get_pixel_array": pixels, "get_raw_fbo_data": raw_data,
+        "get_png": png, "save_png": save_png,
         "get_image": get_image,
         "_repr_png_": repr_png,
     }.items():

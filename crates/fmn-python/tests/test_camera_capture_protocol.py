@@ -26,15 +26,19 @@ class CameraProtocol(unittest.TestCase):
                 self.refreshes = 0
             def refresh_uniforms(self): self.refreshes += 1
             def get_pixel_shape(self): return self.shape
-        calls = []
+        calls, raw_calls = [], []
         class Capture:
             def __init__(self, core, frame, background, light, nodes, rows, roots, threads):
                 calls.append((nodes, rows, roots, threads))
                 if threads == 0: raise ValueError('refused')
                 self.size = (2, 1)
             def pixels(self): return bytes(range(8))
+            def raw_data(self, dtype="f1"):
+                raw_calls.append(dtype)
+                return b"frozen:" + dtype.encode("ascii")
         self.native = SimpleNamespace(Camera=Camera, Mobject=Mobject, _CameraCapture=Capture, _np=np)
         self.calls = calls
+        self.raw_calls = raw_calls
         _adapter.install_camera_capture(self.native)
         self.camera = Camera()
 
@@ -58,6 +62,27 @@ class CameraProtocol(unittest.TestCase):
         self.camera.clear()
         self.assertEqual(self.camera.refreshes, 0)
         self.assertEqual(self.calls[-1][:3], ([], [], []))
+
+    def test_raw_readback_observes_one_frozen_capture(self):
+        self.assertEqual(self.camera.get_raw_fbo_data(), b"frozen:f1")
+        for dtype in ("f1", "f2", "f4"):
+            self.assertEqual(self.camera.get_raw_fbo_data(dtype), b"frozen:" + dtype.encode())
+        self.assertEqual(self.raw_calls, ["f1", "f1", "f2", "f4"])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.camera.refreshes, 0)
+
+    def test_invalid_raw_dtype_does_not_consume_or_render(self):
+        pending_reads = []
+        self.camera._core._take_scene_capture = lambda: pending_reads.append(True)
+        for dtype in ("", "u1", "f8", "f4\0"):
+            with self.subTest(dtype=dtype), self.assertRaises(ValueError):
+                self.camera.get_raw_fbo_data(dtype)
+        for dtype in (None, 4, np.uint8, ["f1"]):
+            with self.subTest(dtype=dtype), self.assertRaises(TypeError):
+                self.camera.get_raw_fbo_data(dtype)
+        self.assertEqual(pending_reads, [])
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.raw_calls, [])
 
     def test_failure_keeps_snapshot_and_releases_busy(self):
         self.camera.capture()

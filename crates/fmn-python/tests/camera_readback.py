@@ -15,6 +15,18 @@ def run_camera_readback_acceptance():
     image = camera.get_pixel_array()
     ys, xs = np.where(image[:, :, 3] > 128)
     assert len(ys) > 5 and ys.mean() < 32, "camera projection must produce top-row-first images"
+    # Raw framebuffer reads keep the Reference's bottom-up order and native
+    # float widths, while pixel arrays/PNG retain presentation orientation.
+    raw = camera.get_raw_fbo_data()
+    assert isinstance(raw, bytes) and raw == image[::-1].tobytes()
+    snapshot = camera.get_image()
+    assert snapshot.raw_data() == raw
+    normalized = image[::-1].astype(np.float32) / np.float32(255)
+    for dtype, scalar in (("f2", np.float16), ("f4", np.float32)):
+        data = camera.get_raw_fbo_data(dtype)
+        assert len(data) == image.size * np.dtype(scalar).itemsize
+        np.testing.assert_array_equal(
+            np.frombuffer(data, dtype=scalar).reshape(image.shape), normalized.astype(scalar))
     assert not top._is_bound(), "readback must not adopt detached objects"
     np.testing.assert_array_equal(before, top.get_points())
     image[:] = 0
@@ -22,8 +34,10 @@ def run_camera_readback_acceptance():
     frozen = camera.get_pixel_array()
     top.shift(m.DOWN * 4)
     np.testing.assert_array_equal(frozen, camera.get_pixel_array())
+    assert camera.get_raw_fbo_data() == raw and snapshot.raw_data() == raw
     camera.capture(top)
     assert np.where(camera.get_pixel_array()[:, :, 3] > 128)[0].mean() > 32
+    assert camera.get_raw_fbo_data() != raw and snapshot.raw_data() == raw
 
     # A point-free group and shared children must retain their Python topology.
     group = m.Group(top, m.Circle(radius=.5, fill_opacity=1, stroke_width=0))
@@ -149,6 +163,7 @@ def run_scene_readback_acceptance():
     source.shift(m.UP)
     sampled.frame.shift(m.LEFT)
     np.testing.assert_array_equal(sampled.camera.get_pixel_array(), endpoint)
+    assert sampled.camera.get_raw_fbo_data() == endpoint[::-1].tobytes()
     image = sampled.get_image()
     assert image is sampled.camera.get_image() and image.size == (96, 54)
     assert image.png() == sampled.camera.get_png()
@@ -170,6 +185,7 @@ def run_scene_readback_acceptance():
         if dt:
             observations.append(stateful.camera.get_pixel_array())
             np.testing.assert_array_equal(observations[-1], previous[-1])
+            assert stateful.camera.get_raw_fbo_data() == previous[-1][::-1].tobytes()
             mob.shift(.5 * m.RIGHT)
             previous.append(expected(stateful.camera, mob))
 

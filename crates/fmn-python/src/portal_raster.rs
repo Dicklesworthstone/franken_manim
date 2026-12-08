@@ -1,6 +1,7 @@
 //! In-memory raster authoring over Atlas and Marionette's immutable resources.
 //! Preparation never touches a scene; publication changes only its image axis.
 
+use crate::portal_readback::CameraCapture;
 use crate::{
     BridgeMobject, CapabilityError, PyRuntimeError, PyScene, PyValueError, StaleHandleError,
     install_native_tree, native_error, stage_error, with_stage,
@@ -508,6 +509,17 @@ impl RasterImage {
             )
             .map(|resource| Self { resource })
             .map_err(native_error)
+        })
+    }
+
+    /// Reuse a frozen camera image as a native material without encoding it or
+    /// making a writable Python pixel array. Copies share immutable storage.
+    #[staticmethod]
+    fn from_capture(py: Python<'_>, capture: &CameraCapture) -> PyResult<Self> {
+        py.detach(|| {
+            Ok(Self {
+                resource: capture.raster_resource()?,
+            })
         })
     }
 

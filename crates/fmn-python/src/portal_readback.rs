@@ -14,7 +14,7 @@ use std::sync::{Arc, OnceLock};
 
 use fmn_core::color::Srgb;
 use fmn_frame::{FrameBuffer, FrameLayout, PixelFormat};
-use fmn_mobject::{FrozenRenderState, Mob, Mobject, Stage};
+use fmn_mobject::{FrozenRenderState, ImageResource, Mob, Mobject, Stage};
 use fmn_render::{
     Camera, EngineIdentity, FrameConfig, RetainedFrameRenderer, RetainedFrameRendererConfig,
     ScreenMap, Tiling, Viewport,
@@ -227,9 +227,90 @@ pub(crate) struct CameraCapture {
     width: u32,
     height: u32,
     png: OnceLock<Vec<u8>>,
+    image: OnceLock<ImageResource>,
+}
+
+/// ModernGL's normalized presentation readback formats. The Reference creates
+/// its color attachment as UNORM8, so wider reads convert these same channels;
+/// they do not expose an HDR or linear-light intermediate raster.
+#[derive(Clone, Copy)]
+enum ReadbackDtype {
+    Unorm8,
+    Float16,
+    Float32,
+}
+
+impl ReadbackDtype {
+    fn parse(dtype: &str) -> PyResult<Self> {
+        match dtype {
+            "f1" => Ok(Self::Unorm8),
+            "f2" => Ok(Self::Float16),
+            "f4" => Ok(Self::Float32),
+            _ => Err(PyValueError::new_err(
+                "camera raw readback dtype must be 'f1', 'f2' or 'f4'",
+            )),
+        }
+    }
+
+    const fn channel_bytes(self) -> usize {
+        match self {
+            Self::Unorm8 => 1,
+            Self::Float16 => 2,
+            Self::Float32 => 4,
+        }
+    }
 }
 
 impl CameraCapture {
+    /// Reuse this immutable capture as an image or surface texture. A failed
+    /// conversion leaves the cache empty; successful consumers share the same
+    /// native pixels without encoding, decoding or retaining scene state.
+    pub(crate) fn raster_resource(&self) -> PyResult<ImageResource> {
+        if let Some(image) = self.image.get() {
+            return Ok(image.clone());
+        }
+        let image = ImageResource::rgba8(
+            self.width,
+            self.height,
+            self.rgba.as_bytes().to_vec(),
+            fmn_mobject::ImageColorSpace::Srgb,
+            fmn_mobject::ImageSampler::default(),
+        )
+        .map_err(native_error)?;
+        Ok(self.image.get_or_init(|| image).clone())
+    }
+
+    /// Fill the already allocated readback. PNG and pixel arrays are top-down;
+    /// the Reference's raw framebuffer surface is tightly packed, bottom-up
+    /// RGBA with native-endian floats. No color transfer or alpha operation is
+    /// repeated while changing the representation.
+    fn write_raw_data(&self, dtype: ReadbackDtype, output: &mut [u8]) {
+        let row_bytes = self.width as usize * 4;
+        let output_row_bytes = row_bytes * dtype.channel_bytes();
+        for (source, destination) in self
+            .rgba
+            .as_bytes()
+            .chunks_exact(row_bytes)
+            .rev()
+            .zip(output.chunks_exact_mut(output_row_bytes))
+        {
+            match dtype {
+                ReadbackDtype::Unorm8 => destination.copy_from_slice(source),
+                ReadbackDtype::Float16 => {
+                    for (&channel, bytes) in source.iter().zip(destination.chunks_exact_mut(2)) {
+                        let value = fmn_frame::half::f16_from_f32(f32::from(channel) / 255.0);
+                        bytes.copy_from_slice(&value.to_ne_bytes());
+                    }
+                }
+                ReadbackDtype::Float32 => {
+                    for (&channel, bytes) in source.iter().zip(destination.chunks_exact_mut(4)) {
+                        bytes.copy_from_slice(&(f32::from(channel) / 255.0).to_ne_bytes());
+                    }
+                }
+            }
+        }
+    }
+
     fn render_stage(stage: &Stage, camera: &Camera, threads: usize) -> PyResult<Self> {
         if !(1..=96).contains(&threads) {
             return Err(PyValueError::new_err(
@@ -280,6 +361,7 @@ impl CameraCapture {
             width,
             height,
             png: OnceLock::new(),
+            image: OnceLock::new(),
         })
     }
 }
@@ -457,6 +539,25 @@ impl CameraCapture {
 
     fn pixels<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, self.rgba.as_bytes())
+    }
+
+    /// Read the frozen presentation frame in Reference framebuffer row order.
+    /// f1 is unsigned normalized bytes; f2/f4 are native-endian IEEE floats in
+    /// [0, 1]. The conversion runs without the GIL and writes directly into one
+    /// Python-owned immutable allocation, without an intermediate frame copy.
+    #[pyo3(signature = (dtype="f1"))]
+    fn raw_data<'py>(&self, py: Python<'py>, dtype: &str) -> PyResult<Bound<'py, PyBytes>> {
+        let dtype = ReadbackDtype::parse(dtype)?;
+        let bytes = self
+            .rgba
+            .as_bytes()
+            .len()
+            .checked_mul(dtype.channel_bytes())
+            .ok_or_else(|| PyValueError::new_err("camera raw readback size overflow"))?;
+        PyBytes::new_with(py, bytes, |output| {
+            py.detach(|| self.write_raw_data(dtype, output));
+            Ok(())
+        })
     }
 
     /// Encode this immutable snapshot through the owned PNG codec. Lazy caching
@@ -1163,6 +1264,71 @@ pub fn run_portal_gauntlet_style_retention() -> Result<PortalStyleRetentionRepor
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn presentation_fixture() -> CameraCapture {
+        let mut rgba = FrameBuffer::new(FrameLayout::tight(PixelFormat::Rgba8, 2, 2).unwrap());
+        rgba.plane_mut(0).copy_from_slice(&[
+            0, 85, 170, 255, 255, 0, 0, 128, 1, 64, 127, 192, 254, 255, 128, 0,
+        ]);
+        CameraCapture {
+            rgba,
+            width: 2,
+            height: 2,
+            png: OnceLock::new(),
+            image: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn raw_readback_preserves_bottom_up_rgba_and_normalized_float_widths() {
+        let capture = presentation_fixture();
+        let expected = [
+            1, 64, 127, 192, 254, 255, 128, 0, 0, 85, 170, 255, 255, 0, 0, 128,
+        ];
+        let mut bytes = [0_u8; 16];
+        capture.write_raw_data(ReadbackDtype::Unorm8, &mut bytes);
+        assert_eq!(bytes, expected);
+
+        // Independent IEEE binary16 witnesses for the rational UNORM8 values.
+        let expected_half = [
+            0x1c04, 0x3404, 0x37f8, 0x3a06, 0x3bf8, 0x3c00, 0x3804, 0, 0, 0x3555, 0x3955, 0x3c00,
+            0x3c00, 0, 0, 0x3804,
+        ];
+        let mut halves = [0_u8; 32];
+        capture.write_raw_data(ReadbackDtype::Float16, &mut halves);
+        for (bytes, expected) in halves.chunks_exact(2).zip(expected_half) {
+            assert_eq!(u16::from_ne_bytes(bytes.try_into().unwrap()), expected);
+        }
+        let mut floats = [0_u8; 64];
+        capture.write_raw_data(ReadbackDtype::Float32, &mut floats);
+        for (bytes, channel) in floats.chunks_exact(4).zip(expected) {
+            let value = f32::from_ne_bytes(bytes.try_into().unwrap());
+            let exact = f64::from(channel) / 255.0;
+            assert!((f64::from(value) - exact).abs() <= f64::from(f32::EPSILON) / 2.0);
+            assert_eq!((value * 255.0).round() as u8, channel);
+        }
+        assert!(capture.png.get().is_none(), "raw reads never encode PNG");
+    }
+
+    #[test]
+    fn capture_raster_resources_share_immutable_pixels_without_a_codec_roundtrip() {
+        let capture = presentation_fixture();
+        assert!(capture.image.get().is_none());
+        let first = capture.raster_resource().unwrap();
+        let second = capture.raster_resource().unwrap();
+        let first_pixels = first.shared_pixels();
+        let second_pixels = second.shared_pixels();
+        assert!(Arc::ptr_eq(&first_pixels, &second_pixels));
+        assert_eq!(first_pixels.as_ref(), capture.rgba.as_bytes());
+        assert!(
+            capture.png.get().is_none(),
+            "image ingestion never encodes PNG"
+        );
+        let expected = capture.rgba.as_bytes().to_vec();
+        drop(capture);
+        assert_eq!(first_pixels.as_ref(), expected);
+        assert_eq!(second_pixels.as_ref(), expected);
+    }
 
     #[test]
     fn rooted_scene_readback_keeps_sampled_camera_and_light_pixels_after_owner_drop() {
