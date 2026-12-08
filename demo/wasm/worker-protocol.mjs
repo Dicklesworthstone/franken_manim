@@ -28,6 +28,16 @@ export function audioInfo(value, limit = MAX_PCM_BYTES) {
   speakerWeights(channels, mask);
   return Object.freeze({sampleRate, channels, sampleFrames, ...(mask ? {channelMask: mask} : {})});
 }
+// Older players and planar bundles do not carry an authored viewport. Worker
+// messages use a plain, owned pair; never use these source dimensions as a
+// direct allocation request (large originals can have inexpensive previews).
+export function recordedResolution(value, hasCameraTrack) {
+  if (value === undefined || value === null) return null;
+  if (!Array.isArray(value) && !(value instanceof Uint32Array)) throw new Error('Invalid recorded resolution.');
+  if (value.length === 0) return null;
+  if (!hasCameraTrack || value.length !== 2) throw new Error('Invalid recorded resolution.');
+  return Object.freeze([integer(value[0], 'recorded width', 1), integer(value[1], 'recorded height', 1)]);
+}
 export function metadata(value) {
   const frameCount = integer(value?.frameCount, 'frame count', 1);
   const fps = integer(value?.fps, 'frame rate', 1);
@@ -47,6 +57,7 @@ export function metadata(value) {
   if (!value.hasSoundtrack && value.audio !== null) throw new Error('Unexpected soundtrack metadata.');
   return Object.freeze({frameCount, fps, durationSeconds: value.durationSeconds,
     engineVersion: value.engineVersion, hasCameraTrack: value.hasCameraTrack,
+    recordedResolution: recordedResolution(value.recordedResolution, value.hasCameraTrack),
     hasSoundtrack: value.hasSoundtrack, audio, labels: Object.freeze(labels)});
 }
 export function pixels(buffer, width, height) {

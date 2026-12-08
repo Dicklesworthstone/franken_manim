@@ -381,6 +381,16 @@ impl FmnPlayer {
         self.core.bundle.has_camera_track()
     }
 
+    /// Pixel dimensions [width, height] of the first recorded camera. Empty
+    /// for bundles without a camera sample. Independent of the player viewport.
+    #[wasm_bindgen(getter)]
+    pub fn recorded_resolution(&self) -> Vec<u32> {
+        self.core
+            .bundle
+            .recorded_resolution()
+            .map_or_else(Vec::new, |(width, height)| vec![width, height])
+    }
+
     /// The schedule's frame rate.
     #[wasm_bindgen(getter)]
     pub fn fps(&self) -> u32 {
@@ -1012,6 +1022,7 @@ mod tests {
     #[test]
     fn camera_tracks_play_the_authored_background_instead_of_losing_the_view() {
         let mut camera = fmn_render::Camera::new(fmn_render::CameraConfig::default()).unwrap();
+        camera.set_pixel_shape(27, 48).unwrap();
         camera
             .set_background(fmn_core::color::Srgb::from_rgb8(255, 0, 0).to_linear(1.0))
             .unwrap();
@@ -1027,6 +1038,7 @@ mod tests {
         let mut player = FmnPlayer::from_bundle(&bytes).unwrap();
         assert!(player.has_camera_track());
         player.set_viewport(32, 18).unwrap();
+        assert_eq!(player.recorded_resolution(), [27, 48]);
         let pixels = player.render_frame(0).unwrap();
         assert_eq!(pixels.len(), 32 * 18 * 4);
         assert!(

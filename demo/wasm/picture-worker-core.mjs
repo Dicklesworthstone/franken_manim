@@ -58,7 +58,8 @@ export class PictureWorkerRuntime {
         if (!Array.isArray(names) || names.length > 4096) throw new RangeError('Too many recording labels.');
         const info = metadata({frameCount: candidate.frame_count, fps: candidate.fps,
           durationSeconds: candidate.duration_seconds, engineVersion: candidate.engine_version,
-          hasCameraTrack: Boolean(candidate.has_camera_track), hasSoundtrack, audio,
+          hasCameraTrack: Boolean(candidate.has_camera_track), recordedResolution: candidate.recorded_resolution,
+          hasSoundtrack, audio,
           labels: names.map(name => ({name, index: candidate.frame_of_label(name) ?? null}))});
         const rgba = new Uint8Array(length);
         integer(firstFrame, 'restore frame', 0, info.frameCount - 1);

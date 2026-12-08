@@ -4,9 +4,9 @@ import {WorkerTimelineSession} from './worker-session.mjs';
 import {prepareSoundtrack} from './audio-playback.mjs';
 import {readBundleFile, readBundleResponse} from './bundle-input.mjs';
 
-// Automatic preview stays on the 16:9 pixel grid and caps at 1080p. This is
-// presentation quality, not a change to recorded camera or animation data.
-export function choosePlayerViewport(mode, cssWidth, pixelRatio = 1) {
+// Keep an exact integer multiple of the recorded aspect whenever one fits
+// inside the preview budget. Planar recordings use the historical 16:9 grid.
+export function choosePlayerViewport(mode, cssWidth, pixelRatio = 1, recorded = null) {
   const presets = {'640x360': [640, 360], '1280x720': [1280, 720],
     '1920x1080': [1920, 1080], '1080x1920': [1080, 1920], '1080x1080': [1080, 1080]};
   if (Object.hasOwn(presets, mode)) return presets[mode];
@@ -15,8 +15,24 @@ export function choosePlayerViewport(mode, cssWidth, pixelRatio = 1) {
     throw new RangeError('Invalid display dimensions or pixel density.');
   }
   if (cssWidth === 0) return null; // Hidden containers do not allocate 0-sized frames.
-  const width = Math.max(16, Math.min(1920, Math.round(Math.min(cssWidth, 1920) * Math.min(pixelRatio, 4) / 16) * 16));
-  return [width, width * 9 / 16];
+  const [w, h] = recorded ?? [16, 9];
+  if (![w, h].every(n => Number.isSafeInteger(n) && n >= 1 && n <= 0xffff_ffff)) {
+    throw new RangeError('Invalid recorded resolution.');
+  }
+  let divisor = w, remainder = h;
+  while (remainder) [divisor, remainder] = [remainder, divisor % remainder];
+  const unitW = w / divisor, unitH = h / divisor;
+  const maxW = w >= h ? 1920 : 1080, maxH = w >= h ? 1080 : 1920;
+  const maxScale = Math.min(maxW / unitW, maxH / unitH);
+  const wanted = Math.min(cssWidth, maxW) * Math.min(pixelRatio, 4) / unitW;
+  if (maxScale >= 1) {
+    const multiple = Math.max(1, Math.min(Math.floor(maxScale), Math.round(wanted)));
+    return [multiple * unitW, multiple * unitH];
+  }
+  // A coprime source larger than the budget cannot fit its exact pixel
+  // ratio. Round each axis at the same bounded scale (at least one pixel).
+  const scale = Math.min(wanted, maxScale);
+  return [Math.max(1, Math.round(unitW * scale)), Math.max(1, Math.round(unitH * scale))];
 }
 
 export function mountTimelinePlayer({document = globalThis.document, window = globalThis.window,
@@ -106,6 +122,9 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
         // every label of every recording loaded in this page.
         button.addEventListener('click', () => seek(index)); labels.appendChild(button);
       }
+      // Only the decoded camera knows the aspect. Resize before presenting so
+      // the worker suppresses a first picture prepared for the previous file.
+      updateViewport();
       loading = false; session.present();
       message(`${name}: ${metadata.frameCount} frames @ ${metadata.fps} fps ` +
         `(${metadata.durationSeconds.toFixed(2)}s), ${metadata.hasCameraTrack ? 'recorded camera' : 'viewport camera'}; ` +
@@ -143,7 +162,8 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
   function updateViewport() {
     if (disposed || !resolution || !session) return;
     try {
-      const size = choosePlayerViewport(resolution.value, canvas.clientWidth, window.devicePixelRatio ?? 1);
+      const size = choosePlayerViewport(resolution.value, canvas.clientWidth, window.devicePixelRatio ?? 1,
+        session.current?.metadata.recordedResolution);
       if (!size) return;
       const [width, height] = size;
       session.resize(width, height);

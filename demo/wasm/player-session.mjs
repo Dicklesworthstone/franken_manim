@@ -1,3 +1,5 @@
+import {recordedResolution} from './worker-protocol.mjs';
+
 // Own one validated, renderable FMTL player and its optional audio device.
 // Replacement is transactional: failed/stale loads preserve the current movie.
 export const MAX_BUNDLE_BYTES = 256 * 1024 * 1024;
@@ -88,6 +90,7 @@ export class TimelineSession {
         durationSeconds: candidate.duration_seconds,
         engineVersion: candidate.engine_version,
         hasCameraTrack: Boolean(candidate.has_camera_track),
+        recordedResolution: recordedResolution(candidate.recorded_resolution, candidate.has_camera_track),
         hasSoundtrack,
         audio: audio?.audio ?? null,
         labels: Object.freeze(candidate.labels().map((name) => {

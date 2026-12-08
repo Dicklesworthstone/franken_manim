@@ -36,7 +36,7 @@ function native(options = {}) {
       out.set(samples[c].subarray(start, start + out.length));
     }};
   const player = {frame_count: frameCount, fps, duration_seconds: frameCount / fps,
-    engine_version: 'fixture:exact', has_camera_track: true, has_soundtrack: sound,
+    recorded_resolution: options.recordedResolution, engine_version: 'fixture:exact', has_camera_track: true, has_soundtrack: sound,
     set_viewport(w,h) { this.width=w; this.height=h; }, labels() { return ['origin','tail']; },
     frame_of_label(name) { return name === 'origin' ? 0 : frameCount - 1; },
     take_soundtrack() { this.has_soundtrack=false; return pcm; }, seek_frame(n) { this.current_frame=n; },
@@ -98,6 +98,20 @@ test('one worker owns decode, first picture and all later raster work', async ()
   assert.equal(f.session.current.metadata.hasCameraTrack,true);
   f.session.dispose(); assert.equal(f.workers[0].stopped,1); assert.equal(f.natives[0].facts.frees,1);
 });
+test('the worker transfers validated source camera dimensions through restart', async () => {
+  const f = rig({recordedResolution: Uint32Array.of(1080, 1920)});
+  assert(await f.load());
+  const original = f.session.current.metadata.recordedResolution;
+  assert.deepEqual(original, [1080, 1920]); assert(Object.isFrozen(original));
+  f.session.resize(2, 4); await flush();
+  assert(await f.session.restart());
+  assert.deepEqual(f.session.current.metadata.recordedResolution, original);
+  for (const invalid of [[0, 1080], [1080], [1, 1, 1], [1, 0x1_0000_0000]]) {
+    const bad = rig({recordedResolution: invalid});
+    await assert.rejects(bad.load(), /recorded (width|height|resolution)/i);
+  }
+});
+
 test('subarray loads transfer only the selected input bytes, not unrelated storage',async()=>{
   const f=rig(), bytes=recording([70,77,84,76]), all=new Uint8Array(bytes.length+2).fill(99);
   all.set(bytes,1);assert(await f.load(all.subarray(1,1+bytes.length)));assert.equal(all.byteLength,bytes.length+2);

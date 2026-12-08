@@ -18,7 +18,7 @@ class Element extends EventTarget {
   appendChild(child) { this.children.push(child); }
   replaceChildren() { this.children = []; }
 }
-async function rig({density = 2, observer = true, sound = false} = {}) {
+async function rig({density = 2, observer = true, sound = false, recordings = []} = {}) {
   const names = ['canvas', 'status', 'scrub', 'play', 'labels', 'restartWorker', 'frameLabel', 'bundleFile', 'loadDemo', 'resolution', 'viewportLabel'];
   const elements = Object.fromEntries(names.map(n => [n, new Element()]));
   const document = Object.assign(new EventTarget(), {hidden: false,
@@ -48,7 +48,7 @@ async function rig({density = 2, observer = true, sound = false} = {}) {
         async load(read) {
           await read(); this.current = {audio: sound ? audio : null, renderer: {frame: 0, error: null},
             metadata: {frameCount: 20, fps: 8, durationSeconds: 2.5, labels: [], engineVersion: 'fixture',
-              audio: sound ? {channels: 2, sampleRate: 48000} : null, hasCameraTrack: true}};
+              audio: sound ? {channels: 2, sampleRate: 48000} : null, hasCameraTrack: true, recordedResolution: recordings.shift() ?? null}};
           return true;
         },
         resize(width, height) {
@@ -79,6 +79,31 @@ test('automatic sizing follows density, exact aspect, quantization, and the 1080
     assert.deepEqual(choosePlayerViewport('auto', width, density), output);
   }
   assert.equal(choosePlayerViewport('auto', 0, 2), null);
+});
+
+test('camera captures fit their authored aspect under the oriented preview budget', () => {
+  for (const [source, width, ratio, expected] of [
+    [[1080, 1920], 320, 2, [639, 1136]],
+    [[1080, 1920], 2000, 4, [1080, 1920]],
+    [[2048, 2048], 1000, 3, [1080, 1080]],
+    [[4096, 2160], 800, 1, [768, 405]],
+    [[4001, 4000], 800, 1, [800, 800]],
+    [[1, 0xffff_ffff], 400, 2, [1, 1920]],
+  ]) assert.deepEqual(choosePlayerViewport('auto', width, ratio, source), expected);
+});
+
+test('new recordings replace the automatic camera aspect while presets remain authoritative', async () => {
+  const f = await rig({recordings: [[900, 1600], [600, 600], null, [900, 1600]]});
+  assert.deepEqual(f.elements.canvas.draws[0], [639, 1136]);
+  assert(await f.owner.load(async () => new Uint8Array([2]), 'square'));
+  assert.deepEqual(f.elements.canvas.draws.at(-1), [640, 640]);
+  assert(await f.owner.load(async () => new Uint8Array([3]), 'planar'));
+  assert.deepEqual(f.elements.canvas.draws.at(-1), [640, 360]);
+  f.select('1280x720');
+  assert(await f.owner.load(async () => new Uint8Array([4]), 'portrait'));
+  assert.deepEqual(f.elements.canvas.draws.at(-1), [1280, 720]);
+  f.select('auto'); f.session.deliver();
+  assert.deepEqual(f.elements.canvas.draws.at(-1), [639, 1136]);
 });
 
 test('explicit presets select landscape, portrait and square without reading layout', () => {

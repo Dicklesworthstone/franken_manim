@@ -83,6 +83,12 @@ impl TimelineBundle {
         self.cameras.is_some()
     }
 
+    /// Pixel dimensions of the first recorded camera, when present.
+    #[must_use]
+    pub fn recorded_resolution(&self) -> Option<(u32, u32)> {
+        self.cameras.as_ref()?.first().map(CameraSample::resolution)
+    }
+
     /// Restore a captured camera, adapting only the requested output viewport.
     /// Equal-aspect replay preserves frame shape and quaternion bits exactly.
     /// Different-aspect replay preserves authored width. No callback or clock

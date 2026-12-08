@@ -85,6 +85,12 @@ impl CameraSample {
         Ok(sample)
     }
 
+    /// Pixel dimensions used to capture this camera.
+    #[must_use]
+    pub const fn resolution(&self) -> (u32, u32) {
+        self.resolution
+    }
+
     fn values(&self) -> impl Iterator<Item = f64> + '_ {
         self.center
             .into_iter()
