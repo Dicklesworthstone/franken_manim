@@ -15,10 +15,19 @@ const CUSTOM_3B1B: &str = include_str!("fixtures/custom_config_3b1b.yml");
 fn declared_family_fallbacks_follow_layers_and_enter_typed_configuration_identity() {
     let defaults = Config::resolve(&[], None).unwrap().config;
     assert!(defaults.text.family_fallbacks.is_empty());
-    for text in ["text:\n  family_fallbacks: null\n", "text:\n  family_fallbacks:\n"] {
-        let empty = Config::resolve(&[Layer { name: "empty", text }], None)
-            .unwrap()
-            .config;
+    for text in [
+        "text:\n  family_fallbacks: null\n",
+        "text:\n  family_fallbacks:\n",
+    ] {
+        let empty = Config::resolve(
+            &[Layer {
+                name: "empty",
+                text,
+            }],
+            None,
+        )
+        .unwrap()
+        .config;
         assert!(empty.text.family_fallbacks.is_empty());
         assert_eq!(
             empty.canonical_bytes().unwrap(),
@@ -93,14 +102,23 @@ fn declared_family_fallbacks_follow_layers_and_enter_typed_configuration_identit
 
 #[test]
 fn declared_family_fallbacks_reject_wrong_container_and_value_types() {
-    for value in [Value::Str("Roboto".to_owned()), Value::Int(1), Value::Bool(false)] {
+    for value in [
+        Value::Str("Roboto".to_owned()),
+        Value::Int(1),
+        Value::Bool(false),
+    ] {
         let error = Config::resolve(&[], Some(overlay([("text.family_fallbacks", value)])))
             .unwrap_err()
             .to_string();
         assert!(error.starts_with("text.family_fallbacks:"), "{error}");
         assert!(error.contains("mapping"), "{error}");
     }
-    for value in [Value::Int(1), Value::Bool(false), Value::Null, Value::Map(vec![])] {
+    for value in [
+        Value::Int(1),
+        Value::Bool(false),
+        Value::Null,
+        Value::Map(vec![]),
+    ] {
         let error = Config::resolve(
             &[],
             Some(overlay([(
@@ -110,7 +128,10 @@ fn declared_family_fallbacks_reject_wrong_container_and_value_types() {
         )
         .unwrap_err()
         .to_string();
-        assert!(error.starts_with("text.family_fallbacks.Roboto:"), "{error}");
+        assert!(
+            error.starts_with("text.family_fallbacks.Roboto:"),
+            "{error}"
+        );
         assert!(error.contains("string"), "{error}");
     }
 }

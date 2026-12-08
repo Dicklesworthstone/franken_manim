@@ -313,7 +313,10 @@ fn declared_family_fallbacks_never_override_real_registered_families_or_aliases(
     mapped.remove_user_family("RoBoTo");
     assert_eq!(mapped.family("Roboto").unwrap().name, "IBM Plex Sans");
     assert_eq!(retained.family("Roboto").unwrap().name, "RoBoTo");
-    assert_eq!(lay(&mapped, &request).glyphs[0].face.family, "IBM Plex Sans");
+    assert_eq!(
+        lay(&mapped, &request).glyphs[0].face.family,
+        "IBM Plex Sans"
+    );
     assert!(
         matches!(
             glyph_quadpath(&mapped, &previous.glyphs[0]),
@@ -432,16 +435,27 @@ fn restoring_family_fallback_scope_preserves_live_font_registration_lifetimes() 
     assert_eq!(mapped.family("Later Face").unwrap().name, "Later Face");
     assert_eq!(outer.family("Title").unwrap().name, "Project Face");
     mapped
-        .add_family("Project Face", fmd_font::bundled::CM_BOLD.to_vec())
+        .add_family("PROJECT FACE", fmd_font::bundled::CM_BOLD.to_vec())
         .unwrap();
-    assert_eq!(mapped.family("Title").unwrap().name, "Project Face");
+    assert_eq!(mapped.family("Project Face").unwrap().name, "PROJECT FACE");
+    assert_eq!(mapped.family("Title").unwrap().name, "PROJECT FACE");
     let current = lay(&mapped, &request);
+    assert!(
+        current
+            .glyphs
+            .iter()
+            .all(|glyph| glyph.face.family == "PROJECT FACE")
+    );
     assert_ne!(
-        glyph_quadpath(&mapped, &current.glyphs[0]).unwrap().points(),
+        glyph_quadpath(&mapped, &current.glyphs[0])
+            .unwrap()
+            .points(),
         original_outline.points()
     );
     assert_eq!(
-        glyph_quadpath(&outer, &previous.glyphs[0]).unwrap().points(),
+        glyph_quadpath(&outer, &previous.glyphs[0])
+            .unwrap()
+            .points(),
         original_outline.points()
     );
 }

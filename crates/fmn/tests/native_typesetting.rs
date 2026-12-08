@@ -516,12 +516,7 @@ fn configured_native_font_changes_pixels_without_leaking_between_runs() {
     substituted.config.text.font = "Roboto".to_owned();
     substituted.config.text.family_fallbacks =
         vec![("Roboto".to_owned(), "IBM Plex Sans".to_owned())];
-    render_with_fs(
-        &mut ConfiguredFontScene::default(),
-        substituted,
-        fs.clone(),
-    )
-    .unwrap();
+    render_with_fs(&mut ConfiguredFontScene::default(), substituted, fs.clone()).unwrap();
     assert_eq!(
         png(&fs, "/font-substitution"),
         plex,
@@ -681,12 +676,8 @@ fn invalid_family_fallback_configuration_refuses_before_output_publication() {
         let destination = format!("/invalid-font-fallback-{index}");
         let mut settings = options(&destination, 1);
         settings.config.text.family_fallbacks = map;
-        let error = render_with_fs(
-            &mut ConfiguredFontScene::default(),
-            settings,
-            fs.clone(),
-        )
-        .unwrap_err();
+        let error =
+            render_with_fs(&mut ConfiguredFontScene::default(), settings, fs.clone()).unwrap_err();
         assert!(matches!(
             error,
             RenderError::Scene(Error::Text(fmn::library::TextMobjectError::Text(

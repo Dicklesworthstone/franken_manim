@@ -521,10 +521,8 @@ impl FontBook {
         let want = normalize(name);
         let hit = self.direct_family(&want).or_else(|| {
             let target = self.family_fallbacks.get(&want)?;
-            self.families
-                .iter()
-                .find(|family| family.name == *target)
-                .map(Arc::as_ref)
+            // Re-registration may change the canonical spelling of a family.
+            self.direct_family(&normalize(target))
         });
         hit.ok_or_else(|| TextError::FontUnavailable {
             family: name.to_owned(),

@@ -135,7 +135,8 @@ impl crate::Stage<'_> {
         if let Some(book) = self.font_book.get() {
             return Ok(book);
         }
-        let mut book = fmn_text::FontBook::bundled().map_err(fmn_library::TextMobjectError::Text)?;
+        let mut book =
+            fmn_text::FontBook::bundled().map_err(fmn_library::TextMobjectError::Text)?;
         if let Some(defaults) = self.text_defaults {
             let fallbacks: std::collections::BTreeMap<_, _> =
                 defaults.family_fallbacks.iter().cloned().collect();
