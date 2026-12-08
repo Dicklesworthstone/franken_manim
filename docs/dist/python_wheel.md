@@ -237,6 +237,46 @@ authority; the portal is not a sandbox.
 `--robot` emits one compact, deterministic JSON record using schema
 `fmn-python.cli`, version 1.
 
+## Reading and reusing rendered frames
+
+The current source build exposes immutable native camera snapshots through
+`Camera.get_image()`, `Camera.capture_snapshot(*mobjects)`, and
+`Scene.get_image()`. A snapshot keeps the pixels of that capture even after
+the source objects, camera frame, or scene change. Reading a sampled scene
+image does not advance playback or run its updaters again.
+
+```python
+from manimlib import Camera, ImageMobject, RED, Square, Surface, TexturedSurface
+
+camera = Camera(resolution=(640, 360), background_opacity=0)
+subject = Square(fill_color=RED, fill_opacity=1, stroke_width=0)
+snapshot = camera.capture_snapshot(subject)
+
+image = ImageMobject(snapshot, height=3)
+surface = TexturedSurface(Surface(resolution=(8, 8)), snapshot)
+subject.shift([2, 0, 0])  # Both materials keep the original capture's pixels.
+
+next_snapshot = camera.capture_snapshot(subject)
+image.set_image(next_snapshot)
+surface.set_textures(next_snapshot)
+```
+
+Image and texture constructors and setters accept these snapshots directly,
+including `TexturedGeometry`, paired light/dark textures, and animated
+`set_image`/`set_textures` calls. Consumers of the same snapshot share a cached,
+immutable native image resource. This path preserves sRGB RGBA8 channels and
+does not need a PNG encode/decode round trip or a writable NumPy intermediary.
+`get_pixel_array()` still returns an independent, writable, top-row-first
+`uint8` array with shape `(height, width, 4)`.
+
+For Reference framebuffer consumers, `camera.get_raw_fbo_data(dtype="f1")`
+and `snapshot.raw_data(dtype="f1")` return tightly packed **bottom-row-first**
+RGBA bytes. `f1` contains the original unsigned 8-bit channels; `f2` and `f4`
+contain native-endian IEEE float16 and float32 channels normalized to `[0, 1]`.
+These are alternate representations of the same presentation pixels. PNG
+bytes and pixel arrays remain top-row-first. Unsupported dtypes fail before
+a pending sampled frame is consumed.
+
 ## Shared raster tuning
 
 Standard Python file rendering uses the shared raster-profile cache. At the

@@ -35,6 +35,67 @@ class RasterTextureTests(unittest.TestCase):
         self.blue = pixels((0,0,255,255), (2,7))
         self.green = pixels((0,255,0,255), (6,1))
 
+    def test_camera_captures_texture_surface_and_geometry_without_changing_pixels(self):
+        camera = m.Camera(resolution=(32, 24), background_opacity=0)
+        light = camera.capture_snapshot(m.ImageMobject(self.red))
+        dark = camera.capture_snapshot(m.ImageMobject(self.blue))
+        light_pixels = np.frombuffer(light.pixels(), dtype=np.uint8).reshape(24, 32, 4)
+        dark_pixels = np.frombuffer(dark.pixels(), dtype=np.uint8).reshape(24, 32, 4)
+        source = surface()
+        source_records = source.data.copy()
+        textured_surface = m.TexturedSurface(source, light, dark, shading=(0, 0, 0))
+        control_surface = m.TexturedSurface(surface(), light_pixels, dark_pixels,
+                                            shading=(0, 0, 0))
+        textured_geometry = m.TexturedGeometry(geometry(), light, shading=(0, 0, 0))
+        self.assertIs(textured_geometry.set_textures(light, dark), textured_geometry)
+        control_geometry = m.TexturedGeometry(geometry(), light_pixels, shading=(0, 0, 0))
+        control_geometry.set_textures(light_pixels, dark_pixels)
+        np.testing.assert_array_equal(source.data, source_records)
+        for obj, control in ((textured_surface, control_surface),
+                             (textured_geometry, control_geometry)):
+            with self.subTest(kind=type(obj).__name__):
+                self.assertEqual(obj.num_textures, 2)
+                np.testing.assert_array_equal(obj.get_pixel_array(), light_pixels)
+                np.testing.assert_array_equal(obj.get_pixel_array(dark=True), dark_pixels)
+                np.testing.assert_array_equal(obj.data, control.data)
+                self.assertEqual(capture(obj).png(), capture(control).png())
+                for item in (obj, control):
+                    item.rotate(m.PI, axis=m.UP)
+                frame = capture(obj)
+                self.assertEqual(frame.png(), capture(control).png())
+                self.assertGreater(np.frombuffer(frame.pixels(), dtype=np.uint8)
+                                   .reshape(64, 80, 4)[32, 40, 2], 240)
+        camera.clear()
+        np.testing.assert_array_equal(textured_surface.get_pixel_array(), light_pixels)
+        np.testing.assert_array_equal(textured_geometry.get_pixel_array(dark=True), dark_pixels)
+
+    def test_capture_pair_updates_are_atomic_and_animated_targets_stay_frozen(self):
+        camera = m.Camera(resolution=(32, 24), background_opacity=0)
+        source = m.ImageMobject(self.green)
+        light = camera.capture_snapshot(source)
+        source.set_image(self.red)
+        dark = camera.capture_snapshot(source)
+        for obj in (m.TexturedSurface(surface(), self.red, self.blue),
+                    m.TexturedGeometry(geometry(), self.red)):
+            with self.subTest(kind=type(obj).__name__):
+                obj.set_textures(self.red, self.blue)
+                records = obj.data.copy()
+                scene = m.Scene()
+                scene.camera.reset_pixel_shape(32, 24)
+                scene.add(obj)
+                with self.assertRaises(ValueError):
+                    obj.set_textures(light, b'bad PNG')
+                np.testing.assert_array_equal(obj.get_pixel_array(), self.red)
+                np.testing.assert_array_equal(obj.get_pixel_array(dark=True), self.blue)
+                builder = obj.animate(rate_func=m.linear).set_textures(light, dark)
+                source.set_image(self.blue)
+                camera.capture(source)
+                scene.play(builder, run_time_frames=2)
+                self.assertEqual(obj.get_pixel_array().tobytes(), light.pixels())
+                self.assertEqual(obj.get_pixel_array(dark=True).tobytes(), dark.pixels())
+                self.assertEqual(obj.num_textures, 2)
+                np.testing.assert_array_equal(obj.data, records)
+
     def test_in_memory_surface_pair_renders_both_sides_and_preserves_source(self):
         src = surface()
         before = src.data.copy()

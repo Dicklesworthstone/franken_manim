@@ -23862,11 +23862,11 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         Invocation::new(python_scene_readback_run),
         vec![
             Assertion::ExitCode(0),
-            counter_eq("scene_readback_cases", 20),
+            counter_eq("scene_readback_cases", 22),
         ],
         vec![LogExpect::span_present(
             "e2e.python.scene_readback",
-            vec![FieldPred::u64_eq("cases", 20)],
+            vec![FieldPred::u64_eq("cases", 22)],
         )],
     ));
     specs.push(spec(

@@ -409,6 +409,36 @@ def run_scene_readback_acceptance():
     assert len(timed.__dict__["_readback_times"]) == 3
     assert len(temporal.__dict__["_readback_camera_times"]) == 3
 
+    # Reuse a sampled scene image in another scene's native image and surface
+    # materials. Later producer edits must not change either consumer, even
+    # when playback freezes and moves those materials.
+    producer = scene()
+    painted = square().shift(m.UP)
+    producer.add(painted)
+    producer.wait_frames(1)
+    frozen = producer.get_image()
+    frozen_pixels = producer.camera.get_pixel_array()
+    frozen_raw = frozen.raw_data()
+    image = m.ImageMobject(frozen, height=3)
+    image_control = m.ImageMobject.from_pixel_array(frozen_pixels, height=3)
+    textured = m.TexturedSurface(
+        m.Surface(resolution=(3, 3)), frozen, shading=(0, 0, 0))
+    texture_control = m.TexturedSurface(
+        m.Surface(resolution=(3, 3)), frozen_pixels, shading=(0, 0, 0))
+    painted.shift(m.DOWN * 2).set_color(m.BLUE)
+    producer.wait_frames(1)
+    assert producer.get_image().pixels() != frozen.pixels()
+    for material, control in ((image, image_control), (textured, texture_control)):
+        consumer = scene()
+        consumer.add(material)
+        consumer.play(material.animate.shift(m.RIGHT), run_time_frames=2,
+                      rate_func=m.linear)
+        control.shift(m.RIGHT)
+        np.testing.assert_array_equal(consumer.camera.get_pixel_array(),
+                                      expected(consumer.camera, control))
+        np.testing.assert_array_equal(material.get_pixel_array(), frozen_pixels)
+        assert frozen.raw_data() == frozen_raw
+
     # The embedded/gauntlet suite supplies real native updater slots. Keep the
     # installed-wheel script usable without exporting a test-only Python API.
     install_native = globals().get("_install_native_readback_updater")
@@ -487,7 +517,7 @@ def run_scene_readback_acceptance():
             np.testing.assert_array_equal(failed.camera.get_pixel_array(), previous_frames[-1])
             driver.clear_updaters()
             native_cases += 1
-    return 14 + native_cases
+    return 16 + native_cases
 
 
 scene_readback_cases = run_scene_readback_acceptance()

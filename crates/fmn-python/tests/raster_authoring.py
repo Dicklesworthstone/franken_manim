@@ -33,6 +33,101 @@ def capture(image):
 
 
 class RasterAuthoringTests(unittest.TestCase):
+    def test_camera_capture_source_preserves_orientation_alpha_and_rendered_pixels(self):
+        camera = m.Camera(resolution=(48, 32), background_opacity=0)
+        top = m.Square(side_length=1, fill_color='#FF0000', fill_opacity=.5,
+                       stroke_width=0).shift(2 * m.UP)
+        bottom = m.Square(side_length=1, fill_color='#0000FF', fill_opacity=1,
+                          stroke_width=0).shift(2 * m.DOWN)
+        frozen = camera.capture_snapshot(top, bottom)
+        expected = np.frombuffer(frozen.pixels(), dtype=np.uint8).reshape(32, 48, 4)
+        self.assertTrue(np.any(expected[:16, :, 0] > 200))
+        self.assertTrue(np.any(expected[16:, :, 2] > 200))
+        self.assertTrue(np.any(expected[:, :, 3] == 0))
+        self.assertTrue(np.any((expected[:16, :, 3] > 100) & (expected[:16, :, 3] < 200)))
+        image = m.ImageMobject(frozen, height=3)
+        control = m.ImageMobject.from_pixel_array(expected, height=3)
+        self.assertEqual((image.pixel_width, image.pixel_height), frozen.size)
+        self.assertIsNone(image.image_path)
+        np.testing.assert_array_equal(image.get_pixel_array(), expected)
+        self.assertEqual(capture(image).png(), capture(control).png())
+        resource = m._RasterImage.from_capture(frozen)
+        self.assertEqual(resource.size, frozen.size)
+        self.assertEqual(resource.pixels(), frozen.pixels())
+        with self.assertRaises(TypeError):
+            m._RasterImage.from_capture(object())
+
+    def test_captured_scene_image_stays_frozen_across_copy_restore_and_checkpoints(self):
+        producer = m.Scene()
+        producer.camera.reset_pixel_shape(32, 24)
+        producer.camera.background_rgba = [0., 0., 0., 0.]
+        shape = m.Square(fill_color='#FF0000', fill_opacity=1, stroke_width=0)
+        producer.add(shape)
+        producer.camera.capture(shape)
+        frozen = producer.get_image()
+        expected = frozen.pixels()
+        image = m.ImageMobject(frozen, height=2)
+        image.save_state()
+        copied, serialized = image.copy(), pickle.dumps(image)
+        consumer = m.Scene()
+        consumer.add(image)
+        checkpoint = consumer.get_state()
+        old_render = capture(image).png()
+        shape.set_color('#0000FF').shift(m.RIGHT)
+        producer.camera.frame.shift(m.UP)
+        producer.camera.capture(shape)
+        updated = producer.get_image()
+        self.assertNotEqual(updated.pixels(), expected)
+        self.assertEqual(frozen.pixels(), expected)
+        self.assertIs(image.set_image(updated), image)
+        self.assertNotEqual(capture(image).png(), old_render)
+        checkpoint.restore_scene(consumer)
+        self.assertEqual(image.get_pixel_array().tobytes(), expected)
+        self.assertEqual(capture(image).png(), old_render)
+        image.set_image(updated)
+        image.restore()
+        self.assertEqual(image.get_pixel_array().tobytes(), expected)
+        for retained in (copied, pickle.loads(serialized)):
+            self.assertEqual(retained.get_pixel_array().tobytes(), expected)
+            self.assertEqual(capture(retained).png(), old_render)
+
+    def test_capture_sources_follow_subclass_live_update_and_animation_lifecycles(self):
+        camera = m.Camera(resolution=(32, 24), background_opacity=0)
+        source = m.ImageMobject(pixels())
+        frozen = camera.capture_snapshot(source)
+        hooks = []
+        class AuthoredImage(m.ImageMobject):
+            def init_points(self):
+                super().init_points()
+                hooks.append((self.pixel_width, self.pixel_height))
+                self.shift(m.RIGHT)
+        image = AuthoredImage(frozen, height=2)
+        self.assertEqual(hooks, [frozen.size])
+        records = image.data.copy()
+        source.set_image(pixels((0, 0, 255, 255)))
+        destination = camera.capture_snapshot(source)
+        scene = m.Scene()
+        scene.camera.reset_pixel_shape(32, 24)
+        scene.add(image)
+        builder = image.animate(rate_func=m.linear).set_image(destination)
+        source.set_image(pixels((0, 255, 0, 255)))
+        camera.capture(source)
+        scene.play(builder, run_time_frames=2)
+        self.assertEqual(image.get_pixel_array().tobytes(), destination.pixels())
+        np.testing.assert_array_equal(image.data, records)
+        self.assertEqual(hooks, [frozen.size])
+        ticks = []
+        def update(mob, dt):
+            if dt:
+                ticks.append(dt)
+                mob.set_image(frozen)
+        image.add_updater(update, call=False)
+        scene.wait_frames(1)
+        image.clear_updaters()
+        self.assertEqual(len(ticks), 1)
+        self.assertEqual(image.get_pixel_array().tobytes(), frozen.pixels())
+        np.testing.assert_array_equal(image.data, records)
+
     def test_array_and_file_constructors_produce_identical_native_records_and_pixels(self):
         data = pixels()
         data[0, 1] = (0, 255, 0, 91)

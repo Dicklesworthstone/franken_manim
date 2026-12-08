@@ -4,6 +4,7 @@ Array conversion is an explicit input boundary, not an image codec or renderer.
 PNG/JPEG/GIF decode natively; BMP/WebP/TIFF require explicit ``ffmpeg_bin``.
 Texture storage, revisions, copies and snapshots stay native.
 Input arrays and returned arrays never become writable aliases of live pixels.
+Camera captures reuse their immutable native pixels without an image decode.
 """
 from __future__ import annotations
 
@@ -54,6 +55,9 @@ def _source(g, value, ffmpeg_bin=None):
             raise ValueError("ffmpeg_bin must be nonempty and contain no NUL")
     if isinstance(value, g["_RasterImage"]):
         return value, None
+    capture_type = g.get("_CameraCapture")
+    if capture_type is not None and isinstance(value, capture_type):
+        return g["_RasterImage"].from_capture(value), None
     if isinstance(value, (str, os.PathLike)):
         # Resolve the filesystem protocol once, before the legacy asset resolver
         # can stringify a PathLike and lose either its path or authored error.
@@ -174,6 +178,7 @@ def install_image_authoring(native):
     def set_image(self, image, *, ffmpeg_bin=None):
         """Replace raster content, retaining geometry, UVs, opacity and identity.
 
+        Accept a frozen camera capture, uint8 array, encoded bytes or file path.
         Pixel dimensions may change without resizing or reorienting the scene
         quad. Existing copies, camera captures and checkpoints retain old pixels.
         A failed preparation does not replace the current native resource.
