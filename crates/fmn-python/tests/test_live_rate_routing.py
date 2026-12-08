@@ -6,7 +6,9 @@ Run: python -m unittest discover -s crates/fmn-python/tests -p test_live_rate_ro
 """
 from __future__ import annotations
 
+import ast
 import importlib.util
+import math
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
@@ -139,6 +141,60 @@ class Curve:
 
     def __call__(self, t):
         raise AssertionError("dispatch must not speculatively evaluate easing")
+
+
+class CatalogCombinatorRouting(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        # Exercise the real exported combinators and the actual Scene.play
+        # wire conversion. No renderer or native easing is simulated here.
+        cls.native = protocol()
+        bootstrap = _SOURCE.parents[1] / "manimlib_bootstrap.py"
+        body = ast.parse(bootstrap.read_text()).body
+        installer = next(node for node in body if getattr(node, "name", "") == "_install_rate_functions")
+        scene = next(node for node in body if getattr(node, "name", "") == "Scene")
+        play = next(node for node in scene.body if getattr(node, "name", "") == "play")
+        payload = next(node for node in play.body if getattr(node, "name", "") == "rate_payload")
+        g = vars(cls.native)
+        g.update(_math=math, _linear_rate=g["linear"], _smooth_rate=lambda x: x*x*(3-2*x),
+                 _there_and_back_rate=lambda x: 1-abs(2*x-1), _FMN_MODULE=cls.native,
+                 _ensure_module=lambda name: SimpleNamespace(__name__=name), rate_func=None)
+        exec(compile(ast.Module(body=[installer, payload], type_ignores=[]), str(bootstrap), "exec"), g)
+        g["_install_rate_functions"]()
+
+    def test_nested_stock_curve_keeps_order_and_becomes_a_native_timeline(self):
+        m = self.native
+        curve = m.squish_rate_func(m.not_quite_there(m.linear, .75), .2, .6)
+        self.assertEqual(curve(.4), .75 * ((.4 - .2) / (.6 - .2)))
+        scene = m.Scene()
+        scene.play(m.Transform(), m.FadeOut(), rate_func=curve)
+        self.assertEqual(scene.callbacks, (False, False))
+        self.assertIs(scene.received[1]["rate_func"], curve)
+        self.assertEqual(m.rate_payload(curve, "play", .7),
+                         ("composed_rate", "linear", (("scale", .75), ("squish", .2, .6))))
+        self.assertFalse(m._requires_python_animation(m.Transform(curve)))
+
+    def test_edits_custom_inputs_and_depth_keep_the_callback_lane(self):
+        m = self.native
+        calls = []
+        def stateful(x):
+            calls.append(x)
+            return x
+        curve = m.squish_rate_func(m.linear)
+        self.assertIsNotNone(m._fmn_composed_rate(curve))
+        dict(zip(curve.__code__.co_freevars, curve.__closure__))["func"].cell_contents = stateful
+        class AuthoredFloat(float):
+            def __float__(self):
+                raise AssertionError("admission coerced an authored operand")
+        deep = m.linear
+        for _ in range(32):
+            deep = m.not_quite_there(deep)
+        self.assertIsNotNone(m._fmn_composed_rate(deep))
+        for candidate in (curve, m.not_quite_there(m.linear, AuthoredFloat(.8)),
+                          m.not_quite_there(m.linear, float("nan")), m.squish_rate_func(deep)):
+            self.assertIsNone(m._fmn_composed_rate(candidate))
+            self.assertTrue(m._requires_python_animation(m.Transform(candidate)))
+        self.assertEqual(calls, [])
 
 
 class FadeRateRouting(unittest.TestCase):

@@ -624,7 +624,8 @@ def _custom_rate(g, rate):
     # must then refuse, even for stock Rotate or MoveAlongPath.
     return (rate is not None and not isinstance(rate, str)
             and not isinstance(rate, g.get("_PureRateFunction", ()))
-            and all(rate is not known for known in g["_RATE_FUNC_NAMES"]))
+            and all(rate is not known for known in g["_RATE_FUNC_NAMES"])
+            and ("_fmn_composed_rate" not in g or g["_fmn_composed_rate"](rate) is None))
 
 
 def _install_path_motion(g, PathMotion):

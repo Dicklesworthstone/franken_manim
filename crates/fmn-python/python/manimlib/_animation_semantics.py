@@ -1177,9 +1177,13 @@ def _install_matching_parts(g):
         rate = animation.rate_func
         if rate is None or isinstance(rate, str):
             return rate
-        name = g["_RATE_FUNC_NAMES"].get(rate)
-        if name is not None:
-            return name
+        for known, name in g["_RATE_FUNC_NAMES"].items():
+            if rate is known:
+                return name
+        if "_fmn_composed_rate" in g:
+            recipe = g["_fmn_composed_rate"](rate)
+            if recipe is not None:
+                return recipe
         if not callable(rate):
             raise TypeError("rate_func must be a callable or a catalog name")
         frames = max(2, int(round(g["_composition_member_run_time"](animation) * 30.0)))

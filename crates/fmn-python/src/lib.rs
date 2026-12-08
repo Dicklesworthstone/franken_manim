@@ -11926,6 +11926,44 @@ fn rate_func_from_py(value: &Bound<'_, PyAny>) -> PyResult<fmn_anim::RateFunc> {
     if let Ok(name) = value.extract::<String>() {
         return named_rate_func(&name);
     }
+    if let Ok(tuple) = value.cast::<PyTuple>()
+        && tuple.len() == 3
+        && tuple
+            .get_item(0)?
+            .extract::<String>()
+            .is_ok_and(|tag| tag == "composed_rate")
+    {
+        let name: String = tuple.get_item(1)?.extract()?;
+        let mut rate = named_rate_func(&name)?;
+        let operations = tuple.get_item(2)?;
+        let steps = operations.cast::<PyTuple>()?;
+        if steps.is_empty() || steps.len() > 32 {
+            return Err(PyValueError::new_err("composed rate needs 1 to 32 steps"));
+        }
+        for operation in steps.iter() {
+            let step = operation.cast::<PyTuple>()?;
+            let kind: String = step.get_item(0)?.extract()?;
+            rate = match (kind.as_str(), step.len()) {
+                ("scale", 2) => {
+                    let factor: f64 = step.get_item(1)?.extract()?;
+                    if !factor.is_finite() {
+                        return Err(PyValueError::new_err("rate scale must be finite"));
+                    }
+                    rate.not_quite_there(factor)
+                }
+                ("squish", 3) => {
+                    let a: f64 = step.get_item(1)?.extract()?;
+                    let b: f64 = step.get_item(2)?.extract()?;
+                    if !a.is_finite() || !b.is_finite() {
+                        return Err(PyValueError::new_err("rate squish bounds must be finite"));
+                    }
+                    rate.squish(a, b)
+                }
+                _ => return Err(PyValueError::new_err("unknown composed rate operation")),
+            };
+        }
+        return Ok(rate);
+    }
     let samples: Vec<f64> = value.extract().map_err(|_| {
         PyTypeError::new_err("rate_func must be a catalog name or a pre-sampled sequence of floats")
     })?;

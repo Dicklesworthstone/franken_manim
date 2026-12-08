@@ -13894,6 +13894,10 @@ class Scene(_SceneCore):
                 # an isolated stage, including lag, groups and time windows.
                 # Never reduce this declaration to an interpolated grid.
                 return value
+            if "_fmn_composed_rate" in globals():
+                composed = _fmn_composed_rate(value)
+                if composed is not None:
+                    return composed
             if not callable(value):
                 raise TypeError(
                     where + ": rate_func must be a callable or a catalog name"
@@ -20150,6 +20154,41 @@ def _install_rate_functions():
     def exponential_decay(t, half_life=0.1):
         return 1 - _math_local.exp(-t / half_life)
 
+    # Recover only these two shipped closure shapes. Re-read their cells at
+    # play time: authors may change a generated function's code or operands.
+    # No user callable, numeric coercion hook, or equality hook is invoked by
+    # admission. The callable itself still drives callback-bound animations.
+    squish_code = squish_rate_func(linear).__code__
+    scaled_code = not_quite_there(linear).__code__
+
+    def composed_rate(value):
+        steps = []
+        while type(value) is type(linear):
+            code = value.__code__
+            if code is not squish_code and code is not scaled_code:
+                break
+            if len(steps) >= 32:  # Choreo continuation's MAX_RATE_DEPTH
+                return None
+            try:
+                cells = {name: cell.cell_contents
+                         for name, cell in zip(code.co_freevars, value.__closure__)}
+            except ValueError:  # An authored edit emptied a closure cell.
+                return None
+            parameters = (cells["a"], cells["b"]) if code is squish_code else (cells["proportion"],)
+            if any(not (type(x) is float and _math.isfinite(x)
+                        or type(x) is int and abs(x) <= 2**53) for x in parameters):
+                return None
+            steps.append(("squish" if code is squish_code else "scale", *parameters))
+            value = cells["func"]
+        if not steps:
+            return None
+        for function, name in _RATE_FUNC_NAMES.items():
+            if value is function:
+                return ("composed_rate", name, tuple(reversed(steps)))
+        return None
+
+    globals()["_fmn_composed_rate"] = composed_rate
+
     functions = {
         "linear": linear,
         "smooth": smooth,
@@ -20179,10 +20218,9 @@ def _install_rate_functions():
     }
     module = _ensure_module("manimlib.utils.rate_functions")
     for name, function in functions.items():
-        # Only names implemented directly by fmn-core cross as names. The
-        # other Reference callables take the already-landed sampled-curve
-        # path, preserving default/parameterized semantics without a Python
-        # crossing during the segment.
+        # Catalog entries cross by name. Stock squish/scale compositions of
+        # them cross as native operators. Authored inputs keep their ordinary
+        # Python lifecycle or explicit pure-rate preparation.
         if name in native_catalog:
             _RATE_FUNC_NAMES[function] = name
         # The Reference's identity: `smooth.__name__ == "smooth"`, and pickle

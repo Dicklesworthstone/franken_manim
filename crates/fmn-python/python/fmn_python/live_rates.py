@@ -63,7 +63,8 @@ def install_live_rates(native: Any) -> None:
         # checking a rate must never evaluate it or invoke its equality hook.
         declared = g.get("_PureRateFunction", ())
         return (callable(rate) and not isinstance(rate, declared)
-                and all(rate is not known for known in g["_RATE_FUNC_NAMES"]))
+                and all(rate is not known for known in g["_RATE_FUNC_NAMES"])
+                and ("_fmn_composed_rate" not in g or g["_fmn_composed_rate"](rate) is None))
 
     def catalog(rate):
         if not isinstance(rate, str):

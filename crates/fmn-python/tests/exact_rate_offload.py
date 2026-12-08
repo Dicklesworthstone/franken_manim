@@ -627,6 +627,29 @@ def declared_rotation_matches_native_catalog(root, reproducible):
     assert frames[0] == frames[1]
 
 
+def composed_catalog_matches_exact_samples(root, reproducible):
+    frames = []
+    sources = {"exact_rate_offload.py": Path(__file__).read_bytes()} if reproducible else None
+    curve = m.not_quite_there(m.squish_rate_func(m.linear, .19, .79), .75)
+    for mode in ("catalog", "exact"):
+        scene = m.Scene()
+        directory = root / ("composed-" + mode)
+        rate = curve if mode == "catalog" else PureRateFunction(curve)
+        with scene.render_session(directory, format="png_sequence", resolution=(64, 36),
+                                  fps=24, threads=4, reproducible=reproducible, sources=sources):
+            shape = m.Square(fill_opacity=1, stroke_width=0)
+            scene.add(shape)
+            scene.play(m.Transform(shape, shape.copy().shift(2 * m.RIGHT)),
+                       run_time_frames=9, rate_func=rate)
+        stats = scene._render_performance
+        assert stats["exact_rate_segments"] == int(mode == "exact"), stats
+        assert stats["pure_play_frames"] == 9, stats
+        sequence = [path.read_bytes() for path in sorted(directory.glob("*.png"))]
+        assert len(sequence) == 9 and len(set(sequence)) > 2
+        frames.append(sequence)
+    assert frames[0] == frames[1]
+
+
 def _run_exact_rate_cases(root, reproducible):
     record_geometry_oracle_rejects_drift()
     if not reproducible:
@@ -654,6 +677,7 @@ def _run_exact_rate_cases(root, reproducible):
     errors_precede_live_scene_mutation()
     preparation_preserves_first_failure()
     declared_rotation_matches_native_catalog(root, reproducible)
+    composed_catalog_matches_exact_samples(root, reproducible)
     callback_lowering_preserves_declared_rate_refusal()
     scene_phase_hooks_refuse_exact_rehearsal_before_callbacks()
     ordinary_rates_observe_public_scene_phase_edits()
