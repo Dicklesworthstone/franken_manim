@@ -1431,6 +1431,8 @@ def _install_matching_strings(g):
     Mobject = g["Mobject"]
     StringMobject = g["StringMobject"]
 
+    stock_search = g.get("_string_longest_block")
+
     def point_ids(mobject):
         return {id(part) for part in mobject.family_members_with_points()}
 
@@ -1477,7 +1479,10 @@ def _install_matching_strings(g):
         claimed = claimed_parts(self, *keys)
         sequences = [[key for _, key in side] for side in keys]
         native_block = g.get("_string_longest_block")
-        if native_block is not None and any(type(key) is not str for side in sequences for key in side):
+        plain_keys = all(type(key) is str for side in sequences for key in side)
+        singleton_pairs = (g.get("_fmn_matching_singletons")
+                           if plain_keys and native_block is stock_search else None)
+        if native_block is not None and not plain_keys:
             # Authored span-key overrides can supply objects with their own equality.
             native_block = None
         masks = (None, None) if native_block is not None else (object(), object())
@@ -1560,6 +1565,12 @@ def _install_matching_strings(g):
                 start, other, size = native_block(*sequences)
             if size == 0:
                 break
+            if size == 1 and singleton_pairs is not None:
+                tail = singleton_pairs(keys, used)
+                if tail is not None:
+                    pairs.extend(tail)
+                    break
+                singleton_pairs = None
             claim(range(start, start + size), range(other, other + size))
         return pairs
 

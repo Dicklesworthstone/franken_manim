@@ -190,6 +190,36 @@ def install_matching(native: Any) -> None:
                 return False
         return True
 
+    def singleton_pairs(keys, used):
+        # At maximum block length one no later claim can join two slots.
+        # Plain independent leaves also need no group construction or authored
+        # callbacks while claiming. Track identity as well as key: several
+        # source spans can name the same drawable.
+        sides = [[part for part, _ in side] for side in keys]
+        if not all(independent_leaves(side, side) for side in sides):
+            return None
+        available = {}
+        for index in range(len(keys[1]) - 1, -1, -1):
+            target, key = keys[1][index]
+            if not used[1][index]:
+                available.setdefault(key, []).append(target)
+        sources, targets = set(), set()
+        result = []
+        for index, (source, key) in enumerate(keys[0]):
+            if used[0][index] or id(source) in sources:
+                continue
+            choices = available.get(key)
+            while choices and id(choices[-1]) in targets:
+                choices.pop()
+            if choices:
+                target = choices.pop()
+                result.append((source, target))
+                sources.add(id(source))
+                targets.add(id(target))
+        return result
+
+    g["_fmn_matching_singletons"] = singleton_pairs
+
     def matching_init(self, source, target, matched_pairs=(), match_animation=Transform,
                       mismatch_animation=Transform, run_time=_DefaultRunTime(2.0), lag_ratio=0, **kwargs):
         if not isinstance(source, Mobject) or not isinstance(target, Mobject):

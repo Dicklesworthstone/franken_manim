@@ -101,6 +101,31 @@ class StringPlanningTests(unittest.TestCase):
         animation = FoldedText(self.g.StringMobject("aB"), self.g.StringMobject("Ab"))
         self.assertEqual(self.pairs(animation), [("aB", "Ab")])
 
+    def test_flat_reordered_spans_finish_after_one_longest_block_search(self):
+        source = self.g.StringMobject("abcdefghijklmnopqrstuvwxyz")
+        target = self.g.StringMobject(source.text[::-1])
+        searches = []
+
+        class CountingMatcher(difflib.SequenceMatcher):
+            def find_longest_match(self, *args, **kwargs):
+                block = super().find_longest_match(*args, **kwargs)
+                searches.append(block.size)
+                return block
+
+        from types import SimpleNamespace
+        self.g._difflib = SimpleNamespace(SequenceMatcher=CountingMatcher)
+        animation = self.g.TransformMatchingStrings(source, target)
+        self.assertEqual(self.pairs(animation), [(key, key) for key in source.text])
+        self.assertEqual(searches, [1])
+
+    def test_singleton_tail_keeps_shared_drawables_and_explicit_claims_disjoint(self):
+        source, target = self.g.StringMobject("abcda"), self.g.StringMobject("adcba")
+        source.children[-1] = source.children[0]
+        target.children[-1] = target.children[0]
+        match = self.g.TransformMatchingStrings(source, target, matched_pairs=[
+            (source.children[1], target.children[3])])
+        self.assertEqual(self.pairs(match), [("b", "b"), ("a", "a"), ("c", "c"), ("d", "d")])
+
     def test_real_marker_and_correct_public_lineage(self):
         self.assertEqual(self.g.__engine__, "FrankenManim")
         animation = self.make("ab", "ba")
