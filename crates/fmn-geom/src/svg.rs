@@ -24,7 +24,7 @@
 //! | `g`, `a` (fragment hrefs only), `defs` | accepted |
 //! | `symbol` | rendered only on `use`; instance dimensions, viewBox, aspect ratio, refX/refY and inherited style are applied; viewport overflow clipping is not applied |
 //! | `use` (fragment hrefs only)                        | accepted, under `max_use_expansions` with cycle detection ([`SvgError::Cycle`]) |
-//! | `path` — M/L/H/V/C/S/Q/T/A/Z, relative + absolute  | accepted; arcs go endpoint→center (SVG F.6.5), then cubic→quad through the one error-bounded converter ([`crate::cubic`]) |
+//! | `path` — M/L/H/V/C/S/Q/T/A/Z, relative + absolute  | accepted; cubics use [`crate::cubic`], elliptical arcs use error-bounded tangent quadratics |
 //! | `rect` (incl. `rx`/`ry`), `circle`, `ellipse`, `line`, `polyline`, `polygon` | accepted |
 //! | `viewBox`, `preserveAspectRatio` (all aligns, meet/slice, `none`) | accepted |
 //! | Units `px pt pc mm cm in %` (+ unitless)           | accepted (`em`/`ex` are outside the subset → [`SvgError::Malformed`]) |
@@ -584,7 +584,7 @@ impl SvgDocument {
     }
 
     /// Parse with inherited paint defaults, explicit document budgets, and a
-    /// cubic-reduction error bound in resolved viewport coordinates.
+    /// cubic and elliptical-arc error bound in resolved viewport coordinates.
     pub fn parse_with_tolerance_and_defaults(
         bytes: &[u8],
         limits: &SvgLimits,
@@ -2573,6 +2573,7 @@ struct PathSink<'a> {
     line: usize,
     commands: &'a mut usize,
     limit: usize,
+    point_limit: usize,
     tolerance: f64,
 }
 
@@ -2718,15 +2719,17 @@ impl PathCursor<'_> {
     }
 }
 
-/// The angle from vector `u` to vector `v`, signed, in (-π, π].
-fn angle_between(u: (f64, f64), v: (f64, f64)) -> f64 {
-    let cross = u.0 * v.1 - u.1 * v.0;
-    let dot = u.0 * v.0 + u.1 * v.1;
-    scalar::atan2(cross, dot)
+/// Half the difference without overflowing the full chord. FastTwoSum's
+/// residual tells us when this half-span is exact even after translation.
+fn half_span(a: f64, b: f64) -> (f64, bool) {
+    let (x, y) = (0.5 * a, -0.5 * b);
+    let sum = x + y;
+    let (big, small) = if x.abs() >= y.abs() { (x, y) } else { (y, x) };
+    (sum, sum - big == small && x + x == a && y + y == -b)
 }
 
-/// An SVG elliptical arc, endpoint → center parameterization (SVG F.6.5),
-/// then ≤ 90° cubic segments through the one error-bounded converter.
+/// SVG F.6.5 in unit-circle coordinates, followed by tangent quadratics
+/// whose radial error is bounded *against the ellipse itself*.
 #[allow(clippy::too_many_arguments)]
 fn arc_to(
     sink: &mut PathSink,
@@ -2747,69 +2750,145 @@ fn arc_to(
     }
     rx = rx.abs();
     ry = ry.abs();
-    let rotation = rotation_deg.to_radians();
-    let (sin_phi, cos_phi) = (scalar::sin(rotation), scalar::cos(rotation));
-    let dx = (from.0 - to.0) / 2.0;
-    let dy = (from.1 - to.1) / 2.0;
+    let rotation = if rx == ry { 0.0 } else { rotation_deg % 360.0 };
+    let (sin_phi, cos_phi) = match rotation {
+        0.0 => (0.0, 1.0),
+        90.0 | -270.0 => (1.0, 0.0),
+        180.0 | -180.0 => (0.0, -1.0),
+        270.0 | -90.0 => (-1.0, 0.0),
+        degrees => {
+            let radians = degrees.to_radians();
+            (scalar::sin(radians), scalar::cos(radians))
+        }
+    };
+    let (dx, exact_x) = half_span(from.0, to.0);
+    let (dy, exact_y) = half_span(from.1, to.1);
+    let cardinal_span = if from.1 == to.1 && exact_x && (sin_phi == 0.0 || cos_phi == 0.0) {
+        Some((dx.abs(), if sin_phi == 0.0 { rx } else { ry }))
+    } else if from.0 == to.0 && exact_y && (sin_phi == 0.0 || cos_phi == 0.0) {
+        Some((dy.abs(), if sin_phi == 0.0 { ry } else { rx }))
+    } else {
+        None
+    };
     // F.6.5.1: the primed (ellipse-aligned) coordinates of the start point.
     let x1p = cos_phi * dx + sin_phi * dy;
     let y1p = -sin_phi * dx + cos_phi * dy;
-    // F.6.5.2: out-of-range radii are scaled up uniformly.
-    let lambda = (x1p * x1p) / (rx * rx) + (y1p * y1p) / (ry * ry);
-    if lambda > 1.0 {
-        let scale = lambda.sqrt();
-        rx *= scale;
-        ry *= scale;
+    // The half chord and center offset are orthogonal in the unit circle.
+    // Normalizing here avoids both fourth powers of radii and division by
+    // the square of a nearly coincident chord.
+    let nx = x1p / rx;
+    let ny = y1p / ry;
+    let scale = nx.abs().max(ny.abs());
+    let (x, y) = (nx / scale, ny / scale);
+    let chord_norm = (x * x + y * y).sqrt();
+    let half_chord = scale * chord_norm;
+    if !half_chord.is_finite() || half_chord == 0.0 {
+        return Err(geom(GeomError::ToleranceUnreachable { needed: usize::MAX }));
     }
-    // F.6.5.3: the center in primed coordinates.
-    let num = rx * rx * ry * ry - rx * rx * y1p * y1p - ry * ry * x1p * x1p;
-    let den = rx * rx * y1p * y1p + ry * ry * x1p * x1p;
-    if den == 0.0 {
-        return sink.line_to(to.0, to.1);
+    let direction = (x / chord_norm, y / chord_norm);
+    if half_chord > 1.0 {
+        rx *= half_chord;
+        ry *= half_chord;
     }
+    let corrected_diameter = half_chord > 1.0 + 8.0 * f64::EPSILON;
+    let half_chord = half_chord.min(1.0);
+    // For an exact cardinal chord, subtract the lengths before division.
+    // Near a diameter this subtraction is exact by Sterbenz's lemma, and
+    // for a diameter it gives zero exactly, without an ill-conditioned 1-h.
+    let gap = cardinal_span.map_or(1.0 - half_chord, |(d, r)| (r - d).max(0.0) / r);
+    let center_distance = (gap * (1.0 + half_chord)).sqrt();
     let sign = if large_arc == sweep { -1.0 } else { 1.0 };
-    let coef = sign * (num.max(0.0) / den).sqrt();
-    let cxp = coef * (rx * y1p) / ry;
-    let cyp = -coef * (ry * x1p) / rx;
-    // F.6.5.4: the center in user coordinates.
-    let cx = cos_phi * cxp - sin_phi * cyp + (from.0 + to.0) / 2.0;
-    let cy = sin_phi * cxp + cos_phi * cyp + (from.1 + to.1) / 2.0;
-    // F.6.5.5/6: the start angle and sweep.
-    let u = ((x1p - cxp) / rx, (y1p - cyp) / ry);
-    let v = ((-x1p - cxp) / rx, (-y1p - cyp) / ry);
-    let theta1 = angle_between((1.0, 0.0), u);
-    let mut delta = angle_between(u, v);
-    if !sweep && delta > 0.0 {
-        delta -= 2.0 * std::f64::consts::PI;
-    } else if sweep && delta < 0.0 {
-        delta += 2.0 * std::f64::consts::PI;
-    }
-    if ![cx, cy, theta1, delta].iter().all(|v| v.is_finite()) {
+    let u = (
+        half_chord * direction.0 - sign * center_distance * direction.1,
+        half_chord * direction.1 + sign * center_distance * direction.0,
+    );
+    let short_angle = 2.0 * scalar::atan2(half_chord, center_distance);
+    let angle = if large_arc {
+        std::f64::consts::TAU - short_angle
+    } else {
+        short_angle
+    };
+    let radius = rx.max(ry);
+    if !radius.is_finite() {
         return Err(SvgError::NonFinite {
             line: sink.line,
             context: "arc parameterization",
         });
     }
-    // Split into ≤ 90° segments, one κ-cubic each, through the converter.
-    let segments = (delta.abs() / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
-    let map = |u: f64, v: f64| -> (f64, f64) {
-        (
-            cx + rx * cos_phi * u - ry * sin_phi * v,
-            cy + rx * sin_phi * u + ry * cos_phi * v,
-        )
+    // Leave half the budget for f64 controls, including cancellation at the
+    // authored origin. Near a diameter, rounding of the normalized chord
+    // is amplified by d(sqrt(1 - chord²))/d(chord).
+    let extent = radius * angle.min(1.0);
+    let coordinate = from
+        .0
+        .abs()
+        .max(from.1.abs())
+        .max(to.0.abs())
+        .max(to.1.abs());
+    let conditioning = if corrected_diameter || cardinal_span.is_some() {
+        1.0
+    } else {
+        center_distance.max(f64::EPSILON.sqrt())
     };
+    let rounding = 32.0 * f64::EPSILON * coordinate + (32.0 * f64::EPSILON * extent) / conditioning;
+    if rounding > 0.5 * sink.tolerance {
+        return Err(geom(GeomError::ToleranceUnreachable { needed: usize::MAX }));
+    }
+    // For a tangent quadratic spanning 2a, its greatest radial excess is
+    // at the midpoint: (1 - cos(a))² / (2 cos(a)). For 2a ≤ π/2 this is
+    // ≤ (2a)^4 / 64. The ellipse map stretches distances by at most radius.
+    let mut segments = (angle / std::f64::consts::FRAC_PI_2).ceil().max(1.0) as usize;
+    let available = sink.point_limit.saturating_sub(sink.path.num_points()) / 2;
+    let step = loop {
+        if segments > available {
+            return Err(SvgError::TooManyPoints {
+                limit: sink.point_limit,
+            });
+        }
+        let step = angle / segments as f64;
+        let squared = step * step;
+        if radius * (squared * squared / 64.0) <= 0.5 * sink.tolerance {
+            break if sweep { step } else { -step };
+        }
+        segments *= 2;
+    };
+    // Evaluate relative to the authored start. On very shallow arcs,
+    // adding an absolute ellipse center to its rotated radius cancels.
+    let map_delta = |x: f64, y: f64| {
+        let (x, y) = (rx * x, ry * y);
+        (cos_phi * x - sin_phi * y, sin_phi * x + cos_phi * y)
+    };
+    let tangent = scalar::tan(step / 2.0);
+    let mut start = [from.0, from.1, 0.0];
     for i in 0..segments {
-        let t0 = theta1 + delta * (i as f64 / segments as f64);
-        let t1 = theta1 + delta * ((i + 1) as f64 / segments as f64);
-        let k = 4.0 / 3.0 * scalar::tan((t1 - t0) / 4.0);
-        let (s0, c0) = (scalar::sin(t0), scalar::cos(t0));
-        let (s1, c1) = (scalar::sin(t1), scalar::cos(t1));
-        let p0 = map(c0, s0);
-        let p1 = map(c0 - k * s0, s0 + k * c0);
-        let p2 = map(c1 + k * s1, s1 - k * c1);
-        let p3 = map(c1, s1);
-        let _ = p0; // the segment starts at the current point by construction
-        sink.cubic_to(p1, p2, p3)?;
+        let t0 = step * i as f64;
+        let (s, c) = (scalar::sin(t0), scalar::cos(t0));
+        let (hx, hy) = map_delta(
+            -tangent * (u.0 * s + u.1 * c),
+            tangent * (u.0 * c - u.1 * s),
+        );
+        let handle = [start[0] + hx, start[1] + hy, 0.0];
+        let end = if i + 1 == segments {
+            [to.0, to.1, 0.0]
+        } else {
+            let t = step * (i + 1) as f64;
+            let half_sine = scalar::sin(t / 2.0);
+            let cosm1 = -2.0 * half_sine * half_sine;
+            let sin = scalar::sin(t);
+            let (dx, dy) = map_delta(u.0 * cosm1 - u.1 * sin, u.1 * cosm1 + u.0 * sin);
+            [from.0 + dx, from.1 + dy, 0.0]
+        };
+        if !handle.iter().chain(&end).all(|v| v.is_finite()) {
+            return Err(SvgError::NonFinite {
+                line: sink.line,
+                context: "arc controls",
+            });
+        }
+        if handle == start || end == start {
+            return Err(geom(GeomError::ToleranceUnreachable { needed: segments }));
+        }
+        sink.path.append_points(&[handle, end]).map_err(geom)?;
+        start = end;
     }
     Ok(())
 }
@@ -2828,6 +2907,7 @@ fn parse_path_data(
         line,
         commands,
         limit,
+        point_limit,
         tolerance,
     };
     let mut cursor = PathCursor {
@@ -4347,6 +4427,107 @@ mod tests {
         let mid = path.nth_curve_point(n / 2, 0.5).expect("point");
         let r = (mid[0] * mid[0] + mid[1] * mid[1]).sqrt();
         assert!((r - 1.0).abs() < 0.01, "midpoint radius {r}");
+    }
+
+    #[test]
+    fn svg_arc_error_is_bounded_against_the_magnified_circle() {
+        let tolerance = 0.001;
+        let doc = SvgDocument::parse_with_tolerance(
+            br#"<svg><g transform="scale(100)"><path d="M10 0 a10 10 0 0 1 -10 10"/></g></svg>"#,
+            &SvgLimits::default(),
+            tolerance,
+        )
+        .expect("magnified quarter circle");
+        let arc = &doc.shapes[0].path;
+        assert_eq!(arc.points().last(), Some(&[0.0, 1000.0, 0.0]));
+        for curve in 0..arc.num_curves() {
+            for sample in 0..=16 {
+                let p = arc
+                    .nth_curve_point(curve, f64::from(sample) / 16.0)
+                    .unwrap();
+                let radius = (p[0] * p[0] + p[1] * p[1]).sqrt();
+                assert!((radius - 1000.0).abs() <= tolerance, "{p:?}: r = {radius}");
+                assert!(p[0] >= -tolerance && p[1] >= -tolerance);
+            }
+        }
+    }
+
+    #[test]
+    fn svg_arc_flags_and_rotated_ellipses_are_independent_of_source_units() {
+        // Rotation by 90° places the two cardinal endpoints on y and -x.
+        // Each flag pair chooses one of the two possible centers and a sweep.
+        for scale in [1e-90_f64, 1.0, 1e90] {
+            for (large, sweep) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let data = format!(
+                    "M0 {} A{} {scale} 90 {large} {sweep} {} 0",
+                    2.0 * scale,
+                    2.0 * scale,
+                    -scale
+                );
+                let path = parse_path_data(&data, 1, &mut 0, 2, scale * 0.0001, 4096).unwrap();
+                let (cx, cy) = if large == sweep {
+                    (-1.0, 2.0)
+                } else {
+                    (0.0, 0.0)
+                };
+                let mut length = 0.0;
+                let mut previous = (0.0, 2.0);
+                let mut signed_area = 0.0;
+                for curve in 0..path.num_curves() {
+                    for sample in 1..=8 {
+                        let p = path
+                            .nth_curve_point(curve, f64::from(sample) / 8.0)
+                            .unwrap();
+                        let (x, y) = (p[0] / scale, p[1] / scale);
+                        let radius = ((x - cx).powi(2) + ((y - cy) / 2.0).powi(2)).sqrt();
+                        assert!((radius - 1.0).abs() < 0.0001);
+                        length += ((x - previous.0).powi(2) + (y - previous.1).powi(2)).sqrt();
+                        signed_area += (previous.0 - cx) * (y - cy) - (previous.1 - cy) * (x - cx);
+                        previous = (x, y);
+                    }
+                }
+                assert_eq!(length > 4.0, large == 1);
+                assert_eq!(signed_area > 0.0, sweep == 1);
+                assert_eq!(path.last_point(), Some([-scale, 0.0, 0.0]));
+            }
+        }
+    }
+
+    #[test]
+    fn svg_arc_subdivision_respects_the_remaining_document_point_budget() {
+        let error = parse_path_data("M1 0 A1 1 0 0 1 0 1", 1, &mut 0, 2, 1e-8, 8)
+            .expect_err("eight points cannot meet the circle tolerance");
+        assert!(matches!(error, SvgError::TooManyPoints { limit: 8 }));
+    }
+
+    #[test]
+    fn svg_arc_resolves_exact_and_near_cardinal_diameters_at_tight_tolerance() {
+        let tolerance = 0.0001;
+        let path = parse_path_data(
+            "M1000 0 A1000 1000 0 1 1 -1000 0 A1000 1000 0 1 1 1000 0",
+            1,
+            &mut 0,
+            3,
+            tolerance,
+            8192,
+        )
+        .unwrap();
+        assert_eq!(path.points().first(), path.points().last());
+        for curve in 0..path.num_curves() {
+            let [x, y, _] = path.nth_curve_point(curve, 0.5).unwrap();
+            assert!(((x * x + y * y).sqrt() - 1000.0).abs() <= tolerance);
+        }
+
+        // A quarter-turned ellipse with the same x semi-axis. Its center
+        // sits slightly above the chord. Dropping that offset misses the
+        // analytic midpoint by more than the entire requested tolerance.
+        let d = 1000.0_f64 - 1e-9;
+        let data = format!("M-{d} 0 A500 1000 90 0 1 {d} 0");
+        let path = parse_path_data(&data, 1, &mut 0, 2, tolerance, 8192).unwrap();
+        let expected_y = -500.0 + 0.5 * ((1000.0 - d) * (1000.0 + d)).sqrt();
+        let midpoint = path.points()[path.num_curves()];
+        assert!(midpoint[0].abs() <= tolerance);
+        assert!((midpoint[1] - expected_y).abs() <= tolerance);
     }
 
     #[test]
