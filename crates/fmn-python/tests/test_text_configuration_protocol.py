@@ -241,6 +241,67 @@ class TextConfigurationProtocolTests(unittest.TestCase):
         self.assertEqual(source_configs, ({"weight": "bold"}, {"B": {"style": "italic"}}))
 
 
+
+class CodeFamilyFallbackProtocolTests(unittest.TestCase):
+    def setUp(self):
+        class Markup(AuthoredText):
+            def __init__(self, source, **kwargs):
+                self.constructor_source = source
+                self.constructor_options = kwargs
+                super().__init__(source, **kwargs)
+                self.recipe_at_construction = authoring.text_recipe(g, self, source)[0]
+
+        class Code(Markup):
+            pass
+
+        self.Code = Code
+        self.available = False
+        self.requests = []
+
+        def available(name):
+            self.requests.append(name)
+            return self.available
+
+        g = self.g = {"Code": Code, "_font_family_available": available, "color_to_rgb": color}
+        authoring._install_code(g)
+
+    def test_registered_or_configured_consolas_keeps_the_requested_family(self):
+        self.available = True
+        for options in ({}, {"font": "Consolas"}):
+            with self.subTest(options=options):
+                code = self.Code("print('hi')", **options)
+                self.assertEqual(code.font, "Consolas")
+                self.assertEqual(code.native_font, "Consolas")
+                self.assertEqual(code.constructor_options["font"], "Consolas")
+                self.assertEqual(code.recipe_at_construction["font"], "Consolas")
+        self.assertEqual(self.requests, ["Consolas"] * 4)
+
+    def test_unavailable_legacy_default_preserves_existing_bundled_behavior(self):
+        code = self.Code("return 1")
+        self.assertEqual((code.font, code.native_font), ("Consolas", "CM Typewriter"))
+        self.assertEqual(code.constructor_options["font"], "CM Typewriter")
+        self.assertEqual(code.recipe_at_construction["font"], "CM Typewriter")
+        blank = self.Code("return 1", font="")
+        self.assertEqual((blank.font, blank.native_font), ("", "CM Typewriter"))
+        self.assertEqual(self.requests, ["Consolas"])
+
+    def test_live_code_recipe_rechecks_the_current_catalog_without_changing_author_font(self):
+        code = self.Code("return 1")
+        self.available = True
+        options = authoring.text_recipe(self.g, code, "return 2")[0]
+        self.assertEqual(options["font"], "Consolas")
+        self.assertEqual((code.font, code.string), ("Consolas", "return 1"))
+        self.available = False
+        options = authoring.text_recipe(self.g, code, "return 3")[0]
+        self.assertEqual(options["font"], "CM Typewriter")
+        self.assertEqual((code.font, code.string), ("Consolas", "return 1"))
+
+    def test_other_family_requests_stay_intact_for_native_resolution(self):
+        code = self.Code("return 1", font="Project Mono")
+        self.assertEqual((code.font, code.native_font), ("Project Mono", "Project Mono"))
+        self.assertEqual(code.constructor_options["font"], "Project Mono")
+        self.assertEqual(self.requests, [])
+
 class BulletedListBreakProtocolTests(unittest.TestCase):
     """Real constructor and parser; native tree installation is a boundary probe."""
 

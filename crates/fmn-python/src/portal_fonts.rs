@@ -13,6 +13,9 @@ const MAX_FONT_BYTES: usize = 64 * 1024 * 1024;
 struct Catalog {
     book: Arc<FontBook>,
     active: BTreeMap<Digest, (String, usize)>,
+    fallback_base: Option<Arc<FontBook>>,
+    fallback_scopes: Vec<(u64, Arc<FontBook>)>,
+    next_fallback_scope: u64,
 }
 
 type SharedCatalog = Arc<Mutex<Catalog>>;
@@ -33,6 +36,9 @@ fn catalog() -> PyResult<SharedCatalog> {
             Arc::new(Mutex::new(Catalog {
                 book: Arc::new(book),
                 active: BTreeMap::new(),
+                fallback_base: None,
+                fallback_scopes: Vec::new(),
+                next_fallback_scope: 0,
             }))
         })))
     })
@@ -80,6 +86,81 @@ impl Drop for FontRegistration {
     }
 }
 
+#[pyclass(module = "manimlib", name = "_FontFamilyFallbackScope")]
+struct FontFamilyFallbackScope {
+    catalog: Option<SharedCatalog>,
+    token: u64,
+}
+
+#[pymethods]
+impl FontFamilyFallbackScope {
+    fn close(&mut self) {
+        let Some(catalog) = self.catalog.take() else {
+            return;
+        };
+        let mut state = catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(index) = state
+            .fallback_scopes
+            .iter()
+            .position(|(token, _)| *token == self.token)
+        else {
+            return;
+        };
+        state.fallback_scopes.remove(index);
+        let snapshot = state
+            .fallback_scopes
+            .last()
+            .map(|(_, book)| Arc::clone(book))
+            .or_else(|| state.fallback_base.take());
+        if let Some(snapshot) = snapshot {
+            // Restore only the admitted rules. Fonts can be registered or
+            // released while a project runs; restoring an entire old book
+            // would resurrect those faces or invalidate live registrations.
+            Arc::make_mut(&mut state.book).restore_family_fallbacks(&snapshot);
+        }
+    }
+}
+
+impl Drop for FontFamilyFallbackScope {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
+#[pyfunction]
+fn _font_family_fallbacks(
+    fallbacks: BTreeMap<String, String>,
+) -> PyResult<FontFamilyFallbackScope> {
+    let catalog = catalog()?;
+    let token;
+    {
+        let mut state = catalog.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut candidate = state.book.as_ref().clone();
+        candidate
+            .set_family_fallbacks(&fallbacks)
+            .map_err(super::native_error)?;
+        token = state.next_fallback_scope;
+        state.next_fallback_scope = token
+            .checked_add(1)
+            .ok_or_else(|| PyRuntimeError::new_err("font fallback scope counter exhausted"))?;
+        if state.fallback_scopes.is_empty() {
+            state.fallback_base = Some(Arc::clone(&state.book));
+        }
+        let candidate = Arc::new(candidate);
+        state.fallback_scopes.push((token, Arc::clone(&candidate)));
+        state.book = candidate;
+    }
+    Ok(FontFamilyFallbackScope {
+        catalog: Some(catalog),
+        token,
+    })
+}
+
+#[pyfunction]
+fn _font_family_available(name: &str) -> PyResult<bool> {
+    with_font_book(|book| Ok(book.family(name).is_ok()))
+}
+
 #[pyfunction]
 fn _register_font_bytes(bytes: &[u8]) -> PyResult<FontRegistration> {
     if bytes.len() > MAX_FONT_BYTES {
@@ -107,7 +188,9 @@ fn _register_font_bytes(bytes: &[u8]) -> PyResult<FontRegistration> {
 }
 
 pub(super) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
-    module.add_function(wrap_pyfunction!(_register_font_bytes, module)?)
+    module.add_function(wrap_pyfunction!(_register_font_bytes, module)?)?;
+    module.add_function(wrap_pyfunction!(_font_family_fallbacks, module)?)?;
+    module.add_function(wrap_pyfunction!(_font_family_available, module)?)
 }
 
 #[cfg(test)]

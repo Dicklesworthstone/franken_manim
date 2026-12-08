@@ -108,7 +108,7 @@ def resolve_render_configuration(native, options, width, height, fps):
     unsupported = set(explicit_overrides).intersection(_CONFIG_BOUND_AT_IMPORT) - {"render"}
     # Scope only supported constructor defaults and raster AA. Other text/tex
     # defaults and render engine/thread policy remain bound at import.
-    for section, supported in (("text", {"font"}), ("tex", {"template"}), ("render", {"aa"})):
+    for section, supported in (("text", {"font", "family_fallbacks"}), ("tex", {"template"}), ("render", {"aa"})):
         unsupported.update(
             section + "." + key
             for key in explicit_overrides.get(section, {})
@@ -118,7 +118,7 @@ def resolve_render_configuration(native, options, width, height, fps):
     if unsupported:
         raise RuntimeError("CAPABILITY: --config_file cannot rebind portal defaults for "
                            + ", ".join(unsupported)
-                           + "; camera, resolution_options, directories, file_writer, scene, text.font, tex.template, render.aa and cache are supported")
+                           + "; camera, resolution_options, directories, file_writer, scene, text.font, text.family_fallbacks, tex.template, render.aa and cache are supported")
     camera = values["camera"]
     if not options.get("_resolution_explicit"):
         selected = options.get("_quality")
@@ -296,6 +296,7 @@ class SceneSource:
             ).encode("ascii")
         self._configuration_native = None
         self._configuration_snapshots = []
+        self._font_fallback_scope = None
         # The render resolution the frame constants follow while the source
         # loads and runs (FRAME_WIDTH, ASPECT_RATIO, ...; fm-8azr). Without
         # one, a configuration's camera resolution decides.
@@ -628,10 +629,22 @@ class SceneSource:
 
         remember(live)
         values = self._configuration["values"]
+        engine = vars(native).get("_native", native)
+        fallbacks = values.get("text", {}).get("family_fallbacks", _MISSING)
+        if fallbacks is None:
+            fallbacks = {}
+        if fallbacks is not _MISSING:
+            apply_fallbacks = getattr(engine, "_font_family_fallbacks", None)
+            if callable(apply_fallbacks):
+                # Resolve at the native catalog before source code can create
+                # import-time Text/MarkupText. Keep authored family strings
+                # intact and retain registered faces when the scope closes.
+                self._font_fallback_scope = apply_fallbacks(fallbacks)
+            elif fallbacks:
+                raise RuntimeError("CAPABILITY: native text family fallbacks are unavailable")
         if self._certified_camera_input is not None:
             # Resolve the cwd camera under the source owner's effect recorder
             # so a custom_config.yml read remains a hashed, rechecked input.
-            engine = vars(native).get("_native", native)
             _merge_configuration(live["camera"], engine._reference_camera_layer())
         values["camera"]["resolution"] = tuple(values["camera"]["resolution"])
         native._portal_cli_configuration = self._configuration
@@ -642,8 +655,15 @@ class SceneSource:
         ) if key in values})
         if "render" in values and "aa" in values["render"]:
             _merge_configuration(live, {"render": {"aa": values["render"]["aa"]}})
+        if fallbacks is not _MISSING:
+            # Values already contain the resolved file layers. A previous
+            # interpreter scope must not contribute extra inactive rules.
+            live.setdefault("text", {})["family_fallbacks"] = dict(fallbacks)
 
     def _restore_configuration(self):
+        fallback_scope, self._font_fallback_scope = self._font_fallback_scope, None
+        if fallback_scope is not None:
+            fallback_scope.close()
         if self._previous_frame_resolution is not None:
             _frame_rebinder()(self._previous_frame_resolution)
             self._previous_frame_resolution = None

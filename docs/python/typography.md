@@ -42,12 +42,55 @@ raises an error. Each registered family currently supplies a single face
 for all weights and slants. Certified renders record the font bytes as a
 file input and verify their digest before publication.
 
+## Declare project font substitutions
+
+A project can keep authored family names such as `Consolas` and `Roboto` in
+its scene source while explicitly selecting available replacements. Put the
+map in the configuration file passed with `--config_file`:
+
+```yaml
+text:
+  family_fallbacks:
+    Consolas: CM Typewriter
+    Roboto: IBM Plex Sans
+    Arial: IBM Plex Sans
+```
+
+The shared native resolver applies this map to whole-object fonts, markup
+`font_family`, `t2f`, supported global/local text configuration, and `Code`.
+A real loaded family or genuine bundled alias always wins. Targets must
+directly name a family already loaded when the map is admitted; another
+substitution cannot supply a target. Nothing scans host fonts or downloads
+font files.
+
+Python's rendering front door installs the map before importing the scene
+module and restores the previous rules after the source scope ends, including
+failed imports. Registrations created or released during that scope keep
+their normal lifetimes. Existing text retains its own native font snapshot
+and geometry. The existing certified-mode refusal for `--config_file` still
+applies; this option does not extend the portal's certified config contract.
+
+Maps follow ordinary configuration-layer merging. Use
+`family_fallbacks: null` to clear inherited rules. The default configuration
+has no substitutions. A partial source configuration that omits this field
+preserves any explicitly installed enclosing native rules. A malformed map
+is rejected in full: names are limited
+to 256 UTF-8 bytes each, at most 256 rules and 64 KiB of authored name bytes.
+Normalized duplicate requests, control characters, missing targets and
+substitution chains are errors. Declaring a family replacement does not add
+glyph coverage to its target.
+
+Native Rust callers can use `TextConfig.family_fallbacks` for a render or
+`FontBook::with_family_fallbacks` / `set_family_fallbacks` on their own book.
+The native render configuration records the declared map in its effective
+configuration identity.
+
 ## Font and style contract
 
 The bundled text families are **Computer Modern**, **IBM Plex Sans**, and
 **CM Typewriter**, including the native FontBook's documented aliases. Unknown
-families fail by name; the system does not silently find a replacement in the
-host's font directories. Supported weight/slant names are `NORMAL`/`BOLD` and
+families without a declared substitution fail by name; the system does not
+silently find a replacement in the host's font directories. Supported weight/slant names are `NORMAL`/`BOLD` and
 `NORMAL`/`ITALIC`, case-insensitively. Other weight/slant names currently refuse.
 
 Whole-object font/weight/slant establish inherited character style. Inner
@@ -63,8 +106,10 @@ form takes precedence over its short alias. The existing `t2c`/`text2color`
 selector machinery continues to support its native Unicode/regex/span rules.
 A whole-object `gradient` is applied after construction, and the `t2c` map is
 applied last. Explicit VMobject style arguments keep their usual post-build
-precedence. `global_config` and `local_configs` remain named refusals: this
-surface does not claim to implement arbitrary Pango attributes.
+precedence. Supported native `global_config` and `local_configs` attributes
+share this resolver and source-span model; arbitrary Pango attributes remain
+named refusals. See [BN-05](../behavior_notes/BN-05-native-text-typesetting.md#authored-global-and-local-text-configuration)
+for the supported attributes and scope precedence.
 
 `alignment` accepts `LEFT`, `CENTER` and `RIGHT`; an empty value preserves the
 existing native left-aligned default. `lsh`/`line_spacing_height` is a positive
@@ -91,11 +136,12 @@ does not acquire the keyword's color. The Code string remains the original
 source, not generated markup; ordinary selectors, copies, reveals and string
 matching keep those native spans.
 
-The legacy Code-only default `font="Consolas"` explicitly selects **CM
-Typewriter**, the sovereign native code face. `code.font` retains the authored
-name and `code.native_font` records the selected family. This does not install
-Consolas or alias that name for general `Text`. Pass a bundled family to select
-it explicitly.
+The legacy Code-only `font="Consolas"` selection uses **CM Typewriter** when
+Consolas is unavailable and no declared substitution resolves it. A genuine
+loaded Consolas face or an explicit project rule takes precedence, including
+when Code rebuilds its glyphs. `code.font` retains the authored name. This
+compatibility default does not install Consolas or create a general Text rule.
+Pass a bundled family to select it explicitly.
 
 `default`, `friendly` and `colorful` map to the owned light palette; `monokai`,
 `vim`, `one-dark`, `dracula` and `material` map to the owned dark palette. These

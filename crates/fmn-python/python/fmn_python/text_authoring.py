@@ -180,7 +180,7 @@ def text_recipe(g, obj, source):
     size = len(source.encode("utf-8"))
     if size > _MAX_BYTES:
         raise ValueError("Text source exceeds 262144 bytes")
-    # Code's empty/Consolas names select its bundled typewriter fallback.
+    # Code owns a compatibility default after ordinary native family resolution.
     font = obj.font if isinstance(obj, g["Code"]) else typesetting_value(g, obj, "text", "font")
     if not isinstance(font, str):
         raise TypeError("Text font must be a family name")
@@ -223,7 +223,7 @@ def text_recipe(g, obj, source):
         language, theme = code_options if code_options is not None else (obj.language, obj.code_style)
         _validate_code_names(language, theme)
         options["code_language"], options["code_style"] = language, theme
-        options["font"] = "CM Typewriter" if font in ("", "Consolas") else font
+        options["font"] = _code_family(g, font)
     offsets = [0]
     for character in source:
         offsets.append(offsets[-1] + len(character.encode("utf-8")))
@@ -271,6 +271,16 @@ def apply_text_colors(obj):
     if obj.gradient:
         obj.set_color_by_gradient(*obj.gradient)
     obj.set_color_by_text_to_color_map(obj.t2c)
+
+
+def _code_family(g, font):
+    # Keep construction and live glyph rebuilds on the same native resolver.
+    # A real family or project fallback wins before Code's compatibility default.
+    available = g.get("_font_family_available")
+    legacy_default = font == "" or (
+        font == "Consolas" and not (callable(available) and available(font))
+    )
+    return "CM Typewriter" if legacy_default else font
 
 
 def _validate_code_names(language, theme):
@@ -362,9 +372,7 @@ def _install_code(g):
         if not isinstance(font, str):
             raise TypeError("Code font must be a family name")
         _validate_code_names(language, code_style)
-        # The legacy default name is an explicit Code-only compatibility
-        # policy, not OS font discovery. Record the real bundled family.
-        native_font = "CM Typewriter" if font in ("", "Consolas") else font
+        native_font = _code_family(g, font)
         source = str(code)
         if fill_color is not None:
             kwargs["fill_color"] = fill_color
@@ -392,7 +400,8 @@ def _install_code(g):
     Code.__doc__ = (
         "Syntax-highlighted literal source over native Scribe glyphs. "
         "The existing native highlighter supplies positional token colors; "
-        "Code's legacy Consolas default selects the bundled CM Typewriter. "
-        "native_font records that actual choice. Unknown languages use plain "
+        "Code's legacy Consolas default selects the bundled CM Typewriter "
+        "when no registered face or explicit family fallback resolves it. "
+        "native_font records the family request sent to Scribe. Unknown languages use plain "
         "native text, and unsupported theme/font names refuse."
     )

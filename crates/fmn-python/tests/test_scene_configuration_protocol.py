@@ -308,5 +308,144 @@ class SceneConfigurationProtocolTests(unittest.TestCase):
         self.assertEqual(scene.file_writer_config, {})
 
 
+    def font_catalog_boundary(self, initial=None):
+        rules = self.native._font_rules = dict(initial or {})
+        changes = []
+        available = {"Computer Modern", "CM Typewriter", "IBM Plex Sans"}
+
+        def apply(mapping):
+            if any(target not in available for target in mapping.values()):
+                raise ValueError("fallback target is unavailable")
+            previous = dict(rules)
+            rules.clear()
+            rules.update(mapping)
+            changes.append(("apply", dict(mapping)))
+
+            class Scope:
+                closed = False
+
+                def close(self):
+                    if not self.closed:
+                        self.closed = True
+                        rules.clear()
+                        rules.update(previous)
+                        changes.append(("restore", dict(previous)))
+
+            return Scope()
+
+        self.native._font_family_fallbacks = apply
+        return rules, changes
+
+    def test_family_fallbacks_reach_native_catalog_before_import_and_restore(self):
+        original_rules = {"Earlier": "Computer Modern"}
+        rules, changes = self.font_catalog_boundary(original_rules)
+        text = self.native.manim_config["text"] = {
+            "font": "Computer Modern", "family_fallbacks": dict(original_rules),
+        }
+        old_mapping = text["family_fallbacks"]
+        requested = {"Consolas": "CM Typewriter"}
+        self.configuration["values"]["text"] = {
+            "font": "Computer Modern", "family_fallbacks": requested,
+        }
+        self.path.write_text(
+            "import manimlib as m\n"
+            "engine = getattr(m, '_native', m)\n"
+            "at_import = dict(engine._font_rules)\n"
+            "visible = dict(m.manim_config['text']['family_fallbacks'])\n"
+            "class Lesson(m.Scene): pass\n")
+        # The installed package forwards to a distinct extension module.
+        package = ModuleType("manimlib")
+        package.__path__ = []
+        package._native = self.native
+        package.Scene = self.native.Scene
+        package.manim_config = self.native.manim_config
+        with patch.dict(sys.modules, {"manimlib": package}):
+            with self.source() as source:
+                self.assertEqual(source.module.at_import, requested)
+                self.assertEqual(source.module.visible, requested)
+                self.assertEqual(rules, requested)
+                package.manim_config["text"]["family_fallbacks"]["Consolas"] = "IBM Plex Sans"
+                self.assertEqual(rules, requested)
+            self.assertIs(package.manim_config["text"], text)
+        self.assertIs(text["family_fallbacks"], old_mapping)
+        self.assertEqual(old_mapping, original_rules)
+        self.assertEqual(rules, original_rules)
+        self.assertEqual(changes, [("apply", requested), ("restore", original_rules)])
+
+    def test_empty_family_fallback_map_clears_only_the_configured_scope(self):
+        previous = {"Consolas": "CM Typewriter"}
+        rules, changes = self.font_catalog_boundary(previous)
+        for value in ({}, None):
+            with self.subTest(value=value):
+                self.configuration["values"]["text"] = {"family_fallbacks": value}
+                with self.source():
+                    self.assertEqual(rules, {})
+                    self.assertEqual(self.native.manim_config["text"]["family_fallbacks"], {})
+                self.assertEqual(rules, previous)
+        self.assertEqual(changes, [("apply", {}), ("restore", previous)] * 2)
+
+    def test_family_fallback_admission_failure_precedes_source_effects(self):
+        previous = {"Earlier": "Computer Modern"}
+        rules, changes = self.font_catalog_boundary(previous)
+        original = deepcopy(self.native.manim_config)
+        self.native.source_ran = False
+        self.path.write_text(
+            "import manimlib as m\nm.source_ran = True\n"
+            "class Lesson(m.Scene): pass\n")
+        self.configuration["values"]["text"] = {
+            "family_fallbacks": {"Consolas": "Missing Target"},
+        }
+        with self.assertRaisesRegex(ValueError, "fallback target is unavailable"):
+            with self.source():
+                self.fail("invalid fallback mapping imported the project")
+        self.assertFalse(self.native.source_ran)
+        self.assertEqual(rules, previous)
+        self.assertEqual(self.native.manim_config, original)
+        self.assertEqual(changes, [])
+        # Failure also releases the import owner and permits the next project.
+        self.configuration["values"]["text"]["family_fallbacks"] = {}
+        with self.source():
+            self.assertTrue(self.native.source_ran)
+        self.assertEqual(rules, previous)
+
+    def test_failed_source_import_restores_native_font_rules(self):
+        previous = {"Earlier": "Computer Modern"}
+        rules, changes = self.font_catalog_boundary(previous)
+        original = deepcopy(self.native.manim_config)
+        self.configuration["values"]["text"] = {
+            "family_fallbacks": {"Consolas": "CM Typewriter"},
+        }
+        for expression in ("RuntimeError('source failed')", "KeyboardInterrupt()"):
+            with self.subTest(expression=expression):
+                self.path.write_text("raise " + expression + "\n")
+                with self.assertRaises((RuntimeError, KeyboardInterrupt)):
+                    with self.source():
+                        self.fail("failed source imported successfully")
+                self.assertEqual(rules, previous)
+                self.assertEqual(self.native.manim_config, original)
+        self.assertEqual([kind for kind, _ in changes], ["apply", "restore", "apply", "restore"])
+
+    def test_file_fallbacks_are_supported_without_widening_certified_configuration(self):
+        resolved = deepcopy(self.configuration)
+        requested = {"Consolas": "CM Typewriter"}
+        resolved["values"]["text"] = {"family_fallbacks": requested}
+        resolved["values"]["directories"] = {}
+        resolved["explicit_overrides"] = {"text": {"family_fallbacks": requested}}
+        self.native._resolved_portal_config = lambda custom, explicit: resolved
+        path = self.root / "fallbacks.yml"
+        path.write_text("text:\n  family_fallbacks:\n    Consolas: CM Typewriter\n")
+        options = {"config_file": str(path), "_resolution_explicit": True}
+        original_is_file = Path.is_file
+        with patch.object(Path, "is_file",
+                          lambda path: path.name != "custom_config.yml" and original_is_file(path)):
+            configuration, width, height, fps = resolve_render_configuration(
+                self.native, options, 72, 48, 12)
+        self.assertEqual(configuration["values"]["text"]["family_fallbacks"], requested)
+        self.assertEqual((width, height, fps), (72, 48, 12))
+        with self.assertRaisesRegex(RuntimeError, "certified configuration-file/color provenance"):
+            resolve_render_configuration(
+                self.native, dict(options, reproducible=True), 72, 48, 12)
+
+
 if __name__ == "__main__":
     unittest.main()
