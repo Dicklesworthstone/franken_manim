@@ -656,6 +656,57 @@ class ModernTexFamilies(unittest.TestCase):
         self.assertIs(formula.select_part('y')[0], formula.get_part_by_tex('y')[0])
         self.assertEqual(formula.get_part_by_tex('y')[0].get_fill_color(), m.RED)
 
+    def test_old_tex_alphabetic_sort_keeps_source_glyph_identity(self):
+        from manimlib.mobject.svg.old_tex_mobject import OldTex
+        for bound in (False, True):
+            with self.subTest(bound=bound):
+                formula = OldTex('z', 'a', 'a')
+                scene = m.Scene().add(formula) if bound else None
+                z, first_a, second_a = formula.submobjects
+                glyphs = [formula._string_submobject(i) for i in range(len(formula._string_sub_paths))]
+                formula.sort_alphabetically()
+                self.assertEqual(list(formula.submobjects), [first_a, second_a, z])
+                self.assertEqual([formula._string_submobject(i) for i in range(len(glyphs))], glyphs)
+                self.assertIs(formula.select_part('z')[0], z[0])
+                self.assertIs(formula.select_part('a', 1)[0], second_a[0])
+                if bound:
+                    self.assertIn(formula, scene.mobjects)
+
+    def test_single_string_left_to_right_sort_keeps_source_paths_and_virtual_dispatch(self):
+        from manimlib.mobject.svg.old_tex_mobject import SingleStringTex
+        class Authored(SingleStringTex):
+            def sort(self, *args, **kwargs):
+                self.sort_calls = getattr(self, 'sort_calls', 0) + 1
+                result = super().sort(*args, **kwargs)
+                if hasattr(self, 'after_sort_error'):
+                    raise self.after_sort_error
+                return result
+
+        for bound in (False, True):
+            with self.subTest(bound=bound):
+                formula = Authored('abc')
+                scene = m.Scene().add(formula) if bound else None
+                original = tuple(formula.submobjects)
+                for index, child in enumerate(original):
+                    child.set_x(-float(index))
+                self.assertEqual(formula._string_sub_paths, [[0], [1], [2]])
+                formula.organize_submobjects_left_to_right()
+                self.assertEqual(formula.sort_calls, 1)
+                self.assertEqual(tuple(formula.submobjects), original[::-1])
+                self.assertEqual(formula._string_sub_paths, [[2], [1], [0]])
+                # A failing authored hook can still have published a valid
+                # permutation. Its original exception and source identities survive.
+                for index, child in enumerate(original):
+                    child.set_x(float(index))
+                formula.after_sort_error = RuntimeError('after sorting')
+                with self.assertRaises(RuntimeError) as raised:
+                    formula.organize_submobjects_left_to_right()
+                self.assertIs(raised.exception, formula.after_sort_error)
+                self.assertEqual(tuple(formula.submobjects), original)
+                self.assertEqual(formula._string_sub_paths, [[0], [1], [2]])
+                if bound:
+                    self.assertIn(formula, scene.mobjects)
+
     def test_native_failure_does_not_publish_half_a_new_family(self):
         obj = m.Tex('x', '+', 'y')
         children = tuple(obj.submobjects)

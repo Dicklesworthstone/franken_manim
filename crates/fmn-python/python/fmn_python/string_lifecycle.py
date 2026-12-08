@@ -69,6 +69,44 @@ def initialize_string(g, obj, style):
         g["_init_native_vmobject"](obj, options)
 
 
+def sort_string_children(obj, sort, *args, **kwargs):
+    """Keep source ordinals attached to their glyphs through a public sort."""
+    paths = vars(obj).get("_string_sub_paths")
+    if not paths:
+        return sort(*args, **kwargs)
+    previous = tuple(obj.submobjects)
+    original_paths = tuple(map(tuple, paths))
+    try:
+        return sort(*args, **kwargs)
+    finally:
+        # An authored override may call the real sort and then raise.
+        # Inspect the published list in either case before passing control back.
+        _remap_sorted_paths(obj, paths, original_paths, previous)
+
+
+def _remap_sorted_paths(obj, paths, original_paths, previous):
+    current = tuple(obj.submobjects)
+    if (vars(obj).get("_string_sub_paths") is not paths or tuple(map(tuple, paths)) != original_paths
+            or len(current) != len(previous) or all(a is b for a, b in zip(previous, current))):
+        return
+
+    # Follow the actual permutation, including a subclass's sort override.
+    # Match repeated references in stable occurrence order. A hook replacing
+    # children or their metadata owns the resulting mapping.
+    positions = {}
+    for index in range(len(current) - 1, -1, -1):
+        positions.setdefault(id(current[index]), []).append(index)
+    remap = {}
+    for index, child in enumerate(previous):
+        matches = positions.get(id(child))
+        if not matches:
+            return
+        remap[index] = matches.pop()
+    obj._string_sub_paths = [
+        [remap.get(path[0], path[0]), *path[1:]] if path else [] for path in paths
+    ]
+
+
 def _reclass_leaves(g, candidate, paths, path_string_config):
     """Give each typeset leaf the Reference's class (fm-15k9).
 

@@ -10227,7 +10227,8 @@ class SingleStringTex(SVGMobject):
         return self.alignment + "\n" + expression
 
     def organize_submobjects_left_to_right(self):
-        self.sort(lambda point: point[0])
+        from fmn_python.string_lifecycle import sort_string_children
+        sort_string_children(self, self.sort, lambda point: point[0])
         return self
 
     def get_svg_string_by_content(self, content: str) -> str:
@@ -10381,7 +10382,10 @@ class OldTex(Tex):
         return self[start_index:stop_index]
 
     def sort_alphabetically(self):
-        self.submobjects.sort(key=lambda m: getattr(m, "tex_string", ""))
+        from fmn_python.string_lifecycle import sort_string_children
+        sort_string_children(
+            self, self.submobjects.sort, key=lambda part: getattr(part, "tex_string", "")
+        )
         return self
 
 
