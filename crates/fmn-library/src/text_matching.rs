@@ -410,8 +410,8 @@ fn string_pairs_remaining(
                 limit: MAX_MATCHING_COMPARISONS,
             },
         )?;
-        let (a, b, length) = if sparse_cost > dense_cost {
-            longest_common_string_block(
+        let candidates = if sparse_cost > dense_cost {
+            let block = longest_common_string_block(
                 source
                     .iter()
                     .zip(&used_source)
@@ -420,25 +420,52 @@ fn string_pairs_remaining(
                     .iter()
                     .zip(&used_target)
                     .map(|(&key, &used)| (!used).then_some(key)),
-            )
+            );
+            if block.2 == 1 {
+                // Masking cannot create an adjacency. All remaining ties are
+                // singletons in earliest-source, earliest-target order.
+                pairs.extend(tex_pairs_remaining(
+                    source,
+                    target,
+                    &used_source,
+                    &used_target,
+                ));
+                return Ok(pairs);
+            }
+            vec![block]
         } else {
-            sparse_longest_block(source, &used_source, &positions)
+            sparse_longest_blocks(source, &used_source, &positions)
         };
-        used_source[a..a + length].fill(true);
-        used_target[b..b + length].fill(true);
-        pairs.push(((a..a + length).collect(), (b..b + length).collect()));
+        // Claims can destroy an existing maximum, but cannot create one.
+        // Exhaust this round's tied maxima in the same order as repeated
+        // single-block searches. Each sparse candidate occupies its own
+        // diagonal run of equal-key probes, so these scans are also bounded
+        // by the work already charged for the round.
+        for (a, b, length) in candidates {
+            let left = a..a + length;
+            let right = b..b + length;
+            if used_source[left.clone()].contains(&true)
+                || used_target[right.clone()].contains(&true)
+            {
+                continue;
+            }
+            used_source[left.clone()].fill(true);
+            used_target[right.clone()].fill(true);
+            pairs.push((left.collect(), right.collect()));
+        }
     }
 }
 
 /// Extend only equal-key diagonals. Processing source then target positions in
 /// ascending order gives the earliest source/target tie break.
-fn sparse_longest_block(
+fn sparse_longest_blocks(
     source: &[&str],
     used_source: &[bool],
     positions: &BTreeMap<&str, Vec<usize>>,
-) -> (usize, usize, usize) {
+) -> Vec<(usize, usize, usize)> {
     let mut previous: BTreeMap<usize, usize> = BTreeMap::new();
-    let mut best = (0, 0, 0);
+    let mut best_length = 0;
+    let mut candidates = Vec::new();
     for (i, key) in source.iter().enumerate() {
         let mut current = BTreeMap::new();
         if !used_source[i] {
@@ -450,14 +477,18 @@ fn sparse_longest_block(
                     .unwrap_or(0)
                     + 1;
                 current.insert(j, length);
-                if length > best.2 {
-                    best = (i + 1 - length, j + 1 - length, length);
+                if length > best_length {
+                    best_length = length;
+                    candidates.clear();
+                }
+                if length == best_length {
+                    candidates.push((i + 1 - length, j + 1 - length, length));
                 }
             }
         }
         previous = current;
     }
-    best
+    candidates
 }
 
 fn charge_mapping_work(work: &mut usize, amount: usize) -> Result<(), TextMatchingError> {
@@ -1240,11 +1271,98 @@ mod tests {
     }
 
     #[test]
-    fn fragmented_search_still_refuses_at_the_work_limit() {
-        // Reversing distinct keys forces a separate longest-block round per key.
-        let words: Vec<_> = (0..1450).map(|i| i.to_string()).collect();
+    fn batched_matches_preserve_greedy_order_with_repeats_and_claimed_slots() {
+        let operands: Vec<_> = (0..81)
+            .map(|mut code| {
+                let mut keys = Vec::new();
+                let mut claims = Vec::new();
+                for _ in 0..4 {
+                    keys.push(if code % 3 == 0 { "a" } else { "b" });
+                    claims.push(code % 3 == 2);
+                    code /= 3;
+                }
+                (keys, claims)
+            })
+            .collect();
+        for (left, initial_left) in &operands {
+            for (right, initial_right) in &operands {
+                let (mut used_left, mut used_right) = (initial_left.clone(), initial_right.clone());
+                let mut expected = Vec::new();
+                loop {
+                    let (a, b, n) = longest_common_string_block(
+                        left.iter()
+                            .zip(&used_left)
+                            .map(|(&key, &used)| (!used).then_some(key)),
+                        right
+                            .iter()
+                            .zip(&used_right)
+                            .map(|(&key, &used)| (!used).then_some(key)),
+                    );
+                    if n == 0 {
+                        break;
+                    }
+                    used_left[a..a + n].fill(true);
+                    used_right[b..b + n].fill(true);
+                    expected.push((
+                        (a..a + n).collect::<Vec<_>>(),
+                        (b..b + n).collect::<Vec<_>>(),
+                    ));
+                }
+                assert_eq!(
+                    string_pairs_remaining(left, right, initial_left, initial_right).unwrap(),
+                    expected
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reordered_fragments_with_equal_lengths_all_match_within_budget() {
+        let words: Vec<_> = (0..6000).map(|i| i.to_string()).collect();
         let source: Vec<_> = words.iter().map(String::as_str).collect();
-        let target: Vec<_> = source.iter().rev().copied().collect();
+        for width in [1, 2, 3, 6] {
+            let target: Vec<_> = source
+                .chunks_exact(width)
+                .rev()
+                .flatten()
+                .copied()
+                .collect();
+            let pairs = string_pairs(&source, &target).unwrap();
+            assert_eq!(pairs.len(), source.len() / width);
+            for (index, (left, right)) in pairs.iter().enumerate() {
+                let a = index * width;
+                let b = source.len() - a - width;
+                assert_eq!(left, &(a..a + width).collect::<Vec<_>>());
+                assert_eq!(right, &(b..b + width).collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[test]
+    fn dense_singletons_match_repeated_glyphs_in_occurrence_order() {
+        // Different separators prevent every two-glyph match. Repeated
+        // glyphs still have distinct identities and may each be claimed once.
+        let source = ["x", "+"].repeat(1500);
+        let target = ["x", "-"].repeat(1500);
+        let pairs = string_pairs(&source, &target).unwrap();
+        assert_eq!(pairs.len(), 1500);
+        for (ordinal, (left, right)) in pairs.iter().enumerate() {
+            assert_eq!(left.as_slice(), [2 * ordinal]);
+            assert_eq!(right.as_slice(), [2 * ordinal]);
+        }
+    }
+
+    #[test]
+    fn fragmented_search_still_refuses_at_the_work_limit() {
+        // Distinct run lengths need separate searches even after batching ties.
+        let words: Vec<_> = (0..(200 * 201 / 2)).map(|i| i.to_string()).collect();
+        let source: Vec<_> = words.iter().map(String::as_str).collect();
+        let mut target = Vec::new();
+        let mut end = source.len();
+        for length in (1..=200).rev() {
+            target.extend_from_slice(&source[end - length..end]);
+            end -= length;
+        }
         assert!(matches!(
             string_pairs(&source, &target),
             Err(TextMatchingError::BudgetExceeded {
