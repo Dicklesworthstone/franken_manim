@@ -13551,14 +13551,9 @@ class Camera:
         )
 
     def init_frame(self, **config):
-        # Reference camera.py:69. Lumen's camera core binds the frame it is
-        # built from, so a constructed camera cannot swap in a fresh frame.
-        if "_core" in vars(self):
-            raise NotImplementedError(
-                "Camera.init_frame cannot replace the frame of a constructed "
-                "camera: Lumen's camera core is bound to its frame at "
-                "construction; mutate camera.frame instead"
-            )
+        # Construct before publication so an invalid recipe keeps the current
+        # frame. Every capture freezes this live frame separately from the
+        # native camera's output settings; prior image snapshots stay frozen.
         self.frame = CameraFrame(**config)
 
     def init_light_source(self):
@@ -14410,7 +14405,7 @@ class Scene(_SceneCore):
             # dispatcher key state is scoped to this scene, not process-global.
             window = _event_dispatcher()
         keys = _pinned_manim_config().key_bindings
-        frame = self.frame
+        frame = self.camera.frame
         if window.is_key_pressed(ord(keys.pan_3d)):
             ff_d_point = frame.to_fixed_frame_point(d_point, relative=True)
             ff_d_point = ff_d_point * self.pan_sensitivity
@@ -14422,7 +14417,7 @@ class Scene(_SceneCore):
     def on_mouse_drag(self, point, d_point, buttons, modifiers):
         self.mouse_drag_point.move_to(point)
         if self.drag_to_pan:
-            self.frame.shift(-_np.asarray(d_point, dtype=float))
+            self.camera.frame.shift(-_np.asarray(d_point, dtype=float))
         if _scene_event_stopped(
             EventType.MouseDragEvent,
             point=point,
@@ -14453,7 +14448,7 @@ class Scene(_SceneCore):
         if height == 0:
             return
         rel_offset = float(y_pixel_offset) / float(height)
-        self.frame.scale(
+        self.camera.frame.scale(
             1 - self.scroll_sensitivity * rel_offset,
             about_point=point,
         )
@@ -15298,13 +15293,13 @@ class InteractiveScene(Scene):
     def enable_selection(self):
         self.is_selecting = True
         self.add(self.selection_rectangle)
-        self.selection_rectangle.fixed_corner = self.frame.to_fixed_frame_point(
+        self.selection_rectangle.fixed_corner = self.camera.frame.to_fixed_frame_point(
             self.mouse_point.get_center()
         )
 
     def update_selection_rectangle(self, rect):
         p1 = rect.fixed_corner
-        p2 = self.frame.to_fixed_frame_point(self.mouse_point.get_center())
+        p2 = self.camera.frame.to_fixed_frame_point(self.mouse_point.get_center())
         rect.set_points_as_corners([
             p1, _np.array([p2[0], p1[1], 0]),
             p2, _np.array([p1[0], p2[1], 0]),

@@ -36,7 +36,8 @@ class StudioCameraGatewayTests(unittest.TestCase):
                                 to_fixed_frame_point=lambda p, relative: np.asarray(p),
                                 increment_theta=lambda v: self.calls.append(("theta", v)),
                                 increment_phi=lambda v: self.calls.append(("phi", v)))
-        self.scene = SimpleNamespace(window=None, frame=frame, pan_sensitivity=0.5,
+        self.scene = SimpleNamespace(window=None, frame=frame, camera=SimpleNamespace(frame=frame),
+                                     pan_sensitivity=0.5,
                                      mouse_point=SimpleNamespace(move_to=lambda p: None))
         self.scene.get_window = lambda: self.scene.window
 
@@ -66,6 +67,26 @@ class StudioCameraGatewayTests(unittest.TestCase):
         self.keys.add(ord("f"))
         self.move()
         self.assertEqual(self.calls, [])
+
+    def test_pan_and_orbit_follow_replacement_camera_without_rebinding_alias(self):
+        old = self.scene.frame
+        changed = []
+        current = SimpleNamespace(
+            shift=lambda p: changed.append(("shift", p.tolist())),
+            to_fixed_frame_point=lambda p, relative: np.asarray(p) / 2,
+            increment_theta=lambda v: changed.append(("theta", v)),
+            increment_phi=lambda v: changed.append(("phi", v)),
+        )
+        self.scene.camera.frame = current
+        self.scene._fmn_studio_live_input = True
+        self.keys.add(ord("f"))
+        self.move()
+        self.keys.clear()
+        self.keys.add(ord("d"))
+        self.move()
+        self.assertEqual(changed, [("shift", [-2., -4., 0.]), ("theta", -.5), ("phi", 1.)])
+        self.assertEqual(self.calls, [])
+        self.assertIs(self.scene.frame, old)
 
     def test_consumed_motion_does_not_navigate(self):
         self.scene._fmn_studio_live_input = True

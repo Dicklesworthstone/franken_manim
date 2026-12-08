@@ -39,8 +39,8 @@ def _camera_callbacks(g, scene, animations):
             stack.extend((child, False) for child in reversed(animation.animations))
         if not isinstance(getattr(animation, "mobject", None), Camera):
             continue
-        if animation.mobject is not scene.frame:
-            raise ValueError("Camera animation must target this Scene.frame")
+        if animation.mobject is not scene.camera.frame:
+            raise ValueError("Camera animation must target this Scene.camera.frame")
         # A remover only drops the frame from the scene list (fm-5wwt);
         # replacing it would change the camera's identity.
         if getattr(animation, "replace_mobject_with_target_in_scene", False):

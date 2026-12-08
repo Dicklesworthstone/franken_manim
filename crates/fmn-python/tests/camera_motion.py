@@ -26,6 +26,79 @@ def camera_samples(scene):
     return samples
 
 
+def replacement_frame_plays_native_callbacks_groups_and_reset_on_the_live_view():
+    scene = m.Scene(camera_config={"resolution": (48, 32)})
+    old = scene.frame
+    scene.camera.init_frame(frame_shape=(12, 8), center_point=(1, 0, 0))
+    live = scene.camera.frame
+    square = m.Square(fill_color=m.RED, fill_opacity=1, stroke_width=0)
+    scene.add(square)
+    before = scene.camera.capture_snapshot(square)
+    scene.play(live.animate.shift(m.RIGHT), run_time_frames=2, rate_func=m.linear)
+    close(live.get_center(), (2, 0, 0))
+    assert scene.get_image().png() != before.png()
+
+    start = live.get_center().copy()
+    callback = m.UpdateFromAlphaFunc(
+        live, lambda frame, alpha: frame.move_to(start + alpha*m.UP), rate_func=m.linear)
+    group = m.AnimationGroup(callback, square.animate.shift(m.RIGHT),
+                             group=m.Group(live, square))
+    scene.play(group, run_time_frames=2)
+    close(live.get_center(), (2, 1, 0))
+    close(square.get_center(), m.RIGHT)
+    sampled = scene.get_image().png()
+    assert sampled == scene.camera.capture_snapshot(square).png()
+    assert scene.frame is old and live is scene.camera.frame
+    close(old.get_center(), m.ORIGIN)
+
+    # A previously listed frame and another scene's active frame must both
+    # refuse before any animation starts or the clock advances.
+    time = scene.time
+    for invalid in (old, m.Scene().camera.frame):
+        try:
+            scene.play(m.Transform(invalid, invalid.copy().shift(m.RIGHT)), run_time_frames=1)
+        except ValueError as error:
+            assert "Scene.camera.frame" in str(error), error
+        else:
+            raise AssertionError("inactive camera frame was animated")
+        assert scene.time == time
+        assert scene.get_image().png() == sampled
+
+    expected = live.copy().to_default_state()
+    scene.on_key_press(ord("r"), 0)
+    close(live.get_center(), expected.get_center())
+    close(live.get_shape(), expected.get_shape())
+    close(live.get_orientation(), expected.get_orientation())
+    assert scene.camera.frame is live and scene.frame is old
+    close(old.get_center(), m.ORIGIN)
+
+
+def replacement_frame_animation_reaches_public_still_output():
+    class Replacement(m.Scene):
+        reference = False
+
+        def construct(self):
+            self.camera.init_frame(frame_shape=(12, 8), center_point=(1, 0, 0))
+            self.add(m.Square(fill_color=m.RED, fill_opacity=1, stroke_width=0))
+            if self.reference:
+                self.camera.frame.shift(m.RIGHT)
+            else:
+                self.play(self.camera.frame.animate.shift(m.RIGHT),
+                          run_time_frames=2, rate_func=m.linear)
+
+    with tempfile.TemporaryDirectory(prefix="fmn-replacement-camera-") as directory:
+        results = []
+        for reference in (False, True):
+            scene = Replacement()
+            scene.reference = reference
+            path = Path(directory) / ("reference.png" if reference else "animated.png")
+            scene.render(str(path), format="png", resolution=(48, 32), fps=8)
+            results.append(path.read_bytes())
+            assert scene.camera.frame is not scene.frame
+            close(scene.camera.frame.get_center(), (2, 0, 0))
+        assert results[0] == results[1]
+
+
 def rotation_is_absolute_at_every_native_sample():
     for cls in (m.Rotate, m.Rotating):
         for frames in (2, 4, 7):
@@ -525,7 +598,9 @@ def vintage_camera_play_matches_modern_camera():
         assert old_path.read_bytes() == new_path.read_bytes()
 
 
-_CASES = (rotation_is_absolute_at_every_native_sample,
+_CASES = (replacement_frame_plays_native_callbacks_groups_and_reset_on_the_live_view,
+          replacement_frame_animation_reaches_public_still_output,
+          rotation_is_absolute_at_every_native_sample,
           rotation_obeys_live_rates_windows_and_final_alpha,
           succession_captures_predecessor_camera_orientation,
           path_uses_true_length_and_preserves_optical_pose,

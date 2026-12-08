@@ -431,7 +431,9 @@ fn dispatch(
     // Browser coordinates are down-positive in the advertised fixed plane.
     // The native camera performs the inverse rotation, translation and zoom;
     // the existing dispatcher maps fixed-frame controls back exactly once.
-    let frame = scene.getattr("frame")?;
+    // Camera.init_frame can replace the rendered view while Scene.frame keeps
+    // its historical alias. Input must invert the view used by live capture.
+    let frame = scene.getattr("camera")?.getattr("frame")?;
     let core: Bound<'_, PyCameraFrameCore> = frame.getattr("_core")?.cast_into()?;
     let camera = core.borrow().snapshot(scene.py())?;
     let np = scene.py().import("numpy")?;

@@ -39,6 +39,31 @@ def run_camera_readback_acceptance():
     assert np.where(camera.get_pixel_array()[:, :, 3] > 128)[0].mean() > 32
     assert camera.get_raw_fbo_data() != raw and snapshot.raw_data() == raw
 
+    # A replacement view only affects later captures. Failed construction
+    # preserves both the current view and the last successful image.
+    view = m.Camera(resolution=(96, 64), background_opacity=0)
+    target = m.Square(side_length=1.0, fill_color=m.RED, fill_opacity=1, stroke_width=0).shift(2*m.RIGHT)
+    previous_image = view.capture_snapshot(target)
+    previous_bytes, previous_frame = previous_image.raw_data(), view.frame
+    assert view.init_frame(frame_shape=(6., 4.), center_point=(2., 0., 0.)) is None
+    assert view.frame is not previous_frame
+    assert view.get_raw_fbo_data() == previous_bytes
+    control = m.Camera(resolution=(96, 64), background_opacity=0,
+                       frame_config=dict(frame_shape=(6., 4.), center_point=(2., 0., 0.)))
+    control.capture(target)
+    view.capture(target)
+    assert view.get_raw_fbo_data() == control.get_raw_fbo_data()
+    assert view.get_raw_fbo_data() != previous_bytes
+    assert previous_image.raw_data() == previous_bytes
+    current_frame, current_image = view.frame, view.get_image()
+    try:
+        view.init_frame(frame_shape=(0., 4.))
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("invalid camera frame replacement must refuse")
+    assert view.frame is current_frame and view.get_image() is current_image
+
     # A point-free group and shared children must retain their Python topology.
     group = m.Group(top, m.Circle(radius=.5, fill_opacity=1, stroke_width=0))
     camera.capture(group)

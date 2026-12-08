@@ -187,6 +187,18 @@ def environment(install=True):
             self.frame = Frame()
             self.restore_calls = 0
         @property
+        def frame(self): return self._camera_frame
+        @frame.setter
+        def frame(self, value):
+            self._camera_frame = value
+            if "_camera" in vars(self):
+                self._camera.frame = value
+        @property
+        def camera(self):
+            if "_camera" not in vars(self):
+                self._camera = SimpleNamespace(frame=self.frame)
+            return self._camera
+        @property
         def mobjects(self): return list(self.roots)
         def add(self, *objects):
             self.roots.extend(objects)
@@ -393,6 +405,80 @@ class SceneStateProtocol(unittest.TestCase):
         self.assertIs(self.scene.frame, frame)
         self.assertIs(frame._core, core)
         self.assertEqual(module._camera_values(core), expected)
+
+    def test_checkpoint_does_not_construct_the_lazy_capture_camera(self):
+        first = self.state()
+        self.assertNotIn("_camera", vars(self.scene))
+        first.restore_scene(self.scene)
+        self.assertNotIn("_camera", vars(self.scene))
+
+    def test_replaced_camera_pose_records_attributes_and_callbacks_restore_with_alias(self):
+        alias = self.scene.frame
+        self.scene.camera.frame = frame = Frame()
+        core = frame._core
+        core.set_center((3., 2., 1.))
+        core.set_shape((8., 4.))
+        core.set_orientation((0., 1., 0., 0.))
+        core.make_orientation_default()
+        frame.data["point"][:] = np.arange(15).reshape(5, 3)
+        frame.label = ["saved"]
+        callback = lambda m, dt: None
+        frame.updaters.append(callback)
+        first = self.state()
+        expected, records = module._camera_values(core), frame.data.copy()
+        frame.data["point"][:] = -7
+        core.set_center((9., 8., 7.))
+        core.set_shape((2., 1.))
+        frame.label[:] = ["changed"]
+        frame.updaters.clear()
+        self.scene.frame = Frame()
+        self.scene.camera.frame = Frame()
+        first.restore_scene(self.scene)
+        self.assertIs(self.scene.frame, alias)
+        self.assertIs(self.scene.camera.frame, frame)
+        self.assertIs(frame._core, core)
+        self.assertEqual(module._camera_values(core), expected)
+        np.testing.assert_array_equal(frame.data, records)
+        self.assertEqual(frame.label, ["saved"])
+        self.assertEqual(frame.updaters, [callback])
+
+    def test_equal_pose_replacement_and_alias_changes_are_visible_to_history(self):
+        first = self.state()
+        self.scene.camera.frame = Frame()
+        self.assertFalse(first.mobjects_match(self.state()))
+        self.assertGreater(first.n_changes(first), 0)
+        second = self.state()
+        current = self.scene.camera.frame
+        self.scene.frame = Frame()
+        self.scene.camera.frame = current
+        self.assertFalse(second.mobjects_match(self.state()))
+        self.assertGreater(second.n_changes(second), 0)
+
+    def test_ignored_replacement_camera_keeps_live_identity_when_alias_restores(self):
+        alias = self.scene.frame
+        self.scene.camera.frame = frame = Frame()
+        first = self.native.SceneState(self.scene, ignore=[frame])
+        self.scene.frame = Frame()
+        self.scene.camera.frame = current = Frame()
+        current._core.set_center((5., 6., 7.))
+        first.restore_scene(self.scene)
+        self.assertIs(self.scene.frame, alias)
+        self.assertIs(self.scene.camera.frame, current)
+        self.assertEqual(current._core.center(), (5., 6., 7.))
+
+    def test_ignored_alias_stays_live_while_active_camera_is_restored(self):
+        alias = self.scene.frame
+        self.scene.camera.frame = frame = Frame()
+        frame._core.set_center((1., 2., 3.))
+        first = self.native.SceneState(self.scene, ignore=[alias])
+        self.scene.frame = current_alias = Frame()
+        current_alias._core.set_center((9., 8., 7.))
+        frame._core.set_center((4., 5., 6.))
+        first.restore_scene(self.scene)
+        self.assertIs(self.scene.frame, current_alias)
+        self.assertIs(self.scene.camera.frame, frame)
+        self.assertEqual(frame._core.center(), (1., 2., 3.))
+        self.assertEqual(current_alias._core.center(), (9., 8., 7.))
 
     def test_time_play_count_and_camera_callback_roundtrip(self):
         self.scene._time, self.scene.num_plays = 3., 4

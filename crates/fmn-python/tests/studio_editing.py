@@ -215,19 +215,30 @@ class NativeEditingTests(unittest.TestCase):
         np.testing.assert_array_equal(points, self.box.get_points())
         self.assertEqual(len(self.s.undo_stack), 1)  # Refusal adds nothing to the key's prior.
 
-    def test_fixed_frame_grab_and_resize_use_frame_not_world_coordinates(self):
+    def test_replaced_camera_frame_drives_fixed_grab_resize_and_crosshair(self):
         self.box.fix_in_frame()
-        self.s.frame.shift(m.RIGHT + 2 * m.UP).scale(2).rotate(m.PI / 2)
-        to_world = self.s.frame.from_fixed_frame_point
+        previous_frame = self.s.frame
+        self.s.camera.init_frame()
+        view = self.s.camera.frame
+        view.shift(m.RIGHT + 2 * m.UP).scale(2).rotate(m.PI / 2)
+        to_world = view.from_fixed_frame_point
         self.motion(to_world([0, 0, 0]))
         self.key("h")
         self.motion(to_world([1, 2, 0]))
         np.testing.assert_allclose(self.box.get_center(), [1, 0, 0], atol=1e-6)
+        np.testing.assert_allclose(self.s.crosshair.get_center(), [1, 2, 0], atol=1e-6)
         self.key("h", release=True)
         self.motion(to_world([2, 1, 0]))
         self.centered_resize()
         self.motion(to_world([3, 2, 0]))
         np.testing.assert_allclose([self.box.get_width(), self.box.get_height()], [4, 4], atol=1e-5)
+        np.testing.assert_allclose(self.s.crosshair.get_center(), [3, 2, 0], atol=1e-6)
+        self.key("t", release=True)
+        dispatch_live_input(self.s, "on_mouse_drag", (to_world([4, 3, 0]), np.zeros(3), 1, 0), 0)
+        np.testing.assert_allclose(self.s.crosshair.get_center(), [4, 3, 0], atol=1e-6)
+        self.assertIs(self.s.frame, previous_frame)
+        self.assertIsNot(view, previous_frame)
+        np.testing.assert_allclose(previous_frame.get_center(), [0, 0, 0], atol=1e-6)
 
     def test_mixed_coordinate_space_selection_is_refused_before_mutation(self):
         fixed = m.Square().shift(3 * m.RIGHT).fix_in_frame()
@@ -240,23 +251,33 @@ class NativeEditingTests(unittest.TestCase):
         np.testing.assert_allclose(self.box.get_center(), [0, 0, 0])
         np.testing.assert_allclose(fixed.get_center(), [3, 0, 0])
 
-    def test_rotated_camera_marquee_and_topmost_tap_project_all_bounds_corners(self):
+    def test_replaced_rotated_camera_marquee_and_tap_project_all_bounds_corners(self):
         top = m.Square(side_length=1)
         self.s.add(top)
         self.s.clear_selection()
-        self.s.frame.shift(m.RIGHT).scale(1.5).rotate(m.PI / 2)
+        previous_frame = self.s.frame
+        self.s.camera.init_frame()
+        view = self.s.camera.frame
+        view.shift(m.RIGHT).scale(1.5).rotate(m.PI / 2)
         self.motion([0, 0, 0])
         self.key("s")
+        np.testing.assert_allclose(self.s.selection_rectangle.fixed_corner,
+                                   view.to_fixed_frame_point([0, 0, 0]), atol=1e-6)
         self.key("s", release=True)
         self.assertEqual(tuple(self.s.selection), (top,))
         self.s.clear_selection()
-        center = self.s.frame.to_fixed_frame_point([0, 0, 0])
-        self.motion(self.s.frame.from_fixed_frame_point(center - np.array([1.5, 1.5, 0])))
+        center = view.to_fixed_frame_point([0, 0, 0])
+        self.motion(view.from_fixed_frame_point(center - np.array([1.5, 1.5, 0])))
         self.key("s")
-        self.motion(self.s.frame.from_fixed_frame_point(center + np.array([1.5, 1.5, 0])))
+        self.motion(view.from_fixed_frame_point(center + np.array([1.5, 1.5, 0])))
+        bounds = self.s.selection_rectangle.get_bounding_box()
+        np.testing.assert_allclose(bounds[0, :2], center[:2] - 1.5, atol=1e-6)
+        np.testing.assert_allclose(bounds[2, :2], center[:2] + 1.5, atol=1e-6)
         self.key("s", release=True)
         self.assertEqual(set(self.s.selection), {self.box, top})
         self.assertEqual(len(self.s.undo_stack), 0, "selection alone is not a geometry edit")
+        self.assertIs(self.s.frame, previous_frame)
+        self.assertIsNot(view, previous_frame)
 
     def test_shift_sweep_is_additive_and_release_does_not_toggle_collected_objects(self):
         second = m.Square(side_length=1).shift(3 * m.RIGHT)
@@ -272,14 +293,26 @@ class NativeEditingTests(unittest.TestCase):
         self.assertFalse(self.s.is_selecting)
         self.assertNotIn(self.s.selection_rectangle, self.s.mobjects)
 
-    def test_fixed_frame_tap_under_moved_camera_selects_the_visible_object(self):
+    def test_replaced_camera_frame_keeps_fixed_tap_and_sweep_aligned(self):
         self.box.fix_in_frame().shift(m.RIGHT)
         self.s.clear_selection()
-        self.s.frame.shift(4 * m.LEFT + m.UP).rotate(m.PI / 2).scale(2)
-        self.motion(self.s.frame.from_fixed_frame_point([1, 0, 0]))
+        previous_frame = self.s.frame
+        self.s.camera.init_frame()
+        view = self.s.camera.frame
+        view.shift(4 * m.LEFT + m.UP).rotate(m.PI / 2).scale(2)
+        self.motion(view.from_fixed_frame_point([1, 0, 0]))
         self.key("s")
         self.key("s", release=True)
         self.assertEqual(tuple(self.s.selection), (self.box,))
+        self.s.clear_selection()
+        self.motion(view.from_fixed_frame_point([-2, 0, 0]))
+        self.key("s", 1)
+        self.motion(view.from_fixed_frame_point([1, 0, 0]), 1)
+        self.key("s", 1, release=True)
+        self.assertEqual(tuple(self.s.selection), (self.box,))
+        self.assertFalse(self.s.is_selecting)
+        self.assertIs(self.s.frame, previous_frame)
+        self.assertIsNot(view, previous_frame)
 
     def test_pointful_scope_excludes_disabled_descendants_and_deduplicates_aliases(self):
         child = m.Square().shift(3 * m.RIGHT)
@@ -315,22 +348,27 @@ class NativeEditingTests(unittest.TestCase):
         np.testing.assert_allclose(self.box.get_center(), [0.5, 0, 0])
         self.assertFalse(self.s.redo_stack)
 
-    def test_palette_swatch_is_pickable_without_becoming_selectable_or_history_content(self):
+    def test_replaced_camera_palette_is_pickable_without_becoming_selectable_or_history_content(self):
         original = self.box.get_color()
-        self.s.frame.shift(m.RIGHT).rotate(m.PI / 2).scale(1.5)
+        previous_frame = self.s.frame
+        self.s.camera.init_frame()
+        view = self.s.camera.frame
+        view.shift(m.RIGHT).rotate(m.PI / 2).scale(1.5)
         self.key("c")
         self.assertIn(self.s.color_palette, self.s.mobjects)
         self.assertNotIn(self.s.color_palette, self.s.get_selection_search_set())
         self.assertEqual(len(self.s.undo_stack), 1)  # Reference :450-455 saves before the palette.
         swatch = next(s for s in self.s.color_palette if s.get_color() != original)
         expected = swatch.get_color()
-        world = self.s.frame.from_fixed_frame_point(swatch.get_center())
+        world = view.from_fixed_frame_point(swatch.get_center())
         self.s.choose_color(world)
         self.assertEqual(self.box.get_color(), expected)
         self.assertNotIn(self.s.color_palette, self.s.mobjects)
         self.key("z", 2)
         self.assertEqual(self.box.get_color(), original)
         self.assertNotIn(self.s.color_palette, self.s.mobjects)
+        self.assertIs(self.s.frame, previous_frame)
+        self.assertIs(self.s.camera.frame, view)
 
     def test_qualified_class_alias_and_keyword_restore_keep_the_public_contract(self):
         from manimlib.scene.interactive_scene import InteractiveScene

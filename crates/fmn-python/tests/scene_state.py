@@ -275,6 +275,35 @@ def camera_pose_and_callbacks():
     assert len(frame.updaters) == 1 and frame.updaters[0] is rotate
     assert scene.mobjects == [frame]
 
+    # Camera.init_frame replaces the rendered view without rebinding the
+    # historical scene alias or adding the replacement as a drawable root.
+    scene = m.Scene()
+    alias, camera = scene.frame, scene.camera
+    camera.reset_pixel_shape(96, 54)
+    camera.init_frame(frame_shape=(64 / 9, 4), center_point=(2, 1, 0))
+    active, active_core = camera.frame, camera.frame._core
+    active.add_updater(rotate, call=False)
+    active.label = {"offset": np.array([1., 2.])}
+    square = m.Square(fill_color=m.RED, fill_opacity=1, stroke_width=0).move_to((2, 1, 0))
+    scene.add(square)
+    expected_pixels = camera.capture_snapshot(*scene.mobjects).pixels()
+    records = active.data.copy()
+    state = scene.get_state()
+    active.shift(3 * m.LEFT).scale(.5)
+    active.updaters.clear()
+    active.label["offset"][:] = 9
+    camera.init_frame(center_point=(-3, -2, 0))
+    assert camera.capture_snapshot(*scene.mobjects).pixels() != expected_pixels
+    state.restore_scene(scene)
+    assert scene.frame is alias and camera.frame is active and active._core is active_core
+    assert active not in scene.mobjects and alias in scene.mobjects
+    close(active.get_center(), (2, 1, 0))
+    close(active.get_shape(), (64 / 9, 4))
+    np.testing.assert_array_equal(active.data, records)
+    np.testing.assert_array_equal(active.label["offset"], [1., 2.])
+    assert active.updaters == [rotate]
+    assert camera.capture_snapshot(*scene.mobjects).pixels() == expected_pixels
+
 
 def native_clock_and_bytes():
     scene, square = m.Scene(), m.Square()
@@ -296,7 +325,9 @@ def native_clock_and_bytes():
 def repeated_history():
     scene, square = m.Scene(), m.Square()
     scene.add(square)
-    frame, core = scene.frame, scene.frame._core
+    alias = scene.frame
+    scene.camera.init_frame()
+    frame, core = scene.camera.frame, scene.camera.frame._core
     for x in (0., 1., 2.):
         square.set_x(x)
         frame.set_x(x / 2)
@@ -311,7 +342,7 @@ def repeated_history():
         scene.redo()
         close(square.get_x(), x)
         close(frame.get_x(), x / 2)
-    assert scene.frame is frame and frame._core is core
+    assert scene.frame is alias and scene.camera.frame is frame and frame._core is core
 
 
 def history_branch_and_limit():

@@ -36,7 +36,7 @@ def install_interactive_editing(native: Any) -> None:
 
     def pointer(scene, point, fixed):
         point = np.asarray(g["_vec3"](point))
-        return scene.frame.to_fixed_frame_point(point) if fixed else point
+        return scene.camera.frame.to_fixed_frame_point(point) if fixed else point
 
     def remember(scene, gesture=None):
         if gesture is None or not gesture.saved:
@@ -152,7 +152,7 @@ def install_interactive_editing(native: Any) -> None:
     def edit_motion(self, point):
         crosshair = getattr(self, "crosshair", None)
         if crosshair is not None:
-            crosshair.move_to(self.frame.to_fixed_frame_point(point))
+            crosshair.move_to(self.camera.frame.to_fixed_frame_point(point))
         gesture = self.__dict__.get("_fmn_edit_gesture")
         if gesture is not None:
             if gesture.kind == "grab":
@@ -180,7 +180,7 @@ def install_interactive_editing(native: Any) -> None:
             Scene.on_mouse_drag(self, point, d_point, buttons, modifiers)
             crosshair = getattr(self, "crosshair", None)
             if crosshair is not None:
-                crosshair.move_to(self.frame.to_fixed_frame_point(point))
+                crosshair.move_to(self.camera.frame.to_fixed_frame_point(point))
 
     def projected_bounds(scene, mob):
         # Transform ALL eight native bounding-box corners. Transforming only
@@ -189,7 +189,7 @@ def install_interactive_editing(native: Any) -> None:
         bounds = mob.get_bounding_box()
         corners = np.array(list(product(*zip(bounds[0], bounds[2]))))
         if not mob.is_fixed_in_frame():
-            corners = np.array([scene.frame.to_fixed_frame_point(point) for point in corners])
+            corners = np.array([scene.camera.frame.to_fixed_frame_point(point) for point in corners])
         if not np.isfinite(corners).all():
             raise ValueError("selection requires finite projected bounds")
         return corners[:, :2].min(axis=0), corners[:, :2].max(axis=0)
@@ -226,7 +226,7 @@ def install_interactive_editing(native: Any) -> None:
         self.toggle_from_selection(*additions)
 
     def handle_sweeping_selection(self, point):
-        fixed = self.frame.to_fixed_frame_point(point)[:2]
+        fixed = self.camera.frame.to_fixed_frame_point(point)[:2]
         for mob in reversed(self.get_selection_search_set()):
             low, high = projected_bounds(self, mob)
             if np.all(fixed >= low - g["_SMALL_BUFF"]) and np.all(fixed <= high + g["_SMALL_BUFF"]):
@@ -234,7 +234,7 @@ def install_interactive_editing(native: Any) -> None:
                 break
 
     def choose_color(self, point):
-        fixed = self.frame.to_fixed_frame_point(point)[:2]
+        fixed = self.camera.frame.to_fixed_frame_point(point)[:2]
         # The palette is deliberately unselectable but must remain pickable.
         # Include its actual native swatches, not a duplicate color lookup.
         candidates = [member for root in self.mobjects

@@ -2175,12 +2175,12 @@ def _install_camera_choreography(g):
     def validate_camera(scene, animation):
         if getattr(animation, "_fmn_allow_camera_callback", False):
             return
-        if animation.mobject is not scene.frame:
-            raise ValueError("Camera animation must target this Scene.frame")
+        if animation.mobject is not scene.camera.frame:
+            raise ValueError("Camera animation must target this Scene.camera.frame")
         # A remover only drops the frame from the scene list, as in the
         # Reference (FadeOut(Group(*self.mobjects)) fades it with the rest);
-        # Scene.frame stays the camera (fm-6l2i, fm-5wwt). Replacing it would
-        # change the camera's identity.
+        # Camera.frame keeps its identity (fm-6l2i, fm-5wwt). Replacing it
+        # through an animation would change the camera's identity.
         if getattr(animation, "replace_mobject_with_target_in_scene", False):
             raise NotImplementedError("Camera animation cannot replace the scene's camera identity")
         if not getattr(animation, "_native_kind", None):
@@ -2473,7 +2473,7 @@ def _install_camera_choreography(g):
                         # The camera has no Stage owner, so the group is not
                         # staged; each member's own animation drives it, the
                         # frame's on the camera track (fm-5wwt).
-                        if any(camera is not self.frame or camera not in root.submobjects
+                        if any(camera is not self.camera.frame or camera not in root.submobjects
                                for camera in cameras):
                             raise ValueError("A composition's drawable group cannot contain CameraFrame")
                         contexts.append((animation, "_fmn_unstaged_root",

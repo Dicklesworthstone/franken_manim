@@ -144,12 +144,30 @@ class CameraCallbackTests(unittest.TestCase):
         driver.finish()
         self.assertFalse(self.scene.frame._is_bound())
 
+    def test_callback_driver_uses_current_camera_after_replacement(self):
+        old = self.scene.frame
+        current = self.g["CameraFrame"]()
+        self.scene.camera.frame = current
+        animation = self.callback(lambda frame, alpha: frame.shift((alpha, 0., 0.)),
+                                  mob=current)
+        driver = self.g["_fmn_make_camera_driver"](self.scene, animation)
+        self.assert_unmarked(animation)
+        driver.begin()
+        driver.interpolate(.5)
+        np.testing.assert_allclose(current.get_center(), (.5, 0., 0.))
+        driver.finish()
+        self.assertIs(self.scene.frame, old)
+        np.testing.assert_array_equal(old.get_center(), (0., 0., 0.))
+        with self.assertRaisesRegex(ValueError, "Scene.camera.frame"):
+            self.scene.play(self.callback(lambda *args: self.fail("stale callback began")))
+        self.assertEqual(self.scene.calls, [])
+
     def test_later_foreign_camera_is_rejected_before_any_begin(self):
         seen = []
         first = self.callback(lambda *args: seen.append(args))
         second = self.callback(lambda *args: seen.append(args), mob=self.g["CameraFrame"]())
         second._fmn_allow_camera_callback = True
-        with self.assertRaisesRegex(ValueError, "this Scene.frame"):
+        with self.assertRaisesRegex(ValueError, "this Scene.camera.frame"):
             self.scene.play(first, self.Group(second))
         self.assertEqual(seen, [])
         self.assertEqual(self.scene.calls, [])
@@ -160,7 +178,7 @@ class CameraCallbackTests(unittest.TestCase):
     def test_foreign_driver_cannot_reuse_an_admission_flag(self):
         animation = self.move(4.)
         animation._fmn_allow_camera_callback = True
-        with self.assertRaisesRegex(ValueError, "this Scene.frame"):
+        with self.assertRaisesRegex(ValueError, "this Scene.camera.frame"):
             self.g["_fmn_make_camera_driver"](self.g["Scene"](), animation)
         self.assertTrue(animation._fmn_allow_camera_callback)
 

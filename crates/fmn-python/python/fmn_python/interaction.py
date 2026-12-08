@@ -175,7 +175,7 @@ def _install_dispatcher(g):
                 # World input is projected by the existing native CameraFrame
                 # API for fixed-frame controls. No second coordinate model.
                 data = dict(event_data)
-                frame = context.scene.frame
+                frame = context.scene.camera.frame
                 data["point"] = frame.to_fixed_frame_point(event_data["point"])
                 if "d_point" in data:
                     data["d_point"] = frame.to_fixed_frame_point(data["d_point"], relative=True)

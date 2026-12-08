@@ -209,6 +209,7 @@ def environment():
     class Scene:
         def __init__(self, fps=4):
             self.frame, self.roots, self.cores, self.events = CameraFrame(), [], [], []
+            self.camera = SimpleNamespace(frame=self.frame)
             self.samples, self.calls, self.fps, self.elapsed = [], [], fps, 0.
             self.updater = None
         def _adopt(self, root):
@@ -305,6 +306,24 @@ class CameraChoreographyTests(unittest.TestCase):
         animation = self.Transform(obj, obj.copy())
         self.assertEqual(self.scene.play(animation), "original")
         self.assertIs(self.scene.calls[0][1][0], animation)
+
+    def test_driver_uses_replacement_camera_identity_and_refuses_old_alias(self):
+        old = self.scene.frame
+        current = self.Frame()
+        self.scene.camera.frame = current
+        animation = self.Transform(current, current.copy().shift((2, 0, 0)),
+                                   rate_func=self.g["linear"])
+        driver = self.g["_fmn_make_camera_driver"](self.scene, animation)
+        driver.begin()
+        driver.interpolate(.5)
+        np.testing.assert_allclose(current.get_center(), (1, 0, 0))
+        driver.finish()
+        np.testing.assert_allclose(current.get_center(), (2, 0, 0))
+        np.testing.assert_array_equal(old.get_center(), (0, 0, 0))
+        self.assertIs(self.scene.frame, old)
+        with self.assertRaisesRegex(ValueError, "Scene.camera.frame"):
+            self.g["_fmn_make_camera_driver"](self.scene, self.Transform(old, old.copy()))
+
     def test_top_level_camera_duration_uses_native_clock(self):
         animation = self.camera_move(4, run_time=2)
         core = self.scene.frame._core
@@ -463,7 +482,7 @@ class CameraChoreographyTests(unittest.TestCase):
         self.assertFalse(self.scene._fmn_camera_play_active)
     def test_wrong_scene_camera_is_rejected_before_mutation(self):
         other = self.Frame()
-        with self.assertRaisesRegex(ValueError, "this Scene.frame"):
+        with self.assertRaisesRegex(ValueError, "this Scene.camera.frame"):
             self.scene.play(self.Transform(other, other.copy()))
         self.assertEqual(self.scene.roots, [])
         self.assertEqual(self.scene.calls, [])

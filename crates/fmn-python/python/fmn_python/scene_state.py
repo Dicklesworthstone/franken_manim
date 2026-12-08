@@ -98,6 +98,13 @@ def _camera_values(core):
             core.field_of_view(), core.euler_axes(), tuple(default.orientation()))
 
 
+def _active_frame(scene):
+    # A checkpoint must not construct the lazy capture camera. Once present,
+    # its frame can differ from the historical Scene.frame alias.
+    camera = vars(scene).get("_camera")
+    return scene.frame if camera is None else camera.frame
+
+
 def _restore_camera(core, values):
     center, shape, orientation, fovy, axes, default_orientation = values
     # The native checkpoint (or become for a partial snapshot) has already
@@ -133,10 +140,13 @@ def install_scene_state(native: Any) -> None:
         all_roots = tuple(scene.mobjects)
         roots = tuple(root for root in all_roots if id(root) not in ignored)
         members = _family(roots)
-        frame = scene.frame
+        alias, frame = scene.frame, _active_frame(scene)
+        self._scene_frame = None if id(alias) in ignored else alias
         attribute_members = list(members)
-        if id(frame) not in ignored and all(frame is not member for member in members):
-            attribute_members.append(frame)
+        for candidate in (alias, frame):
+            if (id(candidate) not in ignored
+                    and all(candidate is not member for member in attribute_members)):
+                attribute_members.append(candidate)
         self._attribute_members = tuple(attribute_members)
         self._attributes, self._uniforms = scene_attributes.capture_projection(attribute_members, np)
         self._scene, self.time, self.num_plays = scene, scene.get_time(), int(scene.num_plays)
@@ -206,6 +216,8 @@ def install_scene_state(native: Any) -> None:
                     _projection(other_values, other_uniforms, ids)))
 
     def camera_matches(self, other):
+        if self._scene_frame is not other._scene_frame:
+            return False
         a, b = self._camera_snapshot, other._camera_snapshot
         if a is None or b is None:
             return a is b
@@ -249,9 +261,12 @@ def install_scene_state(native: Any) -> None:
                             _projection(live, live_uniforms,
                                         [key for key, _ in self._root_topologies[id(mob)]]))
                         for mob, saved in self.mobjects_to_copies.items())
+            count += int(self._scene_frame is not None
+                         and self._scene.frame is not self._scene_frame)
             if self._camera_snapshot is not None:
                 frame, values, callbacks = self._camera_snapshot
-                count += int(not _same_value(np, values, _camera_values(frame._core))
+                count += int(_active_frame(self._scene) is not frame
+                             or not _same_value(np, values, _camera_values(frame._core))
                              or not _same_value(np, self._camera_records, frame.data)
                              or len(callbacks) != len(frame.updaters)
                              or any(a is not b for a, b in zip(callbacks, frame.updaters))
@@ -323,9 +338,19 @@ def install_scene_state(native: Any) -> None:
             if uniforms[id(member)] is not None:
                 member.uniforms._extras = uniforms[id(member)]
         scene_attributes.restore(self._attribute_members, prepared)
+        camera = vars(scene).get("_camera")
+        current_frame = None if camera is None else camera.frame
+        if self._scene_frame is not None:
+            # The public alias setter also updates an existing capture camera.
+            # Restore that alias without losing the independently saved view,
+            # or changing a view explicitly excluded from this checkpoint.
+            scene.frame = self._scene_frame
         if self._camera_snapshot is not None:
             frame, values, updaters = self._camera_snapshot
-            scene.frame = frame
+            if camera is None and frame is not self._scene_frame:
+                camera = scene.camera
+            if camera is not None:
+                camera.frame = frame
             # A replacement camera can still be detached, and partial states
             # can omit an unlisted frame from their become walk. Its records
             # then need explicit restoration. For a checkpoint-owned frame
@@ -339,6 +364,8 @@ def install_scene_state(native: Any) -> None:
                 current[:] = records
             _restore_camera(frame._core, values)
             frame.updaters[:] = updaters
+        elif camera is not None:
+            camera.frame = current_frame
 
     for name, function in {
         "__init__": initialize, "__eq__": equals, "mobjects_match": mobjects_match,

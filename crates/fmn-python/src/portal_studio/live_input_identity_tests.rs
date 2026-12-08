@@ -21,6 +21,104 @@ fn frame(worker: &mut LiveWorker) -> Vec<u8> {
 }
 
 #[test]
+fn portal_studio_replaced_camera_frame_keeps_controls_and_navigation_aligned() {
+    crate::with_python_test_module("live replacement camera", |py, _module, globals| {
+        let source = std::ffi::CString::new(
+            r#"
+import numpy as np
+import manimlib as m
+hits = []
+def clicked(mob):
+    hits.append(mob)
+    mob.set_fill(m.GREEN)
+s = m.Scene()
+s._begin_studio_capture('Live', '11'*32, '22'*32, 96, 54, 8, 1, 0, 8, 1024*1024)
+s.camera._core.set_pixel_shape(96, 54)
+s.camera.fps = 8
+previous_frame = s.frame
+s.camera.init_frame(frame_shape=(64/9, 4), center_point=(3, 1, 0))
+world = m.Square(side_length=.7, fill_color=m.RED, fill_opacity=1, stroke_width=0)
+world.move_to((3, 1, 0))
+fixed = m.Square(side_length=.7, fill_color=m.BLUE, fill_opacity=1, stroke_width=0)
+fixed.shift(2*m.LEFT + m.UP).fix_in_frame()
+s.add(m.Button(world, clicked), m.Button(fixed, clicked))
+s.drag_to_pan = True
+s.scroll_sensitivity = 1
+s.wait_frames(2)
+assert s.frame is previous_frame and s.camera.frame is not previous_frame
+"#,
+        )
+        .unwrap();
+        py.run(source.as_c_str(), Some(globals), Some(globals))
+            .unwrap();
+        let scene = globals
+            .get_item("s")
+            .unwrap()
+            .unwrap()
+            .cast_into::<PyScene>()
+            .unwrap();
+        let mut worker = LiveWorker::new(&scene).unwrap();
+        assert_eq!(worker.frame_count().unwrap(), 2);
+        let events = [
+            EventPayload::MousePress {
+                point: [0.0; 3],
+                button: MouseButton::Left,
+                modifiers: Modifiers::NONE,
+            },
+            EventPayload::MousePress {
+                point: [-2.0, -1.0, 0.0],
+                button: MouseButton::Left,
+                modifiers: Modifiers::NONE,
+            },
+            EventPayload::MouseDrag {
+                point: [0.0; 3],
+                delta: [2.0, 0.0, 0.0],
+                button: MouseButton::Left,
+                modifiers: Modifiers::NONE,
+            },
+            EventPayload::MouseScroll {
+                point: [0.0; 3],
+                offset: [0.0, -9.0],
+                modifiers: Modifiers::NONE,
+            },
+        ];
+        let mut previous = frame(&mut worker);
+        for (revision, event) in events.into_iter().enumerate() {
+            let command = studio_input_command(
+                "Live",
+                &StudioInput {
+                    frame: 1,
+                    revision: revision as u64,
+                    target: None,
+                    event,
+                },
+            )
+            .unwrap();
+            worker
+                .handle(SupervisorRequest::Play {
+                    scene: "Live".into(),
+                    command,
+                })
+                .unwrap();
+            let current = frame(&mut worker);
+            assert_ne!(
+                previous, current,
+                "input {revision} did not change the view"
+            );
+            previous = current;
+        }
+        py.run(
+            c"assert hits == [world, fixed]\nassert s.frame is previous_frame\nnp.testing.assert_allclose(previous_frame.get_center(), (0, 0, 0), atol=1e-6)\nnp.testing.assert_allclose(s.camera.frame.get_center(), (2, 1, 0), atol=1e-6)\nassert abs(s.camera.frame.get_height() - 4*(1-9/54)) < 1e-6",
+            Some(globals),
+            Some(globals),
+        )
+        .unwrap();
+        assert!(worker.failed.is_none());
+        scene.call_method0("_abort_render").unwrap();
+    });
+}
+
+#[test]
 fn portal_studio_live_input_identity_preserves_the_last_good_frame() {
     for mode in ["before", "callback", "updater", "advance"] {
         crate::with_python_test_module("live input identity", |py, _module, globals| {

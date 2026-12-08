@@ -23512,7 +23512,6 @@ _gl_refused = {
     "blit": lambda: _cam.blit(),
     "get_fbo": lambda: _cam.get_fbo(),
     "get_texture": lambda: _cam.get_texture(),
-    "get_raw_fbo_data": lambda: _cam.get_raw_fbo_data(np.uint8),
 }
 _gl_results = {name: _raises(fn, Exception) for name, fn in _gl_refused.items()}
 _check("gl surface refuses toward lumen", all(_gl_results.values()))
@@ -23521,18 +23520,18 @@ _cam.capture()
 _pixels = _cam.get_pixel_array()
 _check("camera readback is real RGBA", _pixels.shape == (720, 1280, 4)
        and _pixels.dtype == np.uint8)
-_img_refused = False
-try:
-    _cam.get_image()
-except Exception as error:
-    _img_refused = "Lumen" in str(error)
-_check("Pillow image surface remains separate", _img_refused)
+_check("raw camera readback keeps framebuffer row order",
+       _cam.get_raw_fbo_data() == _pixels[::-1].tobytes())
+_image = _cam.get_image()
+_check("camera image exposes the last immutable native capture",
+       _image is _cam.get_image()
+       and _image.size == tuple(_cam.get_pixel_shape())
+       and _image.pixels() == _pixels.tobytes())
 _check("window framebuffer switching refuses headlessly",
        _raises(lambda: _cam.use_window_fbo(), bridge_errors.CapabilityError))
 _frame_before = _cam.frame
-_check("a constructed camera refuses a frame swap and keeps its frame",
-       _raises(lambda: _cam.init_frame(), NotImplementedError)
-       and _cam.frame is _frame_before)
+_check("a constructed camera can publish a fresh frame",
+       _cam.init_frame() is None and _cam.frame is not _frame_before)
 _light_before = _cam.light_source
 _check("init_light_source rebuilds the light at light_source_position",
        _cam.init_light_source() is None

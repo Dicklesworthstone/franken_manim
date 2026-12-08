@@ -1652,7 +1652,10 @@ mod tests {
     fn production_camera_readback_acceptance_suite() {
         let cases = super::run_portal_gauntlet_scene_readback()
             .expect("native camera readback preserves scene state and pixels");
-        assert_eq!(cases, 22, "native updater and snapshot reuse cases must run");
+        assert_eq!(
+            cases, 22,
+            "native updater and snapshot reuse cases must run"
+        );
     }
 
     /// fm-5wq.46: the semantic witness through the portal's scene render and

@@ -277,6 +277,17 @@ These are alternate representations of the same presentation pixels. PNG
 bytes and pixel arrays remain top-row-first. Unsupported dtypes fail before
 a pending sampled frame is consumed.
 
+`camera.init_frame(**config)` replaces the live view after construction. It
+validates the new frame before publishing it, and existing captures keep their
+original pixels. Camera animations, Studio pointer input, navigation, selection,
+and editing all use that current view. Scene checkpoints preserve its identity,
+pose, records, attributes, and updaters through undo and redo.
+
+When replacing a scene's camera this way, `scene.frame` retains its historical
+alias. Use `scene.camera.frame` to animate or manipulate the active view; camera
+animations targeting an inactive frame fail before playback. Checkpoint restore
+preserves the historical alias and active camera frame independently.
+
 ## Shared raster tuning
 
 Standard Python file rendering uses the shared raster-profile cache. At the

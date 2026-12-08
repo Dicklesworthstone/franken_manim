@@ -123,7 +123,10 @@ class Scene:
         class Frame:
             def to_fixed_frame_point(self, point, relative=False):
                 return _np.asarray(point).copy()
-        self.frame = Frame()
+        class Camera:
+            pass
+        self.camera = Camera()
+        self.frame = self.camera.frame = Frame()
     def add(self, *objects):
         self.mobjects.extend(objects)
         return self
@@ -398,7 +401,7 @@ class InputTests(unittest.TestCase):
         class Frame:
             def to_fixed_frame_point(self, point, relative=False):
                 return np.asarray(point) / 2 if relative else (np.asarray(point) - [10, 0, 0]) / 2
-        scene.frame = Frame()
+        scene.frame = scene.camera.frame = Frame()
         scene.on_mouse_press([10, 0, 0], 1, 0)
         original = np.array([14., 0, 0])
         scene.on_mouse_drag(original, [4, 0, 0], 1, 0)
@@ -408,6 +411,22 @@ class InputTests(unittest.TestCase):
         np.testing.assert_equal(original, [14, 0, 0])
         self.assertEqual(scene.events, [])
 
+    def test_fixed_controls_follow_replaced_camera_frame_without_rebinding_scene_alias(self):
+        obj, seen = self.Mob().move_to([3, 1, 0]), []
+        obj.fixed = True
+        self.listen(obj, self.Event.MousePressEvent, lambda m, e: seen.append(e["point"]))
+        scene = self.Scene().add(obj)
+        previous_frame = scene.frame
+        class Frame:
+            def to_fixed_frame_point(self, point, relative=False):
+                return np.asarray(point) / 2 if relative else (np.asarray(point) - [6, 2, 0]) / 2
+        scene.camera.frame = Frame()
+        scene.on_mouse_press([12, 4, 0], 1, 0)
+        self.assertEqual(len(seen), 1)
+        np.testing.assert_equal(seen[0], [3, 1, 0])
+        self.assertIs(scene.frame, previous_frame)
+        self.assertIsNot(scene.camera.frame, previous_frame)
+
     def test_world_controls_are_not_camera_projected(self):
         obj, seen = self.Mob().move_to([10, 0, 0]), []
         self.listen(obj, self.Event.MousePressEvent, lambda m, e: seen.append(e["point"]))
@@ -415,7 +434,7 @@ class InputTests(unittest.TestCase):
         class Frame:
             def to_fixed_frame_point(self, *args, **kwargs):
                 raise AssertionError("world control projected")
-        scene.frame = Frame()
+        scene.frame = scene.camera.frame = Frame()
         scene.on_mouse_press([10, 0, 0], 1, 0)
         self.assertEqual(seen, [[10, 0, 0]])
 
