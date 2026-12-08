@@ -29,14 +29,14 @@ Generated from `API_SCHEMA.tsv` (extracted from the pinned Reference) and `API_O
 
 ## Parity Ledger coverage
 
-The single Ledger contains 2512 rows: 2275 Python symbols, 34 Reference CLI flags, 42 FrankenManim-native CLI flags, 5 CLI commands, and 156 config keys. Its reviewed-identity ratchet is `c690ba6ebadd4dafdc3a91536f67b76c5142f6c115c30e764ec98e8513770d96`.
+The single Ledger contains 2513 rows: 2275 Python symbols, 34 Reference CLI flags, 42 FrankenManim-native CLI flags, 5 CLI commands, and 157 config keys. Its reviewed-identity ratchet is `19e22b0a287026b67f13e47555dd05477bef065a3efc3ca2b9864a859e6a2a24`.
 
 ## Semantic tiers (§16.1)
 
 | Status | Ledger rows |
 |---|---|
 | same | 2002 |
-| improved | 192 |
+| improved | 193 |
 | tiered | 123 |
 | excluded | 193 |
 | unreviewed | 2 |
@@ -78,5 +78,5 @@ The single Ledger contains 2512 rows: 2275 Python symbols, 34 Reference CLI flag
 
 ## Config keys
 
-156 keys, 142 of them shared with the Reference's `default_config.yml`. Every one is bound to a Rust field by `API_OVERLAY.tsv`, and the binding generates `crates/fmn-config/src/generated.rs`.
+157 keys, 142 of them shared with the Reference's `default_config.yml`. Every one is bound to a Rust field by `API_OVERLAY.tsv`, and the binding generates `crates/fmn-config/src/generated.rs`.
 

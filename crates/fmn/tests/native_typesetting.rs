@@ -154,6 +154,10 @@ fn shape_only_scenes_do_not_initialize_fonts_or_create_a_typeset_cache() {
     let mut options = options("/shapes", 1);
     options.config.tex.template = "not-needed-by-this-scene".to_owned();
     options.config.text.font = "also-not-needed-by-this-scene".to_owned();
+    options.config.text.family_fallbacks = vec![(
+        "unused request".to_owned(),
+        "also-unavailable-and-unused".to_owned(),
+    )];
     let report = render_with_fs(&mut ShapeOnly, options, fs.clone()).unwrap();
     assert_eq!(report.typesetting, TypesetSessionReport::default());
     assert!(!fs.exists(Path::new(cache_root())));
@@ -508,6 +512,21 @@ fn configured_native_font_changes_pixels_without_leaking_between_runs() {
         cm, plex,
         "configured families must select different native glyph outlines"
     );
+    let mut substituted = options("/font-substitution", 1);
+    substituted.config.text.font = "Roboto".to_owned();
+    substituted.config.text.family_fallbacks =
+        vec![("Roboto".to_owned(), "IBM Plex Sans".to_owned())];
+    render_with_fs(
+        &mut ConfiguredFontScene::default(),
+        substituted,
+        fs.clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        png(&fs, "/font-substitution"),
+        plex,
+        "declared substitution must render the actual target face exactly"
+    );
     let repeated = configured_font_png(
         &fs,
         "/font-cm-again",
@@ -649,10 +668,42 @@ fn unavailable_configured_font_preserves_the_named_refusal_and_publishes_nothing
 }
 
 #[test]
+fn invalid_family_fallback_configuration_refuses_before_output_publication() {
+    let fs = Arc::new(VirtualFs::new());
+    let maps = [
+        vec![("Roboto".to_owned(), "Uninstalled Target".to_owned())],
+        vec![
+            ("Roboto".to_owned(), "IBM Plex Sans".to_owned()),
+            ("Roboto".to_owned(), "Computer Modern".to_owned()),
+        ],
+    ];
+    for (index, map) in maps.into_iter().enumerate() {
+        let destination = format!("/invalid-font-fallback-{index}");
+        let mut settings = options(&destination, 1);
+        settings.config.text.family_fallbacks = map;
+        let error = render_with_fs(
+            &mut ConfiguredFontScene::default(),
+            settings,
+            fs.clone(),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            RenderError::Scene(Error::Text(fmn::library::TextMobjectError::Text(
+                TextError::InvalidFontFallback { .. }
+            )))
+        ));
+        assert!(!fs.exists(Path::new(&destination)));
+    }
+}
+
+#[test]
 fn configured_font_reaches_camera_svg_and_recorded_scene_construction() {
     let fs = Arc::new(VirtualFs::new());
     let mut direct = options("/configured-direct", 1);
-    direct.config.text.font = "IBM Plex Sans".to_owned();
+    direct.config.text.font = "Lesson Font".to_owned();
+    direct.config.text.family_fallbacks =
+        vec![("Lesson Font".to_owned(), "IBM Plex Sans".to_owned())];
     let config = direct.config.clone();
     render_with_fs(
         &mut ConfiguredText::new("IBM Plex Sans"),

@@ -228,6 +228,13 @@ pub struct TexConfig {
 pub struct TextConfig {
     /// Font family (a bundled face by default; D-08).
     pub font: String,
+    /// Explicit replacements for unavailable authored font families.
+    ///
+    /// Empty by default. Loaded families take precedence; targets must name
+    /// a directly loaded family or genuine alias. Scribe validates the full
+    /// map when a scene first requests its font book. YAML null clears an
+    /// inherited map; ordinary mappings follow the recursive merge rules.
+    pub family_fallbacks: Vec<(String, String)>,
     /// Paragraph alignment.
     pub alignment: String,
     /// Font size at which `Text("0")` is one manim unit tall.
@@ -928,6 +935,18 @@ impl Cx<'_> {
                 },
             }),
             other => Err(Self::type_err(path, "a non-negative integer", other)),
+        }
+    }
+
+    /// An optional open string map; absence or explicit null clears its rules.
+    pub(crate) fn string_map_or_empty(
+        &self,
+        path: &str,
+    ) -> Result<Vec<(String, String)>, ConfigError> {
+        match self.lookup(path) {
+            Ok(Value::Null) | Err(ConfigError::Value { .. }) => Ok(Vec::new()),
+            Ok(_) => self.string_map(path),
+            Err(error) => Err(error),
         }
     }
 

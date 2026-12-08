@@ -18,7 +18,7 @@
 [meta]
 overlay_version	1
 # BN-15 amendment: ffmpeg resource controls also bound explicit WAV source decoding.
-ledger_reviewed_digest	c690ba6ebadd4dafdc3a91536f67b76c5142f6c115c30e764ec98e8513770d96
+ledger_reviewed_digest	19e22b0a287026b67f13e47555dd05477bef065a3efc3ca2b9864a859e6a2a24
 
 # ---------------------------------------------------------------------------
 # [canonical] — Appendix C ruling C-9: public-surface typos.
@@ -145,6 +145,7 @@ file_writer.video_preset	string	0
 file_writer.video_tune	string	0
 file_writer.video_bitrate	int	0
 file_writer.audio_bitrate	int	0
+text.family_fallbacks	map	0
 
 # ---------------------------------------------------------------------------
 # [config_binding] — the kwargs displacement (§15.1, D-05 adjacency).
@@ -201,6 +202,7 @@ mobject.default_light_color	MobjectConfig	default_light_color	string
 tex.template	TexConfig	template	string
 tex.font_size_for_unit_height	TexConfig	font_size_for_unit_height	f64
 text.font	TextConfig	font	string
+text.family_fallbacks	TextConfig	family_fallbacks	string_map_or_empty
 text.alignment	TextConfig	alignment	string
 text.font_size_for_unit_height	TextConfig	font_size_for_unit_height	f64
 embed.exception_mode	EmbedConfig	exception_mode	string
@@ -378,6 +380,7 @@ tex.template	same	crates/fmn-config/src/generated.rs	crates/fmn-config/tests/con
 text	same	crates/fmn-config/src/generated.rs	crates/fmn-config/tests/config.rs	is the plain text typesetting configuration namespace
 text.alignment	same	crates/fmn-config/src/generated.rs	crates/fmn-config/tests/config.rs	is the default horizontal text alignment string
 text.font	same	crates/fmn-config/src/generated.rs	crates/fmn-config/tests/config.rs	is the default font family name for text mobjects
+text.family_fallbacks	improved	BN-05	crates/fmn-config/tests/config.rs|crates/fmn/tests/native_typesetting.rs	declares bounded substitutions for unavailable authored families while loaded fonts retain precedence
 text.font_size_for_unit_height	same	crates/fmn-config/src/generated.rs	crates/fmn-config/tests/config.rs	is the scaling reference font size for unit height in text
 universal_import_line	same	crates/fmn-config/src/generated.rs	crates/fmn-config/tests/config.rs	is the import statement header injected into interactive sessions
 vmobject	same	crates/fmn-config/src/generated.rs	crates/fmn-config/tests/config.rs	is the vectorized mobject styling default configuration namespace

@@ -1500,6 +1500,23 @@ fn documented_config_effects_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenari
         ));
     }
 
+    let mapped = format!(
+        "{}text:\n  family_fallbacks:\n    Lesson Font: IBM Plex Sans\n",
+        native.replace("font: IBM Plex Sans", "font: Lesson Font")
+    );
+    let (mapped_png, _, mapped_c4) = render(&mapped)?;
+    let remapped = mapped.replace("Lesson Font: IBM Plex Sans", "Lesson Font: Computer Modern");
+    let (remapped_png, _, remapped_c4) = render(&remapped)?;
+    if mapped_png != native_png
+        || remapped_png != alternate_png
+        || mapped_c4 == native_c4
+        || remapped_c4 == mapped_c4
+    {
+        return Err(fail(
+            "declared family substitutions did not reach native ink and C4",
+        ));
+    }
+
     let config = fmn_config::Config::resolve(
         &[Layer {
             name: "scene.yml",
@@ -1587,13 +1604,16 @@ fn documented_config_effects_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenari
             .field("encoder", encoder.as_deref().unwrap_or("none"))
             .field("config_c4", native_c4.to_hex())
             .field("alternate_c4", alternate_c4.to_hex())
+            .field("mapped_c4", mapped_c4.to_hex())
+            .field("remapped_c4", remapped_c4.to_hex())
             .field("build_id", native_manifest.identity.build_id.as_str())
             .field("tool_calls", tool_calls),
     );
     Ok(RunOutcome::ok()
         .with_artifact("configured.png", native_png)
         .with_artifact("alternate_font.png", alternate_png)
-        .with_counter("documented_config_renders", 5)
+        .with_counter("documented_config_renders", 7)
+        .with_counter("documented_config_family_fallback_effect", 1)
         .with_counter("documented_config_alias_identity", 1)
         .with_counter("documented_config_font_effect", 1)
         .with_counter("documented_config_pack_effect", 1)
@@ -21151,7 +21171,8 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             Invocation::new(documented_config_effects_run),
             vec![
                 Assertion::ExitCode(0),
-                counter_eq("documented_config_renders", 5),
+                counter_eq("documented_config_renders", 7),
+                counter_eq("documented_config_family_fallback_effect", 1),
                 counter_eq("documented_config_alias_identity", 1),
                 counter_eq("documented_config_font_effect", 1),
                 counter_eq("documented_config_pack_effect", 1),

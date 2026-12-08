@@ -129,12 +129,27 @@ impl crate::Stage<'_> {
     /// run's font choice; explicitly authored builders keep their own choices.
     ///
     /// # Errors
-    /// A malformed bundled face retains Scribe's named font-parse diagnostic.
+    /// A malformed bundled face or invalid declared family fallback map retains
+    /// Scribe's named diagnostic. Unused text configuration stays lazy.
     pub fn font_book(&self) -> crate::Result<&fmn_text::FontBook> {
         if let Some(book) = self.font_book.get() {
             return Ok(book);
         }
-        let book = fmn_text::FontBook::bundled().map_err(fmn_library::TextMobjectError::Text)?;
+        let mut book = fmn_text::FontBook::bundled().map_err(fmn_library::TextMobjectError::Text)?;
+        if let Some(defaults) = self.text_defaults {
+            let fallbacks: std::collections::BTreeMap<_, _> =
+                defaults.family_fallbacks.iter().cloned().collect();
+            if fallbacks.len() != defaults.family_fallbacks.len() {
+                return Err(fmn_library::TextMobjectError::Text(
+                    fmn_text::TextError::InvalidFontFallback {
+                        what: "configuration contains duplicate requested families".to_owned(),
+                    },
+                )
+                .into());
+            }
+            book.set_family_fallbacks(&fallbacks)
+                .map_err(fmn_library::TextMobjectError::Text)?;
+        }
         Ok(self.font_book.get_or_init(|| book))
     }
 

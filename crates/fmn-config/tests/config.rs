@@ -12,6 +12,110 @@ const EVERY_SHAPE: &str = include_str!("fixtures/every_shape.yml");
 const CUSTOM_3B1B: &str = include_str!("fixtures/custom_config_3b1b.yml");
 
 #[test]
+fn declared_family_fallbacks_follow_layers_and_enter_typed_configuration_identity() {
+    let defaults = Config::resolve(&[], None).unwrap().config;
+    assert!(defaults.text.family_fallbacks.is_empty());
+    for text in ["text:\n  family_fallbacks: null\n", "text:\n  family_fallbacks:\n"] {
+        let empty = Config::resolve(&[Layer { name: "empty", text }], None)
+            .unwrap()
+            .config;
+        assert!(empty.text.family_fallbacks.is_empty());
+        assert_eq!(
+            empty.canonical_bytes().unwrap(),
+            defaults.canonical_bytes().unwrap()
+        );
+    }
+
+    let layers = [
+        Layer {
+            name: "project",
+            text: "text:\n  family_fallbacks:\n    Consolas: CM Typewriter\n    Roboto: IBM Plex Sans\n",
+        },
+        Layer {
+            name: "lesson",
+            text: "text:\n  family_fallbacks:\n    Roboto: Computer Modern\n",
+        },
+    ];
+    let configured = Config::resolve(
+        &layers,
+        Some(overlay([(
+            "text.family_fallbacks",
+            Value::Map(vec![
+                ("Roboto".to_owned(), Value::Str("IBM Plex Sans".to_owned())),
+                ("Arial".to_owned(), Value::Str("IBM Plex Sans".to_owned())),
+            ]),
+        )])),
+    )
+    .unwrap()
+    .config;
+    assert_eq!(
+        configured.text.family_fallbacks,
+        vec![
+            ("Consolas".to_owned(), "CM Typewriter".to_owned()),
+            ("Roboto".to_owned(), "IBM Plex Sans".to_owned()),
+            ("Arial".to_owned(), "IBM Plex Sans".to_owned()),
+        ]
+    );
+    assert_ne!(
+        configured.canonical_bytes().unwrap(),
+        defaults.canonical_bytes().unwrap()
+    );
+
+    let cleared = Config::resolve(
+        &layers,
+        Some(overlay([("text.family_fallbacks", Value::Null)])),
+    )
+    .unwrap()
+    .config;
+    assert!(cleared.text.family_fallbacks.is_empty());
+    assert_eq!(
+        cleared.canonical_bytes().unwrap(),
+        defaults.canonical_bytes().unwrap()
+    );
+
+    let mut edited = configured;
+    edited.text.family_fallbacks = vec![("Consolas".to_owned(), "CM Typewriter".to_owned())];
+    let expected = Config::resolve(
+        &[Layer {
+            name: "effective",
+            text: "text:\n  family_fallbacks:\n    Consolas: CM Typewriter\n",
+        }],
+        None,
+    )
+    .unwrap()
+    .config;
+    assert_eq!(
+        edited.canonical_bytes().unwrap(),
+        expected.canonical_bytes().unwrap(),
+        "typed mutation must replace stale raw map entries in C4"
+    );
+}
+
+#[test]
+fn declared_family_fallbacks_reject_wrong_container_and_value_types() {
+    for value in [Value::Str("Roboto".to_owned()), Value::Int(1), Value::Bool(false)] {
+        let error = Config::resolve(&[], Some(overlay([("text.family_fallbacks", value)])))
+            .unwrap_err()
+            .to_string();
+        assert!(error.starts_with("text.family_fallbacks:"), "{error}");
+        assert!(error.contains("mapping"), "{error}");
+    }
+    for value in [Value::Int(1), Value::Bool(false), Value::Null, Value::Map(vec![])] {
+        let error = Config::resolve(
+            &[],
+            Some(overlay([(
+                "text.family_fallbacks",
+                Value::Map(vec![("Roboto".to_owned(), value)]),
+            )])),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.starts_with("text.family_fallbacks.Roboto:"), "{error}");
+        assert!(error.contains("string"), "{error}");
+    }
+}
+
+#[test]
 fn cache_retention_uses_typed_precedence_without_changing_certified_identity() {
     let defaults = Config::resolve(&[], None).unwrap().config;
     assert_eq!(

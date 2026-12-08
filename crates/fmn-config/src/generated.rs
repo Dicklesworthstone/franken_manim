@@ -95,6 +95,7 @@ pub(crate) fn config_from_value(root: Value) -> Result<Config, ConfigError> {
         },
         text: TextConfig {
             font: cx.string("text.font")?,
+            family_fallbacks: cx.string_map_or_empty("text.family_fallbacks")?,
             alignment: cx.string("text.alignment")?,
             font_size_for_unit_height: cx.f64("text.font_size_for_unit_height")?,
         },
@@ -182,32 +183,33 @@ pub(crate) fn put_canonical_config(writer: &mut fmn_hash::Writer, config: &Confi
     let field_33 = &config.tex.template;
     let field_34 = &config.tex.font_size_for_unit_height;
     let field_35 = &config.text.font;
-    let field_36 = &config.text.alignment;
-    let field_37 = &config.text.font_size_for_unit_height;
-    let field_38 = &config.embed.exception_mode;
-    let field_39 = &config.embed.autoreload;
-    let field_40 = &config.resolution_options.low;
-    let field_41 = &config.resolution_options.med;
-    let field_42 = &config.resolution_options.high;
-    let field_43 = &config.resolution_options.uhd;
-    let field_44 = &config.sizes.frame_height;
-    let field_45 = &config.sizes.small_buff;
-    let field_46 = &config.sizes.med_small_buff;
-    let field_47 = &config.sizes.med_large_buff;
-    let field_48 = &config.sizes.large_buff;
-    let field_49 = &config.sizes.default_mobject_to_edge_buff;
-    let field_50 = &config.sizes.default_mobject_to_mobject_buff;
-    let field_51 = &config.key_bindings;
-    let field_52 = &config.colors;
-    let field_53 = &config.log_level;
-    let field_54 = &config.universal_import_line;
-    let field_55 = &config.ignore_manimlib_modules_on_reload;
-    let field_56 = &config.determinism.mode;
-    let field_57 = &config.determinism.seed;
-    let field_58 = &config.render.engine;
-    let field_59 = &config.render.aa;
-    let field_60 = &config.render.threads;
-    let field_61 = &config.cache.max_bytes;
+    let field_36 = &config.text.family_fallbacks;
+    let field_37 = &config.text.alignment;
+    let field_38 = &config.text.font_size_for_unit_height;
+    let field_39 = &config.embed.exception_mode;
+    let field_40 = &config.embed.autoreload;
+    let field_41 = &config.resolution_options.low;
+    let field_42 = &config.resolution_options.med;
+    let field_43 = &config.resolution_options.high;
+    let field_44 = &config.resolution_options.uhd;
+    let field_45 = &config.sizes.frame_height;
+    let field_46 = &config.sizes.small_buff;
+    let field_47 = &config.sizes.med_small_buff;
+    let field_48 = &config.sizes.med_large_buff;
+    let field_49 = &config.sizes.large_buff;
+    let field_50 = &config.sizes.default_mobject_to_edge_buff;
+    let field_51 = &config.sizes.default_mobject_to_mobject_buff;
+    let field_52 = &config.key_bindings;
+    let field_53 = &config.colors;
+    let field_54 = &config.log_level;
+    let field_55 = &config.universal_import_line;
+    let field_56 = &config.ignore_manimlib_modules_on_reload;
+    let field_57 = &config.determinism.mode;
+    let field_58 = &config.determinism.seed;
+    let field_59 = &config.render.engine;
+    let field_60 = &config.render.aa;
+    let field_61 = &config.render.threads;
+    let field_62 = &config.cache.max_bytes;
     let directories = CanonicalConfigSection {
         section: Some("directories"),
         raw: config.raw.get("directories"),
@@ -296,56 +298,57 @@ pub(crate) fn put_canonical_config(writer: &mut fmn_hash::Writer, config: &Confi
         raw: config.raw.get("text"),
         fields: &[
             ("font", field_35),
-            ("alignment", field_36),
-            ("font_size_for_unit_height", field_37),
+            ("family_fallbacks", field_36),
+            ("alignment", field_37),
+            ("font_size_for_unit_height", field_38),
         ],
     };
     let embed = CanonicalConfigSection {
         section: Some("embed"),
         raw: config.raw.get("embed"),
-        fields: &[("exception_mode", field_38), ("autoreload", field_39)],
+        fields: &[("exception_mode", field_39), ("autoreload", field_40)],
     };
     let resolution_options = CanonicalConfigSection {
         section: Some("resolution_options"),
         raw: config.raw.get("resolution_options"),
         fields: &[
-            ("low", field_40),
-            ("med", field_41),
-            ("high", field_42),
-            ("4k", field_43),
+            ("low", field_41),
+            ("med", field_42),
+            ("high", field_43),
+            ("4k", field_44),
         ],
     };
     let sizes = CanonicalConfigSection {
         section: Some("sizes"),
         raw: config.raw.get("sizes"),
         fields: &[
-            ("frame_height", field_44),
-            ("small_buff", field_45),
-            ("med_small_buff", field_46),
-            ("med_large_buff", field_47),
-            ("large_buff", field_48),
-            ("default_mobject_to_edge_buff", field_49),
-            ("default_mobject_to_mobject_buff", field_50),
+            ("frame_height", field_45),
+            ("small_buff", field_46),
+            ("med_small_buff", field_47),
+            ("med_large_buff", field_48),
+            ("large_buff", field_49),
+            ("default_mobject_to_edge_buff", field_50),
+            ("default_mobject_to_mobject_buff", field_51),
         ],
     };
     let determinism = CanonicalConfigSection {
         section: Some("determinism"),
         raw: config.raw.get("determinism"),
-        fields: &[("mode", field_56), ("seed", field_57)],
+        fields: &[("mode", field_57), ("seed", field_58)],
     };
     let render = CanonicalConfigSection {
         section: Some("render"),
         raw: config.raw.get("render"),
         fields: &[
-            ("engine", field_58),
-            ("aa", field_59),
-            ("threads", field_60),
+            ("engine", field_59),
+            ("aa", field_60),
+            ("threads", field_61),
         ],
     };
     let cache = CanonicalConfigSection {
         section: Some("cache"),
         raw: config.raw.get("cache"),
-        fields: &[("max_bytes", field_61)],
+        fields: &[("max_bytes", field_62)],
     };
     let root = CanonicalConfigSection {
         section: None,
@@ -363,11 +366,11 @@ pub(crate) fn put_canonical_config(writer: &mut fmn_hash::Writer, config: &Confi
             ("embed", &embed),
             ("resolution_options", &resolution_options),
             ("sizes", &sizes),
-            ("key_bindings", field_51),
-            ("colors", field_52),
-            ("log_level", field_53),
-            ("universal_import_line", field_54),
-            ("ignore_manimlib_modules_on_reload", field_55),
+            ("key_bindings", field_52),
+            ("colors", field_53),
+            ("log_level", field_54),
+            ("universal_import_line", field_55),
+            ("ignore_manimlib_modules_on_reload", field_56),
             ("determinism", &determinism),
             ("render", &render),
             ("cache", &cache),

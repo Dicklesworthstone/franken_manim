@@ -82,6 +82,12 @@ text:
   # A bundled face (the Reference defaults to a host font; FrankenManim
   # renders identically on every machine, so the default is sovereign)
   font: "Computer Modern"
+  # Optional, explicit substitutions for unavailable family names. Real loaded
+  # fonts win; targets must directly name a bundled or registered family.
+  # family_fallbacks:
+  #   Consolas: "CM Typewriter"
+  #   Roboto: "IBM Plex Sans"
+  # Use family_fallbacks: null to clear an inherited map.
   alignment: "LEFT"
   # The font size at which Text("0") has a height of 1 manim unit
   font_size_for_unit_height: 144

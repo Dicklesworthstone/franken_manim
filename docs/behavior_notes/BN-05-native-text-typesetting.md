@@ -23,10 +23,11 @@ missing font silently substitutes.
   plus the GPOS `kern` feature (CM Unicode kerns through GPOS), and the
   bundled faces' **ligature sets off by default** — matching the familiar
   manim look — with an explicit opt-in flag.
-- **A missing font family is a named error**
-  (`font family 'X' is not available; bundled families: …`), never a
-  silent substitution. User TTFs load from bytes under the capability
-  doctrine; the family-name lookup tolerates the bundled aliases only.
+- **An undeclared missing font family is a named error**
+  (`font family 'X' is not available; bundled families: …`). An author may
+  explicitly declare a bounded family substitution map; loaded families and
+  genuine aliases take precedence. User TTFs load from bytes under the
+  capability doctrine. There is no automatic platform-font substitution.
 - **Per-character coverage falls back through a fixed, bundled chain.** A
   character the selected face has no glyph for (U+2212 MINUS SIGN, `×`,
   `→`, `½` in the Computer Modern subset) is drawn from Computer Modern,
@@ -59,8 +60,10 @@ ligature is one submobject), so scene code indexes identically.
 
 ## Migration
 
-- Scenes that relied on a specific host font must load it explicitly
-  (`FontBook::add_family`) — the name error tells you at once.
+- Scenes that need a specific host font must load it explicitly
+  (`FontBook::add_family` or Python `register_font`). Scenes that accept a
+  different available face can declare `text.family_fallbacks` without
+  changing their authored family names.
 - Exact glyph metrics (advances, kerns, line heights) differ from any
   Pango render; positions shift at the sub-em scale. Layout-relative code
   (`next_to`, `align_to`) is unaffected; pixel-locked expectations are
@@ -98,6 +101,50 @@ ligature is one submobject), so scene code indexes identically.
   one-token box with no space (Appendix C-27): there `x\;y` sets as `xy`,
   `x\;=y` loses the relation spacing around `=`, and `a\!\!b` does not
   compile. A formula that asks for a space gets it.
+
+## Explicit family substitutions
+
+`text.family_fallbacks` maps unavailable authored names to directly loaded
+families, for example `Consolas: CM Typewriter` and `Roboto: IBM Plex Sans`.
+The default remains empty. Native `Stage::font_book` consumes the typed map;
+the Python source loader installs it before module import and restores its
+previous rules after rendering or an import failure. Direct Rust hosts use
+`FontBook::with_family_fallbacks` or `set_family_fallbacks`.
+
+The shared resolver covers base fonts, markup, local maps and Code. Real
+loaded names and genuine aliases win before any configured rule. Code keeps
+its existing Consolas-to-CM-Typewriter compatibility default only when neither
+a loaded font nor a declared rule resolves Consolas, both at initial
+construction and glyph rebuilding.
+
+Maps validate atomically: at most 256 rules, 256 UTF-8 bytes per name, and
+64 KiB of authored names in total. Empty/control-containing names, normalized
+duplicate keys, unavailable targets and rule chains are named errors.
+Configuration layers merge maps normally; null clears inherited rules.
+A native scene that never asks for its font book does not initialize fonts
+solely to validate unused text settings.
+
+Shaped glyphs record the actual resolved family. Outline/cache lookup never
+reapplies author-name substitutions to those resolved glyph IDs. Immutable
+book snapshots retain their original faces; scope restoration changes only
+rules and preserves registrations created or removed within the scope.
+Missing glyphs still use the existing compiled coverage chain and then a
+named refusal. Family maps do not supply new CJK or complex-script coverage.
+
+The typed native map participates in C4 effective-configuration identity,
+including programmatic changes after parsing. The Python front door retains
+its existing certified refusal for `--config_file`. This explicit option
+does not choose an automatic fallback policy or close the outstanding
+`fm-mywm` corpus/policy decision. [ADR-0033](../adr/0033-explicit-font-family-substitutions.md)
+records that boundary.
+
+Regression coverage is in `fmn-text/tests/text_layout.rs`,
+`fmn-text/tests/glyph_cache.rs`, `fmn-config/tests/config.rs`,
+`fmn/tests/native_typesetting.rs`, and the portal's existing registered-font
+and configuration suites. The existing
+`lifecycle.documented_config_effects.v1` scenario checks actual mapped ink
+and configuration identity through the native CLI. These are test locations,
+not a claim that the new gates have passed on every platform.
 
 ## Native legacy and preset TeX constructors
 
