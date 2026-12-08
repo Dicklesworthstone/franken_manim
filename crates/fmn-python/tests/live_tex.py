@@ -64,6 +64,26 @@ class LiveTexAcceptance(unittest.TestCase):
         self.assertEqual(len(tex.get_parts_by_tex(r"\decimalmob")), 3)
         self.assert_map(tex)
 
+    def test_new_formula_replaces_spliced_live_numbers_and_preserves_decorations(self):
+        tex = m.Tex("1+1")
+        marker = m.Dot()
+        tex.add(marker)
+        scene = m.Scene().add(tex)
+        numbers = tex.make_number_changeable("1", replace_all=True)
+        self.assertEqual(list(tex._fmn_string_children), [numbers[0], tex[1], numbers[1]])
+        clone = tex.copy()
+        for formula in (tex, clone):
+            decoration = formula.submobjects[-1]
+            old = tuple(formula._fmn_string_children)
+            formula.tex_strings = ["z"]
+            formula.init_points()
+            self.assertEqual(len(formula.submobjects), 2)
+            self.assertIs(formula[0], decoration)
+            self.assertIs(formula[1], formula.select_part("z")[0])
+            self.assertFalse(any(part in formula.submobjects for part in old))
+        self.assertIn(tex, scene.mobjects)
+        self.assertIs(tex[0], marker)
+
     def test_index_selects_the_matching_source_occurrence(self):
         tex = m.Tex("1.00+1.00+1.00")
         first = list(tex.get_part_by_tex("1.00", 0))

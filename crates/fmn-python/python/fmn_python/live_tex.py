@@ -220,6 +220,17 @@ def install_live_tex(native: Any) -> None:
         old_metadata = {name: self.__dict__[name] for name in (
             "string", "tex_string", "tex_strings", "_string_sub_spans", "_string_sub_paths",
         )}
+        next_metadata = dict(string=rewritten, tex_string=rewritten, tex_strings=parts,
+                             _string_sub_spans=new_spans, _string_sub_paths=new_paths)
+        # The next typeset pass replaces the roots it owns and preserves any
+        # authored decorations. A number spliced at the top level takes the
+        # place of generated glyphs, including in copies of this formula.
+        owned = vars(self).get("_fmn_string_children")
+        if owned is not None and () in plans:
+            generated = {id(part) for part in (*owned, *replacements)}
+            next_metadata["_fmn_string_children"] = type(owned)(
+                part for part in plans[()][2] if id(part) in generated)
+            old_metadata["_fmn_string_children"] = owned
         root_points = self.get_points().copy() if root_replacement else None
         attempted = []
         try:
@@ -229,8 +240,7 @@ def install_live_tex(native: Any) -> None:
                 parent, old, new = plans[path]
                 attempted.append((parent, old))
                 parent.set_submobjects(list(new))
-            self.__dict__.update(string=rewritten, tex_string=rewritten, tex_strings=parts,
-                                 _string_sub_spans=new_spans, _string_sub_paths=new_paths)
+            self.__dict__.update(next_metadata)
         except BaseException as error:
             # Include the failing parent: its authored override may raise
             # after completing the native splice. Never hide the first error.
