@@ -14,6 +14,13 @@ import manimlib as m
 NESTED = '<svg><path fill="red" fill-rule="evenodd" d="M0 0H10V10H0Z M2 2H8V8H2Z"/></svg>'
 DASHED = '<svg><path fill="none" stroke="red" stroke-width="6" stroke-dasharray="2 2" d="M0 0H10"/></svg>'
 CLOSED = '<svg><path fill="blue" stroke="red" stroke-width="6" stroke-dasharray="3 2" d="M0 0H10V10H0Z"/></svg>'
+MARKED = '''<svg><defs>
+  <marker id="tip" markerUnits="userSpaceOnUse" orient="auto" overflow="visible">
+    <path d="M0 0L-2 -1L-2 1Z" fill="context-stroke" stroke="none"/>
+  </marker></defs>
+  <path d="M0 2H10" fill="none" stroke="rgba(255,0,0,0.5)"
+        stroke-opacity="0.4" stroke-width="4" marker-end="url(#tip)"/>
+</svg>'''
 
 
 def pixels(mob):
@@ -24,7 +31,135 @@ def geometry(mob):
     return [np.asarray(obj.get_points()).copy() for obj in mob.family_members_with_points()]
 
 
+def marker_refusal_sources():
+    missing = MARKED.replace('marker-end="url(#tip)"', 'marker-end="url(#missing)"')
+    # One authored move plus 1,026 lines has 1,025 interior marker sites,
+    # including coincident vertices. Every marker spends an expansion.
+    over_budget = MARKED.replace('marker-end=', 'marker-mid=').replace(
+        'd="M0 2H10"', 'd="M0 2' + 'L1 2' * 1026 + '"',
+    )
+    return ((missing, '#missing'), (over_budget, 'use-expansion budget of 1024 exceeded'))
+
+
 class SvgPaintIngressTests(unittest.TestCase):
+    def test_markers_are_editable_native_children_with_context_stroke_pixels(self):
+        actual = m.SVGMobject(svg_string=MARKED, width=6, stroke_width=None)
+        self.assertEqual(len(actual), 2)
+        host, marker = actual.submobjects
+        for part in (host, marker):
+            self.assertIsInstance(part, m.VMobjectFromSVGPath)
+            self.assertIn(actual, part.parents)
+            self.assertGreater(part.get_num_points(), 0)
+        self.assertEqual(host.get_stroke_color().upper(), '#FF0000')
+        self.assertAlmostEqual(host.get_stroke_opacity(), .2, places=6)
+        self.assertEqual(marker.get_fill_color().upper(), '#FF0000')
+        # context-stroke retains the color's alpha, independently of the
+        # referencing path's stroke-opacity property.
+        self.assertAlmostEqual(marker.get_fill_opacity(), .5, places=6)
+        self.assertEqual(marker.get_stroke_opacity(), 0)
+        expected = m.VGroup(
+            m.Line((-3, 0, 0), (3, 0, 0), color='#FF0000',
+                   stroke_width=4, stroke_opacity=.2),
+            m.Polygon((3, 0, 0), (1.8, .6, 0), (1.8, -.6, 0))
+             .set_fill('#FF0000', .5).set_stroke(width=0),
+        )
+        np.testing.assert_array_equal(pixels(actual), pixels(expected))
+
+    def test_marker_children_survive_copy_save_restore_and_native_transform(self):
+        obj = m.SVGMobject(svg_string=MARKED, width=6, stroke_width=None)
+        before = pixels(obj)
+        points = geometry(obj)
+        for clone in (obj.copy(), copy.deepcopy(obj), pickle.loads(pickle.dumps(obj))):
+            self.assertEqual(len(clone), 2)
+            self.assertIsNot(clone[1], obj[1])
+            clone[1].shift(m.UP).set_fill(m.BLUE, 1)
+            self.assertFalse(np.array_equal(pixels(clone), before))
+            np.testing.assert_array_equal(pixels(obj), before)
+            self.assertEqual(len(geometry(obj)), len(points))
+            for left, right in zip(points, geometry(obj)):
+                np.testing.assert_array_equal(left, right)
+
+        obj.save_state()
+        obj[1].shift(m.UP).set_fill(m.BLUE, 1)
+        obj.rotate(.25).shift(m.RIGHT)
+        self.assertFalse(np.array_equal(pixels(obj), before))
+        self.assertIs(obj.restore(), obj)
+        np.testing.assert_array_equal(pixels(obj), before)
+
+        scene = m.Scene()
+        scene.add(obj)
+        checkpoint = scene.get_state()
+        target = obj.copy().rotate(.3).shift(m.UP)
+        target[1].set_fill(m.GREEN, .8)
+        scene.play(m.Transform(obj, target), run_time=.125)
+        np.testing.assert_array_equal(pixels(obj), pixels(target))
+        self.assertEqual(len(obj), 2)
+        self.assertTrue(all(part._is_bound() for part in obj.submobjects))
+        scene.restore_state(checkpoint)
+        np.testing.assert_array_equal(pixels(obj), before)
+
+    def test_marker_parts_and_bound_rebuild_fail_without_publishing_partial_families(self):
+        obj = m.SVGMobject(svg_string=MARKED, width=6, stroke_width=None)
+        scene = m.Scene()
+        scene.add(obj)
+        calls = []
+        obj.add_updater(lambda mob, dt: calls.append(dt), call=False)
+        kept = tuple(obj.submobjects)
+        before = pixels(obj)
+        points = geometry(obj)
+        parts = obj.mobjects_from_svg_string(MARKED)
+        self.assertEqual(len(parts), 2)
+        self.assertTrue(all(not part._is_bound() and part.parents == [] for part in parts))
+        self.assertAlmostEqual(parts[1].get_fill_opacity(), .5, places=6)
+        self.assertEqual(tuple(obj.submobjects), kept)
+
+        for source, message in marker_refusal_sources():
+            obj.svg_string = source
+            for operation in (lambda: obj.mobjects_from_svg_string(source), obj.init_svg_mobject):
+                with self.subTest(message=message, operation=operation):
+                    with self.assertRaisesRegex(ValueError, message):
+                        operation()
+                    self.assertEqual(tuple(obj.submobjects), kept)
+                    self.assertTrue(obj._is_bound())
+                    self.assertEqual(len(geometry(obj)), len(points))
+                    for left, right in zip(points, geometry(obj)):
+                        np.testing.assert_array_equal(left, right)
+                    np.testing.assert_array_equal(pixels(obj), before)
+
+        obj.svg_string = MARKED
+        self.assertIsNone(obj.init_svg_mobject())
+        self.assertEqual(tuple(obj.submobjects[:len(kept)]), kept)
+        self.assertEqual(len(obj), len(kept) + 2)
+        self.assertTrue(obj[-1]._is_bound())
+        self.assertEqual(obj[-1].get_fill_color().upper(), '#FF0000')
+        scene.wait(.125)
+        self.assertTrue(calls)
+
+    def test_marker_constructor_refusals_preserve_authored_init_data_children(self):
+        captured = []
+
+        class Authored(m.SVGMobject):
+            def init_data(self):
+                super().init_data()
+                self.authored_child = m.Square(side_length=1)
+                self.add(self.authored_child)
+
+            def init_svg_mobject(self):
+                captured.append((self, tuple(self.submobjects), geometry(self)))
+                return super().init_svg_mobject()
+
+        for source, message in marker_refusal_sources():
+            with self.subTest(message=message), self.assertRaisesRegex(ValueError, message):
+                Authored(svg_string=source, width=6, stroke_width=None)
+            obj, kept, points = captured[-1]
+            self.assertEqual(kept, (obj.authored_child,))
+            self.assertEqual(tuple(obj.submobjects), kept)
+            self.assertFalse(obj._is_bound())
+            self.assertEqual(len(geometry(obj)), len(points))
+            for left, right in zip(points, geometry(obj)):
+                np.testing.assert_array_equal(left, right)
+            self.assertNotIn('_fmn_svg_import_size', vars(obj))
+
     def test_evenodd_and_nonzero_have_distinct_native_pixels(self):
         evenodd=m.SVGMobject(svg_string=NESTED,height=4)
         nonzero=m.SVGMobject(svg_string=NESTED.replace('evenodd','nonzero'),height=4)

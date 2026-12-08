@@ -2805,18 +2805,24 @@ fn native_complex_readouts_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioE
         .with_counter("native_complex_thread_counts", 3))
 }
 
-/// CSS-styled imports stay editable and render like independently resolved paints.
+/// CSS and marker imports stay editable and render like independently authored paints.
 fn native_svg_stylesheets_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
     let checked = svg_stylesheets::verify().map_err(fail)?;
     ctx.event(
         LogEvent::new("e2e.render_matrix.native_svg_stylesheets")
             .field("frames", checked.frames)
+            .field("marker_frames", checked.marker_frames)
             .field("thread_counts", 3_u64),
     );
     Ok(RunOutcome::ok()
         .with_artifact("stylesheet-first.png", checked.first)
         .with_artifact("stylesheet-last.png", checked.last)
+        .with_artifact("marker-first.png", checked.marker_first)
+        .with_artifact("marker-last.png", checked.marker_last)
+        .with_artifact("clipped-marker-first.png", checked.clipped_marker_first)
+        .with_artifact("clipped-marker-last.png", checked.clipped_marker_last)
         .with_counter("svg_stylesheet_frames", checked.frames)
+        .with_counter("svg_marker_frames", checked.marker_frames)
         .with_counter("svg_stylesheet_thread_counts", 3))
 }
 
@@ -21417,14 +21423,20 @@ pub fn catalog() -> Vec<ScenarioSpec> {
             Assertion::FileInventory(vec![
                 "stylesheet-first.png".to_owned(),
                 "stylesheet-last.png".to_owned(),
+                "marker-first.png".to_owned(),
+                "marker-last.png".to_owned(),
+                "clipped-marker-first.png".to_owned(),
+                "clipped-marker-last.png".to_owned(),
             ]),
-            counter_eq("svg_stylesheet_frames", 12),
+            counter_eq("svg_stylesheet_frames", 36),
+            counter_eq("svg_marker_frames", 24),
             counter_eq("svg_stylesheet_thread_counts", 3),
         ],
         vec![LogExpect::span_present(
             "e2e.render_matrix.native_svg_stylesheets",
             vec![
-                FieldPred::u64_eq("frames", 12),
+                FieldPred::u64_eq("frames", 36),
+                FieldPred::u64_eq("marker_frames", 24),
                 FieldPred::u64_eq("thread_counts", 3),
             ],
         )],

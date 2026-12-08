@@ -42,7 +42,7 @@
 //! | `pattern`/`hatch`, and `url(#…)` resolving to one  | **rejected** — `"pattern"` |
 //! | `filter` attributes and filter primitives          | **rejected** — `"filter"` |
 //! | `marker-start`/`mid`/`end`, `marker` shorthand and definitions | accepted; authored vertices, automatic/explicit orientation, units, reference points, viewBox and context paints; bounded expansion |
-//! | Marker viewport overflow | `visible` accepted; default `hidden` accepted when the painted control hull fits, otherwise named `"marker overflow clipping"` refusal |
+//! | Marker viewport overflow | `visible` accepted; default `hidden` clips filled paths under shared Chisel budgets and preserves contained paths; strokes that require clipping receive a named `"marker overflow clipping"` refusal |
 //! | CSS sibling combinators, attribute/pseudo selectors, escapes, at-rules, conditional media, external stylesheets | **rejected** — [`SvgError::UnsupportedFeature`] naming the CSS feature |
 //! | `text`/`tspan`/`textPath`, `image`, `foreignObject`, `script`, `animate*`/`set`/`mpath`, `switch`, `view`, fonts, audio/video, and any other element | **rejected** — [`SvgError::UnsupportedFeature`] naming the element |
 //! | `title`, `desc`, `metadata`                        | ignored (non-rendering metadata) |
@@ -71,7 +71,8 @@
 //! allocation ([`SvgLimits`]); DOCTYPE is refused by name, so there are no
 //! custom entities and no entity-expansion attacks; every coordinate is
 //! validated finite ([`SvgError::NonFinite`]); nesting depth, element count,
-//! path-command count, and shared `use`/marker expansion are all bounded; and the only
+//! path-command count, shared `use`/marker expansion and marker-clipping work are
+//! all bounded; and the only
 //! references are same-document `#fragment`s. Every failure is a typed
 //! [`SvgError`] — this module never panics on any byte stream.
 
@@ -223,6 +224,13 @@ pub enum SvgError {
         /// The kernel error.
         source: GeomError,
     },
+    /// Bounded filled-marker viewport clipping was refused by Chisel.
+    MarkerClip {
+        /// 1-based line of the marker definition.
+        line: usize,
+        /// The original work-budget, numeric-domain or topology diagnostic.
+        source: crate::BooleanError,
+    },
 }
 
 fn malformed(line: usize, message: impl Into<String>) -> SvgError {
@@ -303,6 +311,9 @@ impl std::fmt::Display for SvgError {
                 write!(f, "line {line}: reference to unknown id `#{id}`")
             }
             Self::Geometry { source } => write!(f, "geometry kernel refused: {source}"),
+            Self::MarkerClip { line, source } => {
+                write!(f, "line {line}: marker viewport clipping refused: {source}")
+            }
         }
     }
 }
@@ -311,6 +322,7 @@ impl std::error::Error for SvgError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Geometry { source } => Some(source),
+            Self::MarkerClip { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -325,8 +337,8 @@ pub struct SvgLimits {
     /// Maximum input size. Default 1 MiB — generous for any real icon or
     /// figure, far too small for a decompression-style bomb.
     pub max_bytes: usize,
-    /// Maximum element nesting depth (root is depth 1) and reference-chain
-    /// depth. Default 32.
+    /// Maximum original and expanded element nesting depth (root is depth 1),
+    /// including use/marker references. Default 32.
     pub max_depth: usize,
     /// Maximum path-data commands across the whole document (implicit
     /// repetitions count). Default `1 << 20`.
@@ -345,6 +357,9 @@ pub struct SvgLimits {
     /// compared bytes and visited declarations, including `use`/marker expansions.
     /// Default `1 << 24`.
     pub max_css_match_work: usize,
+    /// Aggregate filled-marker clipping work across every instance in the
+    /// document. Uses Chisel's ordinary declared boolean limits by default.
+    pub marker_clip_limits: crate::BooleanLimits,
 }
 
 impl Default for SvgLimits {
@@ -358,6 +373,7 @@ impl Default for SvgLimits {
             max_elements: 1 << 16,
             max_css_rules: 4096,
             max_css_match_work: 1 << 24,
+            marker_clip_limits: crate::BooleanLimits::DEFAULT,
         }
     }
 }
@@ -3557,6 +3573,8 @@ struct Interpreter<'a, 'tree> {
     marker_styles: HashMap<String, Style>,
     definition_defaults: Style,
     context_paints: Option<markers::ContextPaints>,
+    marker_clip_remaining: crate::BooleanLimits,
+    render_depth: usize,
     commands: usize,
     points: usize,
     expansions: usize,
@@ -3581,6 +3599,8 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             marker_styles: HashMap::new(),
             definition_defaults: Style::default(),
             context_paints: None,
+            marker_clip_remaining: limits.marker_clip_limits,
+            render_depth: 1,
             commands: 0,
             points: 0,
             expansions: 0,
@@ -3713,9 +3733,20 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         vp: Viewport,
         use_host: Option<&Element>,
     ) -> Result<(), SvgError> {
-        self.push_css_subject(el)?;
-        let result = self.render_scoped_element(el, affine, parent, vp, use_host);
-        self.css_path.pop();
+        let depth = self.render_depth.saturating_add(1);
+        if depth > self.limits.max_depth {
+            return Err(SvgError::TooDeep {
+                depth,
+                limit: self.limits.max_depth,
+            });
+        }
+        self.render_depth = depth;
+        let result = self.push_css_subject(el).and_then(|()| {
+            let result = self.render_scoped_element(el, affine, parent, vp, use_host);
+            self.css_path.pop();
+            result
+        });
+        self.render_depth -= 1;
         result
     }
 
@@ -5070,6 +5101,10 @@ mod tests {
             "viewBox=\"0 0 10 10\"",
             "preserveAspectRatio=\"none\"",
             "<ellipse rx=\"1\" ry=\"2\"/>",
+            "<marker id=\"m\" markerUnits=\"userSpaceOnUse\">",
+            "marker-start=\"url(#m)\"",
+            "marker-end=\"url(#m)\"",
+            "fill=\"context-stroke\"",
         ];
         const SEEDS: &[&[u8]] = &[
             b"<svg width=\"10\" height=\"10\"><rect width=\"5\" height=\"5\"/></svg>",
@@ -5081,6 +5116,9 @@ mod tests {
               A1 1 0 0 1 20 20 Z\"/></svg>",
             b"<svg><rect width=\"1\" height=\"1\" style=\"fill:#ff0000;stroke:blue;\
               stroke-width:2;stroke-dasharray:3 1;fill-rule:evenodd\"/></svg>",
+            b"<svg><defs><marker id=\"m\" markerUnits=\"userSpaceOnUse\">\
+              <path fill=\"context-stroke\" d=\"M-1 0L4 0L0 1Z\"/></marker></defs>\
+              <path stroke=\"red\" marker-end=\"url(#m)\" d=\"M0 0L10 0\"/></svg>",
         ];
         let limits = SvgLimits {
             max_bytes: 1 << 16,
@@ -5091,6 +5129,13 @@ mod tests {
             max_elements: 1 << 10,
             max_css_rules: 128,
             max_css_match_work: 1 << 16,
+            marker_clip_limits: crate::BooleanLimits {
+                max_flattened_segments: 1 << 10,
+                max_pair_tests: 1 << 16,
+                max_intersections: 1 << 10,
+                max_classification_tests: 1 << 17,
+                max_output_segments: 1 << 10,
+            },
         };
         let mut rng = Rng(0x666d_366e_6d5f_6675);
         for case in 0..2000u64 {

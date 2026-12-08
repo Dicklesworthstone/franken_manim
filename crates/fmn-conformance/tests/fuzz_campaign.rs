@@ -1085,6 +1085,13 @@ const SVG_LIMITS: fmn_geom::SvgLimits = fmn_geom::SvgLimits {
     max_elements: 1 << 12,
     max_css_rules: 128,
     max_css_match_work: 1 << 18,
+    marker_clip_limits: fmn_geom::BooleanLimits {
+        max_flattened_segments: 1 << 12,
+        max_pair_tests: 1 << 18,
+        max_intersections: 1 << 12,
+        max_classification_tests: 1 << 19,
+        max_output_segments: 1 << 12,
+    },
 };
 
 impl SvgDocumentProcessor {

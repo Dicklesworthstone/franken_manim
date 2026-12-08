@@ -26,12 +26,11 @@ pub(super) fn collect_paths<'tree>(
         out: &mut HashMap<&'tree str, Vec<&'tree Element>>,
     ) {
         path.push(el);
-        if local_name(&el.name) == "marker" {
-            if let Some(id) = attr(el, "id") {
-                if ids.get(id).is_some_and(|target| std::ptr::eq(*target, el)) {
-                    out.insert(id, path.clone());
-                }
-            }
+        if local_name(&el.name) == "marker"
+            && let Some(id) = attr(el, "id")
+            && ids.get(id).is_some_and(|target| std::ptr::eq(*target, el))
+        {
+            out.insert(id, path.clone());
         }
         for child in &el.children {
             visit(child, ids, path, out);
@@ -249,6 +248,17 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             .then(Affine::scale(units, units))
             .then(Affine::translate(-rx, -ry));
         let local_tolerance = placed.local_tolerance(self.tolerance, line)?;
+        // Curve conversion and viewport clipping are separate approximations.
+        // Split their allowance before either runs; placement has already
+        // reserved its own affine-rounding share in local_tolerance().
+        let source_tolerance = if style.overflow_hidden {
+            0.5 * local_tolerance
+        } else {
+            local_tolerance
+        };
+        if source_tolerance == 0.0 {
+            return Err(geom(GeomError::ToleranceUnreachable { needed: usize::MAX }));
+        }
         let contents = match attr(target, "transform") {
             Some(transform) => map.then(parse_transform(transform, line)?),
             None => map,
@@ -264,6 +274,16 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             ),
         };
         style.opacity *= host.opacity;
+
+        // Marker definitions enter through render_children rather than
+        // render_element, so count the definition itself in the expanded stack.
+        let depth = self.render_depth.saturating_add(1);
+        if depth > self.limits.max_depth {
+            return Err(SvgError::TooDeep {
+                depth,
+                limit: self.limits.max_depth,
+            });
+        }
 
         // Render in the marker's viewport first so hidden overflow can be
         // checked before placing it in world coordinates. Nested instances use
@@ -281,10 +301,12 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         let old_path = std::mem::replace(&mut self.css_path, definition_path);
         let old_scope = std::mem::replace(&mut self.css_scope, 0);
         let old_context = self.context_paints.replace(context);
-        let old_tolerance = std::mem::replace(&mut self.tolerance, local_tolerance);
+        let old_tolerance = std::mem::replace(&mut self.tolerance, source_tolerance);
         let first_shape = self.shapes.len();
         self.use_stack.push(id.to_owned());
+        self.render_depth = depth;
         let result = self.render_children(target, contents, &style, user_space);
+        self.render_depth -= 1;
         self.use_stack.pop();
         self.css_path = old_path;
         self.css_scope = old_scope;
@@ -293,16 +315,16 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         result?;
 
         let shapes = self.shapes.split_off(first_shape);
-        for shape in shapes {
-            if style.overflow_hidden && !contained(&shape, size) {
-                return Err(unsupported(line, "marker overflow clipping"));
-            }
-            // Relocation changes no topology: release this shape's already
-            // counted points before the ordinary emitter reserves them again.
+        for mut shape in shapes {
+            // Source geometry has already spent the input/output budgets.
+            // Release this shape before reserving its final clipped topology.
             self.points = self
                 .points
                 .checked_sub(shape.path.num_points())
                 .ok_or_else(|| malformed(line, "marker point accounting mismatch"))?;
+            if style.overflow_hidden && !contained(&shape, size) {
+                self.clip_marker(&mut shape, size, 0.5 * local_tolerance, line)?;
+            }
             self.css_work.charge(
                 shape
                     .style
@@ -315,9 +337,60 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         }
         Ok(())
     }
+
+    fn clip_marker(
+        &mut self,
+        shape: &mut SvgShape,
+        size: Viewport,
+        tolerance: f64,
+        line: usize,
+    ) -> Result<(), SvgError> {
+        // A painted stroke must be clipped as a surface, not as a centerline.
+        // Keep the precise refusal, including initially invisible stroke roles.
+        if shape.style.stroke.is_some() {
+            return Err(unsupported(line, "marker overflow clipping"));
+        }
+        let viewport = rect_path(0.0, 0.0, size.width, size.height, 0.0, 0.0)?;
+        // Use the single bounded flattening route. A routed boolean can first
+        // try and decline a curve-preserving probe whose work is not included
+        // in the fallback's statistics; that would undercount this shared cap.
+        let result = crate::path_boolean_flattened(
+            &shape.path,
+            &viewport,
+            crate::BooleanOperation::Intersection,
+            crate::BooleanOptions {
+                tolerance,
+                subject_fill_rule: shape.style.fill_rule,
+                clip_fill_rule: FillRule::NonZero,
+                limits: self.marker_clip_remaining,
+            },
+        )
+        .map_err(|source| SvgError::MarkerClip { line, source })?;
+        let used = result.stats;
+        let remaining = &mut self.marker_clip_remaining;
+        remaining.max_flattened_segments = remaining
+            .max_flattened_segments
+            .saturating_sub(used.flattened_segments);
+        remaining.max_pair_tests = remaining.max_pair_tests.saturating_sub(used.pair_tests);
+        remaining.max_intersections = remaining
+            .max_intersections
+            .saturating_sub(used.intersections);
+        remaining.max_classification_tests = remaining
+            .max_classification_tests
+            .saturating_sub(used.classification_tests);
+        remaining.max_output_segments = remaining
+            .max_output_segments
+            .saturating_sub(used.output_segments);
+        // Boolean boundaries are consistently oriented filled sets. They need
+        // neither the original even-odd rule nor a basic-shape constructor tag.
+        shape.path = result.path;
+        shape.style.fill_rule = FillRule::NonZero;
+        shape.kind = SvgShapeKind::Path;
+        Ok(())
+    }
 }
 
-/// Admit hidden overflow only when no clipping is required. Control-hull bounds
+/// Avoid a boolean when no clipping is required. Control-hull bounds
 /// are conservative for quadratics, and a miter/cap expansion bounds the stroke.
 /// A caller can request visible overflow explicitly; we never cut centerlines
 /// and pretend their new caps are a correctly clipped painted stroke.

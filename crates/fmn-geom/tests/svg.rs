@@ -9,7 +9,10 @@
 
 use fmn_core::color::Srgb;
 use fmn_geom::svg::{MAX_SVG_STYLE_DEFAULT_BYTES, SvgStyleDefaults};
-use fmn_geom::{Paint, SvgDocument, SvgError, SvgLimits};
+use fmn_geom::{
+    BooleanError, BooleanLimits, BooleanPhase, FillRule, Paint, SvgDocument, SvgError, SvgLimits,
+    SvgShapeKind,
+};
 
 fn fmt(v: f64) -> String {
     // Normalize -0.0 so the golden text is stable.
@@ -364,6 +367,7 @@ fn custom_budgets_bite() {
         max_elements: 16,
         max_css_rules: 16,
         max_css_match_work: 1 << 12,
+        marker_clip_limits: BooleanLimits::DEFAULT,
     };
     assert!(matches!(
         SvgDocument::parse_with_limits(b"<svg><g><g><g><g><g/></g></g></g></g></svg>", &limits),
@@ -1455,11 +1459,11 @@ fn marker_reference_failures_remain_typed_and_cycles_are_bounded() {
 }
 
 #[test]
-fn marker_default_viewport_refuses_required_clipping_but_visible_overflow_is_explicit() {
-    for (overflow, allowed) in [
-        ("", false),
-        ("overflow='hidden'", false),
-        ("overflow='visible'", true),
+fn marker_default_viewport_clips_fills_and_keeps_visible_overflow_explicit() {
+    for (overflow, area) in [
+        ("", 1.875),
+        ("overflow='hidden'", 1.875),
+        ("overflow='visible'", 2.5),
     ] {
         let source = marker_fixture(
             &format!(
@@ -1467,13 +1471,14 @@ fn marker_default_viewport_refuses_required_clipping_but_visible_overflow_is_exp
             ),
             "<line x2='10' marker-end='url(#m)'/>",
         );
-        let result = SvgDocument::parse(source.as_bytes());
-        if allowed {
-            assert_eq!(result.unwrap().shapes.len(), 2);
-        } else {
-            assert!(
-                matches!(result, Err(SvgError::UnsupportedFeature { feature, .. }) if feature == "marker overflow clipping")
-            );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        assert_eq!(document.shapes.len(), 2);
+        let marker = &document.shapes[1];
+        assert!((marker.path.area_vector()[2].abs() - area).abs() < 1e-9);
+        if overflow != "overflow='visible'" {
+            assert!(marker.path.points().iter().all(|point| {
+                point[0] >= 10.0 && point[0] <= 13.0 && point[1] >= 0.0 && point[1] <= 1.0
+            }));
         }
     }
     let contained = marker_fixture(
@@ -1482,6 +1487,228 @@ fn marker_default_viewport_refuses_required_clipping_but_visible_overflow_is_exp
     );
     assert_eq!(
         SvgDocument::parse(contained.as_bytes())
+            .unwrap()
+            .shapes
+            .len(),
+        2
+    );
+    let visible = contained.replace("<marker id='m'>", "<marker id='m' overflow='visible'>");
+    assert_eq!(
+        SvgDocument::parse(contained.as_bytes()).unwrap(),
+        SvgDocument::parse(visible.as_bytes()).unwrap(),
+        "fully contained geometry keeps its original path"
+    );
+    let outside = marker_fixture(
+        "<marker id='m'><rect x='10' y='10' width='2' height='2'/></marker>",
+        "<line x2='10' marker-end='url(#m)'/>",
+    );
+    assert_eq!(
+        SvgDocument::parse(outside.as_bytes()).unwrap().shapes.len(),
+        1
+    );
+}
+
+#[test]
+fn marker_viewport_clipping_preserves_even_odd_holes_as_oriented_filled_sets() {
+    let source = marker_fixture(
+        "<marker id='m' markerUnits='userSpaceOnUse'><path fill-rule='evenodd'\
+         d='M-1 -1H4V4H-1Z M1 1H2V2H1Z'/></marker>",
+        "<line x2='10' marker-end='url(#m)'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    let marker = &document.shapes[1];
+    assert_eq!(marker.style.fill_rule, FillRule::NonZero);
+    assert_eq!(marker.kind, SvgShapeKind::Path);
+    assert_eq!(marker.path.subpaths().len(), 2);
+    assert!((marker.path.area_vector()[2].abs() - 8.0).abs() < 1e-9);
+    let areas: Vec<f64> = marker
+        .path
+        .subpaths()
+        .iter()
+        .map(|points| {
+            points
+                .iter()
+                .step_by(2)
+                .zip(points.iter().skip(2).step_by(2))
+                .map(|(a, b)| 0.5 * (a[0] * b[1] - b[0] * a[1]))
+                .sum()
+        })
+        .collect();
+    assert!(
+        areas[0] * areas[1] < 0.0,
+        "the hole must have opposite winding"
+    );
+}
+
+#[test]
+fn curved_marker_clipping_honors_final_space_tolerance_under_magnification() {
+    // Two authored elliptical arcs make a radius-two disc at the viewport's
+    // origin. Its clipped first quadrant has area pi, independently of the
+    // converter and boolean implementation. The host magnifies errors 64-fold.
+    let scale = 64.0;
+    let tolerance = 0.01;
+    let source = marker_fixture(
+        "<marker id='m' markerUnits='userSpaceOnUse'>\
+         <path d='M-2 0A2 2 0 1 0 2 0A2 2 0 1 0 -2 0Z'/></marker>",
+        "<line x2='10' transform='scale(64)' marker-end='url(#m)'/>",
+    );
+    let document =
+        SvgDocument::parse_with_tolerance(source.as_bytes(), &SvgLimits::default(), tolerance)
+            .unwrap();
+    assert_eq!(document.shapes.len(), 2);
+    let marker = &document.shapes[1];
+    let local_tolerance = tolerance / scale;
+    // A tolerance-wide boundary strip bounds the area change. The exact
+    // quarter-disc perimeter is pi + 4, including its two straight radii.
+    let area_error = (std::f64::consts::PI + 4.0) * local_tolerance
+        + std::f64::consts::PI * local_tolerance * local_tolerance;
+    let area = marker.path.area_vector()[2].abs() / (scale * scale);
+    assert!(
+        (area - std::f64::consts::PI).abs() <= area_error,
+        "quarter-disc area {area}, allowed error {area_error}"
+    );
+    assert!(marker.path.points().iter().all(|point| {
+        point[0] >= 10.0 * scale - tolerance
+            && point[0] <= 12.0 * scale + tolerance
+            && point[1] >= -tolerance
+            && point[1] <= 2.0 * scale + tolerance
+    }));
+}
+
+#[test]
+fn marker_viewport_clips_before_viewbox_anchor_and_host_placement() {
+    let source = marker_fixture(
+        "<marker id='m' markerUnits='userSpaceOnUse' markerWidth='6' markerHeight='4'\
+         viewBox='0 0 3 2' refX='1' refY='.5'>\
+         <rect x='-1' y='-1' width='5' height='4'/></marker>",
+        "<line x2='10' transform='matrix(2 0 1 3 5 7)' marker-end='url(#m)'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    let marker = &document.shapes[1];
+    assert_eq!(marker.kind, SvgShapeKind::Path);
+    assert!((marker.path.area_vector()[2].abs() - 144.0).abs() < 1e-9);
+    for expected in [[20.0, 4.0], [32.0, 4.0], [36.0, 16.0], [24.0, 16.0]] {
+        assert!(
+            marker.path.points().iter().step_by(2).any(|point| {
+                (point[0] - expected[0]).abs() < 1e-9 && (point[1] - expected[1]).abs() < 1e-9
+            }),
+            "missing transformed viewport corner {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn marker_overflow_refuses_stroke_surface_clipping_even_for_latent_strokes() {
+    for paint in ["", "stroke-opacity='0'", "opacity='0'", "stroke-width='0'"] {
+        let definition = format!(
+            "<marker id='m' markerUnits='userSpaceOnUse'><path stroke='red' {paint}\
+             d='M-1 0L4 0L0 1Z'/></marker>"
+        );
+        let source = marker_fixture(&definition, "<line x2='10' marker-end='url(#m)'/>");
+        assert!(matches!(SvgDocument::parse(source.as_bytes()),
+            Err(SvgError::UnsupportedFeature { feature, .. }) if feature == "marker overflow clipping"));
+        let visible = source.replace("<marker id='m'", "<marker overflow='visible' id='m'");
+        assert_eq!(
+            SvgDocument::parse(visible.as_bytes()).unwrap().shapes.len(),
+            2
+        );
+    }
+}
+
+#[test]
+fn marker_clipping_spends_one_boolean_budget_across_all_instances() {
+    let definition = "<marker id='m' markerUnits='userSpaceOnUse'>\
+                      <path d='M-1 0L4 0L0 1Z'/></marker>";
+    let limits = SvgLimits {
+        marker_clip_limits: BooleanLimits {
+            max_output_segments: 4,
+            ..BooleanLimits::DEFAULT
+        },
+        ..Default::default()
+    };
+    let single = marker_fixture(definition, "<line x2='10' marker-end='url(#m)'/>");
+    assert_eq!(
+        SvgDocument::parse_with_limits(single.as_bytes(), &limits)
+            .unwrap()
+            .shapes
+            .len(),
+        2
+    );
+    let twice = marker_fixture(
+        definition,
+        "<line x2='10' marker-start='url(#m)' marker-end='url(#m)'/>",
+    );
+    assert!(matches!(
+        SvgDocument::parse_with_limits(twice.as_bytes(), &limits),
+        Err(SvgError::MarkerClip {
+            source: BooleanError::ResourceLimit {
+                phase: BooleanPhase::Output,
+                ..
+            },
+            ..
+        })
+    ));
+    assert_eq!(
+        SvgDocument::parse(twice.as_bytes()).unwrap().shapes.len(),
+        3
+    );
+}
+
+#[test]
+fn marker_clipping_reserves_its_larger_output_before_publication() {
+    // Three host points plus seven source triangle points fit ten. The clipped
+    // quadrilateral needs nine points, so its complete document needs twelve.
+    let source = marker_fixture(
+        "<marker id='m' markerUnits='userSpaceOnUse'><path d='M-1 0L4 0L0 1Z'/></marker>",
+        "<line x2='10' marker-end='url(#m)'/>",
+    );
+    let limits = SvgLimits {
+        max_output_points: 10,
+        ..Default::default()
+    };
+    assert!(matches!(
+        SvgDocument::parse_with_limits(source.as_bytes(), &limits),
+        Err(SvgError::TooManyPoints { .. })
+    ));
+    let limits = SvgLimits {
+        max_output_points: 12,
+        ..Default::default()
+    };
+    let document = SvgDocument::parse_with_limits(source.as_bytes(), &limits).unwrap();
+    assert_eq!(
+        document
+            .shapes
+            .iter()
+            .map(|shape| shape.path.num_points())
+            .sum::<usize>(),
+        12
+    );
+}
+
+#[test]
+fn marker_and_use_expansion_depth_includes_intervening_group_nesting() {
+    // Every authored definition fits six XML levels. Rendering the first use
+    // enters the group, the second use, and the marker's groups in one stack.
+    let source = marker_fixture(
+        "<g id='outer'><g><g><use href='#edge'/></g></g></g>\
+         <path id='edge' d='M0 0L10 0' marker-end='url(#m)'/>\
+         <marker id='m' overflow='visible'><g><g><path d='M0 0L2 0L0 1Z'/></g></g></marker>",
+        "<use href='#outer'/>",
+    );
+    let limits = SvgLimits {
+        max_depth: 6,
+        ..Default::default()
+    };
+    assert!(
+        matches!(SvgDocument::parse_with_limits(source.as_bytes(), &limits),
+        Err(SvgError::TooDeep { depth, limit: 6 }) if depth > 6)
+    );
+    let limits = SvgLimits {
+        max_depth: 16,
+        ..Default::default()
+    };
+    assert_eq!(
+        SvgDocument::parse_with_limits(source.as_bytes(), &limits)
             .unwrap()
             .shapes
             .len(),

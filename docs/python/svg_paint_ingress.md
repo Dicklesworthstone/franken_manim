@@ -186,11 +186,29 @@ kinds, external references and invalid geometry fail before a document is
 published.
 
 Marker overflow is explicit. The default `overflow="hidden"` is accepted when
-the complete painted geometry can be conservatively shown to stay inside the
-marker viewport. Geometry that would require clipping is refused as
-`marker overflow clipping`. Use `overflow="visible"` when the decoration is
-intended to extend outside its viewport. This does not add general SVG clipping,
-masking, filters or gradient paint servers.
+the complete painted geometry stays inside the marker viewport, preserving the
+original path. Filled geometry that crosses the viewport is intersected with
+the viewport by the existing bounded boolean kernel. This happens before the
+marker reference point, orientation, stroke-width units and host transform are
+applied. Even-odd holes survive as consistently oriented native fill contours.
+Curve conversion and clipping each receive half of the available local error
+tolerance, after allowance for the final transform's rounding error.
+
+Stroked geometry that requires clipping still has the named refusal
+`marker overflow clipping`; a stroke needs its painted surface clipped, including
+caps and joins. This also applies to initially transparent strokes, whose
+authored roles remain editable. Use `overflow="visible"` when the decoration is
+intended to extend outside its viewport. Marker viewport clipping does not add
+general `clipPath`, masking, filters or gradient paint servers.
+
+Native callers can lower `SvgLimits.marker_clip_limits`, a `BooleanLimits` budget
+shared by every clipped marker in the complete document. Flattened segments,
+intersection candidates, intersection events, face classification and output
+segments all debit that aggregate budget; a repeated marker does not receive a
+fresh allowance. Typed `SvgError::MarkerClip` errors retain the underlying
+boolean failure. The final clipped topology also consumes the document's point
+budget, even when clipping adds vertices. The nesting limit bounds the actual
+expanded group/use/marker traversal as well as the authored XML tree.
 
 ## Ownership and input boundaries
 

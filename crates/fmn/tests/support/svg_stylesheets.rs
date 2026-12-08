@@ -1,4 +1,4 @@
-//! Embedded SVG styles reach native editable geometry, animation and PNG output.
+//! Embedded SVG styles and markers reach editable geometry, animation and PNG output.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -46,6 +46,48 @@ const PRESENTATION: &str = r##"<svg width="12" height="8">
           d="M8 0Q9.5 -2 11 0"/>
     <rect fill="teal" x="8" y="5" width="3" height="2"/>
   </g>
+</svg>"##;
+
+const MARKERS: &str = r##"<svg width="12" height="8">
+  <defs>
+    <marker id="arrow" markerUnits="userSpaceOnUse" overflow="visible"
+            orient="auto-start-reverse">
+      <path fill="context-stroke" d="M0 0L-1 -.5L-1 .5Z"/>
+    </marker>
+    <style>.edge { marker-start:url(#arrow); marker-end:url(#arrow) }</style>
+  </defs>
+  <path fill="#4263eb" fill-rule="evenodd" d="M1 1H11V7H1Z M2 2H10V6H2Z"/>
+  <path class="edge" fill="none" stroke="#ff4020" stroke-width="2" d="M3 4L9 4"/>
+</svg>"##;
+
+// The independently authored result has no marker definitions, references or
+// context paints. The arrow at the start reverses; the end follows the path.
+const MARKER_PRESENTATION: &str = r##"<svg width="12" height="8">
+  <path fill="#4263eb" fill-rule="evenodd" d="M1 1H11V7H1Z M2 2H10V6H2Z"/>
+  <path fill="none" stroke="#ff4020" stroke-width="2" d="M3 4L9 4"/>
+  <path fill="#ff4020" d="M3 4L4 4.5L4 3.5Z"/>
+  <path fill="#ff4020" d="M9 4L8 3.5L8 4.5Z"/>
+</svg>"##;
+
+const CLIPPED_MARKERS: &str = r##"<svg width="12" height="8">
+  <defs>
+    <marker id="square" markerUnits="userSpaceOnUse" markerWidth="2" markerHeight="2"
+            refX="1" refY="1">
+      <rect x="-1" y="-1" width="4" height="4" fill="context-stroke"/>
+    </marker>
+  </defs>
+  <path fill="#4263eb" fill-rule="evenodd" d="M1 1H11V7H1Z M2 2H10V6H2Z"/>
+  <path fill="none" stroke="#ff4020" stroke-width="2" d="M3 4L9 4"
+        marker-start="url(#square)" marker-end="url(#square)"/>
+</svg>"##;
+
+// Default-hidden viewports cut the four-unit source rectangles to two-unit
+// squares before reference-point placement. These shapes need no SVG clipping.
+const CLIPPED_MARKER_PRESENTATION: &str = r##"<svg width="12" height="8">
+  <path fill="#4263eb" fill-rule="evenodd" d="M1 1H11V7H1Z M2 2H10V6H2Z"/>
+  <path fill="none" stroke="#ff4020" stroke-width="2" d="M3 4L9 4"/>
+  <path fill="#ff4020" d="M2 3H4V5H2Z"/>
+  <path fill="#ff4020" d="M8 3H10V5H8Z"/>
 </svg>"##;
 
 struct ImportedSvgScene {
@@ -118,6 +160,11 @@ fn render(source: &str, threads: u32) -> Result<Vec<Vec<u8>>, String> {
 pub struct Witness {
     pub first: Vec<u8>,
     pub last: Vec<u8>,
+    pub marker_first: Vec<u8>,
+    pub marker_last: Vec<u8>,
+    pub clipped_marker_first: Vec<u8>,
+    pub clipped_marker_last: Vec<u8>,
+    pub marker_frames: u64,
     pub frames: u64,
 }
 
@@ -168,9 +215,52 @@ pub fn verify() -> Result<Witness, String> {
             ));
         }
     }
+    let marker_expected = render(MARKER_PRESENTATION, 1)?;
+    let marker_image = decode_png(&marker_expected[0], &PngLimits::default())
+        .map_err(|error| error.to_string())?;
+    let orange_pixels = marker_image
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .filter(|pixel| pixel[0] > 180 && pixel[1] < 120 && pixel[2] < 100 && pixel[3] > 128)
+        .count();
+    if orange_pixels < 20 || marker_expected[0] == marker_expected[2] {
+        return Err("marker fixture lost its visible arrow geometry or animation".into());
+    }
+    let mut marker_frames = 3;
+    for threads in [1, 4, 16] {
+        let actual = render(MARKERS, threads)?;
+        marker_frames += 3;
+        if actual != marker_expected {
+            return Err(format!(
+                "SVG marker frames differ from authored triangles at {threads} workers"
+            ));
+        }
+    }
+    let clipped_expected = render(CLIPPED_MARKER_PRESENTATION, 1)?;
+    if clipped_expected[0] == clipped_expected[2] || clipped_expected[0] == marker_expected[0] {
+        return Err("clipped marker fixture lost its distinct geometry or animation".into());
+    }
+    marker_frames += 3;
+    for threads in [1, 4, 16] {
+        let actual = render(CLIPPED_MARKERS, threads)?;
+        marker_frames += 3;
+        if actual != clipped_expected {
+            return Err(format!(
+                "clipped SVG marker frames differ from authored squares at {threads} workers"
+            ));
+        }
+    }
+    frames += marker_frames;
     Ok(Witness {
         first: expected[0].clone(),
         last: expected[2].clone(),
+        marker_first: marker_expected[0].clone(),
+        marker_last: marker_expected[2].clone(),
+        clipped_marker_first: clipped_expected[0].clone(),
+        clipped_marker_last: clipped_expected[2].clone(),
+        marker_frames,
         frames,
     })
 }

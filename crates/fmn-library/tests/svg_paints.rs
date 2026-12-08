@@ -4,6 +4,73 @@ use fmn_library::svg::{SvgPaintOverrides, svg_mobject_with_paints};
 fn build(source: &str) -> VMobject {
     svg_mobject_with_paints(source.as_bytes(), SvgPaintOverrides::default()).unwrap()
 }
+
+#[test]
+fn marker_paints_join_the_editable_family_after_their_dashed_host() {
+    let source = r##"<svg><defs>
+      <marker id="arrow" markerUnits="userSpaceOnUse" overflow="visible">
+        <path fill="context-stroke" d="M0 0L-2 -1L-2 1Z"/>
+      </marker>
+    </defs><path fill="none" stroke="red" stroke-opacity=".4" opacity=".5"
+      stroke-dasharray="2 2" d="M0 0L10 0" marker-end="url(#arrow)"/></svg>"##;
+    let family = build(source);
+    assert_eq!(
+        family.children().len(),
+        2,
+        "one host and its expanded marker"
+    );
+    let host = &family.children()[0];
+    let arrow = &family.children()[1];
+    assert!(
+        host.children().len() > 2,
+        "the authored host remains dashed"
+    );
+    for dash in &host.children()[1..] {
+        assert_eq!(dash.style().stroke_opacity, 0.2);
+        assert_eq!(dash.style().fill_opacity, 0.0);
+    }
+    assert_eq!(
+        arrow.style().fill_color,
+        fmn_core::color::Srgb::from_rgb8(255, 0, 0)
+    );
+    assert_eq!(
+        arrow.style().fill_opacity,
+        0.5,
+        "context paint does not inherit stroke-opacity"
+    );
+    assert_eq!(arrow.style().stroke_opacity, 0.0);
+    assert_eq!(arrow.points()[0], [10.0, 0.0, 0.0]);
+    assert!((area(arrow).abs() - 2.0).abs() < 1e-8);
+    let moved = family.clone().shifted([3.0, 4.0, 0.0]);
+    assert_eq!(moved.children()[1].points()[0], [13.0, 4.0, 0.0]);
+    assert_eq!(family.children()[1].points()[0], [10.0, 0.0, 0.0]);
+}
+
+#[test]
+fn marker_context_paints_are_resolved_before_explicit_constructor_overrides() {
+    let source = br##"<svg><defs>
+      <marker id="arrow" markerUnits="userSpaceOnUse" overflow="visible">
+        <path fill="context-stroke" d="M0 0L-2 -1L-2 1Z"/>
+      </marker>
+    </defs><line x2="10" stroke="red" marker-end="url(#arrow)"/></svg>"##;
+    let blue = fmn_core::color::Srgb::from_rgb8(0, 0, 255);
+    let family = svg_mobject_with_paints(
+        source,
+        SvgPaintOverrides {
+            fill_color: Some(blue),
+            fill_opacity: Some(0.75),
+            stroke_width: Some(0.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let arrow = &family.children()[1];
+    assert_eq!(arrow.style().fill_color, blue);
+    assert_eq!(arrow.style().fill_opacity, 0.75);
+    assert_eq!(arrow.style().stroke_width, 0.0);
+    assert_eq!(arrow.points()[0], [10.0, 0.0, 0.0]);
+}
+
 fn area(mob: &VMobject) -> f64 {
     mob.path()
         .unwrap()
