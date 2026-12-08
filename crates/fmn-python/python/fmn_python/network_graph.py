@@ -100,6 +100,18 @@ def _discrete(method):
     return method
 
 
+def _check_editable(graph):
+    if any(vars(member).get('_is_animating', False) for member in graph.get_family()):
+        raise RuntimeError('finish the graph animation before editing its topology')
+
+
+def _restore_graph_edit(error, setter, previous):
+    try:
+        setter(previous)
+    except BaseException as cleanup:
+        BaseException.add_note(error, 'network edit rollback also failed: ' + type(cleanup).__name__)
+
+
 def _edge(a, b, coordinates, style, radius):
     if a != b:
         return m.Line(coordinates[a], coordinates[b], buff=0, **style)
@@ -249,13 +261,10 @@ class NetworkGraph(m.VGroup):
         marker = id(self)
         if marker in _EDITING:
             raise RuntimeError('network topology editing cannot reenter itself')
-        if vars(self).get('_is_animating', False):
-            raise RuntimeError('finish the graph animation before editing its topology')
-        self._check_structure()
-        before = (self._node_names, self._edge_pairs, tuple(self._vertex_group),
-                  tuple(self._edge_group), tuple(self._label_group))
         _EDITING.add(marker)
         try:
+            _check_editable(self)
+            before = _animation_binding(self)
             names, pairs = _inputs(vertices, edges)
             names, pairs, _ = _layout(names, pairs, 'circular', 1, (0, 0, 0), {})
             supplied = {} if positions is None else positions
@@ -280,20 +289,48 @@ class NetworkGraph(m.VGroup):
                     texts.append(old_labels[name] if name in old_labels else
                                  m.Text(text, **self._label_config).move_to(coordinates[name]))
                     label_names.append(name)
-            after = (self._node_names, self._edge_pairs, tuple(self._vertex_group),
-                     tuple(self._edge_group), tuple(self._label_group))
-            if before != after or vars(self).get('_is_animating', False):
+            if _animation_binding(self) != before:
                 raise RuntimeError('network changed during topology preparation')
-            # All user conversion, validation, layout and native construction
-            # precede any change to the graph's existing family.
-            self._edge_group.set_submobjects(lines)
-            self._vertex_group.set_submobjects(dots)
-            self._label_group.set_submobjects(texts)
-            self._node_names, self._edge_pairs, self._label_names = names, pairs, tuple(label_names)
-            current_vertices = self.vertices
-            for name, point in supplied.items():
-                current_vertices[name].move_to(point)
-            self.refresh_edges()
+            _check_editable(self)
+            groups = ((self._edge_group, lines), (self._vertex_group, dots),
+                      (self._label_group, texts))
+            old_catalogs = self._node_names, self._edge_pairs, self._label_names
+            attempted, geometry = [], []
+            geometry_started = False
+            try:
+                for group, children in groups:
+                    original = list(group.submobjects)
+                    if original != children:
+                        # Include the current writer: a native or authored
+                        # setter may raise after changing part of its family.
+                        attempted.append((group, original))
+                        group.set_submobjects(children)
+                self._node_names, self._edge_pairs, self._label_names = names, pairs, tuple(label_names)
+                # Only surviving visuals can require restoration. New objects
+                # disappear with the replacement groups. The normal edge/label
+                # refresh may move their descendants, including shared ones.
+                old_ids = {id(obj) for obj in (*old_edges.values(), *old_labels.values())}
+                roots = itertools.chain((old_vertices[name] for name in supplied if name in old_vertices),
+                                        (obj for obj in itertools.chain(lines, texts) if id(obj) in old_ids))
+                seen = set()
+                for root in roots:
+                    for member in root.get_family():
+                        if id(member) not in seen:
+                            seen.add(id(member))
+                            geometry.append((member, member.data.copy()))
+                current_vertices = self.vertices
+                geometry_started = True
+                for name, point in supplied.items():
+                    current_vertices[name].move_to(point)
+                self.refresh_edges()
+            except BaseException as error:
+                self._node_names, self._edge_pairs, self._label_names = old_catalogs
+                if geometry_started:
+                    for member, records in reversed(geometry):
+                        _restore_graph_edit(error, member.set_data, records)
+                for group, original in reversed(attempted):
+                    _restore_graph_edit(error, group.set_submobjects, original)
+                raise
         finally:
             _EDITING.discard(marker)
         return self

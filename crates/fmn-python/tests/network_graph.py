@@ -302,6 +302,51 @@ class NetworkSceneTests(unittest.TestCase):
         graph.add_edges(('x','y'),positions={'x':(-1,0),'y':(1,0)})
         self.assertEqual(set(graph.labels),{'x','y'});self.connected(graph)
 
+    def test_topology_setter_failures_restore_members_and_world_geometry(self):
+        for bound in (False, True):
+            for operation in ('vertex-group', 'label-group', 'vertex', 'edge', 'label'):
+                with self.subTest(bound=bound, operation=operation):
+                    graph = self.graph(labels=True)
+                    scene = m.Scene().add(graph) if bound else None
+                    graph.shift((1.25, -.75, .5))
+                    graph.refresh_edges()
+                    roots = tuple(scene.mobjects) if bound else ()
+                    old_family = tuple(graph.get_family())
+                    old_records = [member.data.copy() for member in old_family]
+                    old_catalogs = (graph.node_names, graph.edge_pairs, tuple(graph.labels))
+                    if operation == 'vertex-group':
+                        obj, method = graph._vertex_group, 'set_submobjects'
+                    elif operation == 'label-group':
+                        obj, method = graph._label_group, 'set_submobjects'
+                    elif operation == 'vertex':
+                        obj, method = graph.vertices['a'], 'move_to'
+                    elif operation == 'edge':
+                        obj, method = graph.get_edge('a', 'b'), 'set_points_as_corners'
+                    else:
+                        obj, method = graph.labels['b'], 'move_to'
+                    original = getattr(obj, method)
+                    failure = RuntimeError(operation)
+                    def fail_after_write(*args, **kwargs):
+                        delattr(obj, method)
+                        original(*args, **kwargs)
+                        raise failure
+                    setattr(obj, method, fail_after_write)
+                    def edit():
+                        return graph.set_graph(('a', 'b', 'd'), (('b', 'a'), ('a', 'd')),
+                                               positions={'a': (4, 3, 1), 'd': (-2, 1, 0)})
+                    with self.assertRaises(RuntimeError) as caught:
+                        edit()
+                    self.assertIs(caught.exception, failure)
+                    self.assertEqual((graph.node_names, graph.edge_pairs, tuple(graph.labels)), old_catalogs)
+                    self.assertEqual(tuple(graph.get_family()), old_family)
+                    for member, records in zip(old_family, old_records):
+                        np.testing.assert_array_equal(member.data, records)
+                    self.connected(graph)
+                    if bound:
+                        self.assertEqual(tuple(scene.mobjects), roots)
+                    self.assertIs(edit(), graph)
+                    self.connected(graph)
+
     def test_invalid_topology_inputs_leave_existing_graph_intact(self):
         graph=self.graph(True);before=tuple(graph.get_family())
         records=[obj.data.copy() for obj in before]
