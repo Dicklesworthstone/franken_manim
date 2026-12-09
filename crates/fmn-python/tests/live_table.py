@@ -335,6 +335,98 @@ class LiveTableTests(unittest.TestCase):
         self.assertEqual(result.values, (('b', '2'), ('a', '1')))
         equal_geometry(self, result, table)
 
+    def test_saved_table_restores_exact_shape_dataset_and_render_repeatedly(self):
+        for bound in (False, True):
+            with self.subTest(bound=bound):
+                table = self.table()
+                table.rotate(.2).stretch(1.3, 0)
+                table.note = m.Dot((1, .3, 0), radius=.08)
+                table.add(table.note)
+                table.get_cell(0, 0).set_color(m.RED)
+                scene = m.Scene()
+                parent = m.VGroup(table)
+                if bound:
+                    scene.add(parent)
+                roots = tuple(scene.mobjects)
+                table.save_state()
+                saved = table.saved_state
+                saved_cells = tuple(saved._table_cells)
+                camera = m.Camera(resolution=(128, 72))
+                expected_frame = camera.capture_snapshot(saved).png()
+                for headers, rows in ((['X'], [['much longer']]),
+                                      (['X', 'Y', 'Z'], [['q', '', 'r']] * 3)):
+                    table.set_data(rows, headers=headers).shift(m.UP)
+                    self.assertIs(table.restore(), table)
+                    self.assertIs(table.saved_state, saved)
+                    self.assertIs(parent[0], table)
+                    self.assertEqual(tuple(scene.mobjects), roots)
+                    self.assertEqual(table.headers, saved.headers)
+                    self.assertEqual(table.values, saved.values)
+                    self.assertEqual(table.shape, saved.shape)
+                    self.assertIs(table.note, table.submobjects[-1])
+                    self.assertIsNot(table.note, saved.note)
+                    self.assertTrue(set(map(id, table.get_family())).isdisjoint(map(id, saved.get_family())))
+                    self.assertEqual(tuple(saved._table_cells), saved_cells)
+                    self.assertEqual(camera.capture_snapshot(table).png(), expected_frame)
+                    equal_geometry(self, table, saved)
+                    table.get_cell(0, 0).set_color(m.GREEN)
+                    self.assertEqual(saved.get_cell(0, 0)._table_content[0].get_color(), m.RED)
+                self.assertEqual(scene.get_time(), 0)
+
+    def test_saved_table_recovers_partial_morphs_and_stale_animations_cannot_republish(self):
+        for kind in ('row sort', 'data'):
+            with self.subTest(kind=kind):
+                table = self.table().save_state()
+                table.set_data([['x', '10'], ['y', '22']])
+                if kind == 'row sort':
+                    anim = table.animate_sort_rows(1, reverse=True, rate_func=m.linear, final_alpha_value=.5)
+                else:
+                    anim = table.animate_data([['A', '0'], ['B', '3']], rate_func=m.linear, final_alpha_value=.5)
+                anim.begin()
+                with self.assertRaisesRegex(RuntimeError, 'active'):
+                    table.restore()
+                anim.finish()
+                table.restore()
+                self.assertEqual(table.values, table.saved_state.values)
+                equal_geometry(self, table, table.saved_state)
+                with self.assertRaisesRegex(RuntimeError, 'restored'):
+                    anim.finish()
+                anim.abort()
+                table.set_cell(0, 'value', '55')
+                self.assertEqual(table.values[0], ('a', '55'))
+
+    def test_restore_copies_foreign_table_and_keeps_original_after_failed_publication(self):
+        source = self.table()
+        foreign_scene = m.Scene().add(source)
+        table = TableMobject(['only'], [['x']])
+        scene = m.Scene().add(table)
+        roots, foreign_roots = tuple(scene.mobjects), tuple(foreign_scene.mobjects)
+        table.saved_state = source
+        old_cells = tuple(table._table_cells)
+        old_values = table.values
+        old_record = points(table)
+        original_set = table.set_submobjects
+        error = RuntimeError('setter raised after replacing the family')
+        def fail_once(children):
+            del table.set_submobjects
+            original_set(children)
+            raise error
+        table.set_submobjects = fail_once
+        with self.assertRaises(RuntimeError) as caught:
+            table.restore()
+        self.assertIs(caught.exception, error)
+        self.assertEqual(table.values, old_values)
+        self.assertEqual(tuple(table._table_cells), old_cells)
+        for left, right in zip(points(table), old_record, strict=True):
+            np.testing.assert_array_equal(left, right)
+        table.restore()
+        equal_geometry(self, table, source)
+        self.assertEqual(table.values, source.values)
+        self.assertIs(source._scene, foreign_scene)
+        self.assertIs(table._scene, scene)
+        self.assertEqual(tuple(scene.mobjects), roots)
+        self.assertEqual(tuple(foreign_scene.mobjects), foreign_roots)
+
     def test_native_table_render_matches_raw_native_grid_at_one_four_threads(self):
         class Actual(m.Scene):
             def construct(self):

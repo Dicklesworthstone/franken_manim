@@ -331,6 +331,48 @@ class TableMobject(m.VGroup):
                 self._publish(candidate)
         return self
 
+    def restore(self):
+        """Restore the saved table's dataset, layout, styles and native family.
+
+        Structural edits can change row, rule and glyph counts. The root keeps
+        its scene and parents; selectors after restore address snapshot copies.
+        """
+        with _EDITS.hold(self, message="table restore cannot reenter its table"):
+            if any(vars(member).get('_is_animating', False) for member in self.get_family()):
+                raise RuntimeError("finish the active table animation before restoring")
+            saved = getattr(self, 'saved_state', None)
+            if not isinstance(saved, TableMobject):
+                raise RuntimeError("table restore requires a saved table state")
+            saved._structure()
+            before = self._stamp()
+            # The saved family may belong to another scene. Detaching through
+            # the ordinary family copier also remaps each cell's content/anchor,
+            # shared descendants, annotations, and their named references.
+            source = m._copy_mobject_graph(saved, False, detach_bound=True)
+            replacement = source.copy()
+            original = self.copy()
+            original_children = tuple(self.submobjects)
+            if self._stamp() != before:
+                raise RuntimeError("table changed during saved-state preparation")
+            try:
+                self.set_submobjects(tuple(replacement.submobjects))
+                self.become(source)
+            except BaseException as error:
+                try:
+                    self.set_submobjects(original_children)
+                    m.Mobject.become(self, original)
+                except BaseException as cleanup:
+                    BaseException.add_note(error, "table restore rollback failed: " + type(cleanup).__name__)
+                raise
+            self._table_headers, self._table_values = source.headers, source.values
+            self._table_layout_size = source._table_layout_size
+            self._table_colors, self._table_font_size = source._table_colors, source._table_font_size
+            if vars(source).get('_table_data_partial', False):
+                self._table_data_partial = True
+            else:
+                vars(self).pop('_table_data_partial', None)
+        return self
+
     def _row_sort(self, column, key, reverse):
         if vars(self).get('_table_data_partial', False) or any(
                 vars(obj).get('_is_animating', False) or getattr(obj, 'locked_data_keys', ())
@@ -470,12 +512,15 @@ class TableDataAnimation(m.Transform):
         # Only semantic endpoint data is retained on the animation, never an
         # active-invocation lock on the copied mobject.
         self._table_initial = self.mobject.copy()
+        self._cell_owner = self.mobject._table_cells
         target = self.mobject.copy()
         target.set_data(self._data_rows, headers=self._data_headers)
         self.target_mobject = target
         return super().begin()
 
     def interpolate_mobject(self, alpha):
+        if self._cell_owner is not self.mobject._table_cells:
+            raise RuntimeError("table was restored after the data animation began")
         self._sampled_alphas = []
         return super().interpolate_mobject(alpha)
 
@@ -484,6 +529,10 @@ class TableDataAnimation(m.Transform):
         return super().interpolate_submobject(submobject, start, target, alpha)
 
     def finish(self):
+        if self._table_initial is None:
+            return
+        if self._cell_owner is not self.mobject._table_cells:
+            raise RuntimeError("table was restored after the data animation began")
         super().finish()
         if self._sampled_alphas and all(value >= 1 for value in self._sampled_alphas):
             self.mobject._publish(self.target_mobject)
@@ -491,13 +540,17 @@ class TableDataAnimation(m.Transform):
             self.mobject._publish(self._table_initial)
         else:
             self.mobject._table_data_partial = True
+            return
+        self._table_initial = None
 
     def abort(self):
+        initial, self._table_initial = self._table_initial, None
+        if initial is None or self._cell_owner is not self.mobject._table_cells:
+            return
         try:
             super().abort()
         finally:
-            if self._table_initial is not None:
-                self.mobject._publish(self._table_initial)
+            self.mobject._publish(initial)
 
 
 class TableRowSort(m.Transform):
@@ -520,6 +573,7 @@ class TableRowSort(m.Transform):
                 target._position_sorted_rows(self._sort_order)
             if table._stamp() != before:
                 raise RuntimeError("table changed while preparing its row animation")
+            self._cell_owner = table._table_cells
             self._sort_cells = tuple(table._table_cells.submobjects)
             self._sort_values = table.values
             self._sort_initial = table.copy()
@@ -531,6 +585,8 @@ class TableRowSort(m.Transform):
                 raise
 
     def interpolate_mobject(self, alpha):
+        if self._cell_owner is not self.mobject._table_cells:
+            raise RuntimeError("table was restored after the row sort began")
         self._sort_at_start = self._sort_at_end = True
         try:
             return super().interpolate_mobject(alpha)
@@ -547,6 +603,8 @@ class TableRowSort(m.Transform):
         if self._sort_initial is None:
             return
         table = self.mobject
+        if self._cell_owner is not table._table_cells:
+            raise RuntimeError("table was restored after the row sort began")
         with _EDITS.hold(table, message="table sorting cannot reenter its table"):
             try:
                 super().finish()
@@ -580,7 +638,7 @@ class TableRowSort(m.Transform):
 
     def abort(self):
         initial, self._sort_initial = self._sort_initial, None
-        if initial is None:
+        if initial is None or self._cell_owner is not self.mobject._table_cells:
             return
         try:
             super().abort()

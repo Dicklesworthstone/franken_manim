@@ -76,6 +76,15 @@ refusal; the authored edit is not erased. Copying/checkpointing inside that inpu
 callback does not copy an active-operation lock. The guard excludes reentry, not
 arbitrary concurrent Scene mutation.
 
+## Restoring a saved table
+
+Call `table.save_state()` before an edit and `table.restore()` to recover the
+saved headers, values, shape, placement, colors, glyphs and annotations. This
+works after changing the row or column count, sorting rows, or finishing an
+animation at a partial endpoint. Reacquire cell and rule handles after a
+restore. The table root stays in its original scene and the restored members
+are independent copies of the saved family.
+
 ## Sorting live rows
 
 Use a header name or column index with `sort_rows`. For example,
