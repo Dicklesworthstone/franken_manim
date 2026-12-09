@@ -12,6 +12,7 @@ import operator
 import manimlib as m
 import numpy as np
 
+from .copying import FamilyRefs
 from .invocation import InvocationGuard
 
 _EDITS = InvocationGuard()
@@ -167,10 +168,12 @@ class TableMobject(m.VGroup):
         return _index(column, len(self.headers))
 
     def get_cell(self, row, column):
-        return self._table_cells[(_index(row, len(self.values)) + 1) * len(self.headers) + self._column(column)]
+        cells = vars(self).get('_restore_cells', self._table_cells.submobjects)
+        return cells[(_index(row, len(self.values)) + 1) * len(self.headers) + self._column(column)]
 
     def get_headers(self):
-        return m.VGroup(*self._table_cells.submobjects[:len(self.headers)])
+        cells = vars(self).get('_restore_cells', self._table_cells.submobjects)
+        return m.VGroup(*cells[:len(self.headers)])
 
     def get_rows(self):
         return m.VGroup(*(m.VGroup(*(self.get_cell(row, col) for col in range(self.shape[1])))
@@ -181,18 +184,23 @@ class TableMobject(m.VGroup):
                           for col in range(self.shape[1])))
 
     def get_rules(self):
-        return m.VGroup(*self._table_rules.submobjects)
+        return m.VGroup(*vars(self).get('_restore_rules', self._table_rules.submobjects))
 
 
     def _structure(self):
         rows, cols = len(self._table_values), len(self._table_headers)
+        cells = vars(self).get('_restore_cells', self._table_cells.submobjects)
+        rules = vars(self).get('_restore_rules', self._table_rules.submobjects)
         if (self._table_rules not in self.submobjects or self._table_cells not in self.submobjects
                 or self._table_anchors not in self.submobjects
-                or len(self._table_rules) != rows + cols
-                or len(self._table_cells) != (rows + 1) * cols
-                or len(self._table_anchors) != 3):
+                or len(rules) != rows + cols or len(cells) != (rows + 1) * cols
+                or (len(self._table_anchors) != 3 and '_restore_cells' not in vars(self))):
             raise RuntimeError("table-owned rule/cell structure was edited directly")
-        for cell in self._table_cells:
+        if '_restore_cells' in vars(self):
+            if (not set(cells).issubset(self._table_cells.submobjects)
+                    or not set(rules).issubset(self._table_rules.submobjects)):
+                raise RuntimeError("table restore lost its source selection")
+        for cell in cells:
             if (getattr(cell, '_table_content', None) not in cell.submobjects
                     or getattr(cell, '_table_anchor', None) not in cell.submobjects):
                 raise RuntimeError("table cell content/anchor was removed")
@@ -340,38 +348,51 @@ class TableMobject(m.VGroup):
         with _EDITS.hold(self, message="table restore cannot reenter its table"):
             if any(vars(member).get('_is_animating', False) for member in self.get_family()):
                 raise RuntimeError("finish the active table animation before restoring")
-            saved = getattr(self, 'saved_state', None)
-            if not isinstance(saved, TableMobject):
-                raise RuntimeError("table restore requires a saved table state")
-            saved._structure()
-            before = self._stamp()
-            # The saved family may belong to another scene. Detaching through
-            # the ordinary family copier also remaps each cell's content/anchor,
-            # shared descendants, annotations, and their named references.
-            source = m._copy_mobject_graph(saved, False, detach_bound=True)
-            replacement = source.copy()
-            original = self.copy()
-            original_children = tuple(self.submobjects)
-            if self._stamp() != before:
-                raise RuntimeError("table changed during saved-state preparation")
-            try:
-                self.set_submobjects(tuple(replacement.submobjects))
-                self.become(source)
-            except BaseException as error:
-                try:
-                    self.set_submobjects(original_children)
-                    m.Mobject.become(self, original)
-                except BaseException as cleanup:
-                    BaseException.add_note(error, "table restore rollback failed: " + type(cleanup).__name__)
-                raise
-            self._table_headers, self._table_values = source.headers, source.values
-            self._table_layout_size = source._table_layout_size
-            self._table_colors, self._table_font_size = source._table_colors, source._table_font_size
-            if vars(source).get('_table_data_partial', False):
-                self._table_data_partial = True
-            else:
-                vars(self).pop('_table_data_partial', None)
+            self._restore_snapshot(getattr(self, 'saved_state', None))
         return self
+
+    def _restore_snapshot(self, saved):
+        if not isinstance(saved, TableMobject):
+            raise RuntimeError("table restore requires a saved table state")
+        saved._structure()
+        before = self._stamp()
+        # The saved family may belong to another scene. Detaching through
+        # the ordinary family copier also remaps each cell's content/anchor,
+        # shared descendants, annotations, and their named references.
+        source = m._copy_mobject_graph(saved, False, detach_bound=True)
+        replacement = source.copy()
+        original = self.copy()
+        original_children = tuple(self.submobjects)
+        if self._stamp() != before:
+            raise RuntimeError("table changed during saved-state preparation")
+        try:
+            self.set_submobjects(tuple(replacement.submobjects))
+            self.become(source)
+        except BaseException as error:
+            try:
+                self.set_submobjects(original_children)
+                m.Mobject.become(self, original)
+            except BaseException as cleanup:
+                BaseException.add_note(error, "table restore rollback failed: " + type(cleanup).__name__)
+            raise
+        self._table_headers, self._table_values = source.headers, source.values
+        self._table_layout_size = source._table_layout_size
+        self._table_colors, self._table_font_size = source._table_colors, source._table_font_size
+        for name in ('_restore_cells', '_restore_rules'):
+            if name in vars(replacement):
+                setattr(self, name, vars(replacement)[name])
+            else:
+                vars(self).pop(name, None)
+        if vars(source).get('_table_data_partial', False):
+            self._table_data_partial = True
+        else:
+            vars(self).pop('_table_data_partial', None)
+        return self
+
+    def _animate_restore(self):
+        return m.Restore(self)
+
+    restore._override_animate = _animate_restore
 
     def _row_sort(self, column, key, reverse):
         if vars(self).get('_table_data_partial', False) or any(
@@ -648,3 +669,113 @@ class TableRowSort(m.Transform):
             table._install_sort_pose(initial)
             table._table_values = self._sort_values
             vars(table).pop('_table_data_partial', None)
+
+
+class _TableRestore(m.Restore):
+    """Interpolate ordinary Transform geometry and publish exact table endpoints."""
+
+    def __init__(self, mobject, *args, **kwargs):
+        super().__init__(mobject, *args, **kwargs)
+        self._saved = self.target_mobject
+        self._initial = None
+
+    def begin(self):
+        if self._initial is not None:
+            self.abort()
+        table = self.mobject
+        with _EDITS.hold(table, message="table restore cannot reenter its table"):
+            if (vars(table).get('_table_data_partial', False)
+                    or any(vars(obj).get('_is_animating', False) for obj in table.get_family())):
+                raise RuntimeError("finish the active table morph or restore a checkpoint before animating")
+            if not isinstance(self._saved, TableMobject):
+                raise TypeError("animated table restore requires a saved TableMobject")
+            table._structure()
+            self._saved._structure()
+            # Keep a pristine destination. Transform may pad glyphs in its
+            # working target to align different strings for interpolation.
+            self._destination = m._copy_mobject_graph(self._saved, False, detach_bound=True)
+            self.target_mobject = self._destination.copy()
+            self._cell_owner = table._table_cells
+            self._initial = table.copy()
+            self._original_children = [(member, tuple(member.submobjects))
+                                       for member in table.get_family()]
+            # Transform can pad cell/rule families when the saved grid has a
+            # different shape. Selectors still address the source's real
+            # members until a complete endpoint commits. FamilyRefs remaps
+            # these selections for copies of a partway-through animation.
+            table._restore_cells = FamilyRefs(table._table_cells.submobjects)
+            table._restore_rules = FamilyRefs(table._table_rules.submobjects)
+            try:
+                return super().begin()
+            except BaseException as error:
+                self._recover(error)
+                raise
+
+    def interpolate_mobject(self, alpha):
+        if self._cell_owner is not self.mobject._table_cells:
+            raise RuntimeError("table was restored after the animation began")
+        self._at_start = self._at_end = True
+        try:
+            return super().interpolate_mobject(alpha)
+        except BaseException as error:
+            self._recover(error)
+            raise
+
+    def interpolate_submobject(self, submobject, start, target, alpha):
+        self._at_start &= alpha <= 0
+        self._at_end &= alpha >= 1
+        return super().interpolate_submobject(submobject, start, target, alpha)
+
+    def finish(self):
+        if self._initial is None:
+            return
+        table = self.mobject
+        if self._cell_owner is not table._table_cells:
+            raise RuntimeError("table was restored after the animation began")
+        with _EDITS.hold(table, message="table restore cannot reenter its table"):
+            try:
+                super().finish()
+                if self._at_end:
+                    table._restore_snapshot(self._destination)
+                elif self._at_start:
+                    self._restore_initial()
+                else:
+                    table._table_data_partial = True
+                    return
+                self._initial = self._original_children = None
+            except BaseException as error:
+                self._recover(error)
+                raise
+
+    def clean_up_from_scene(self, scene):
+        if self.replace_mobject_with_target_in_scene:
+            self.target_mobject = self.mobject.copy()
+        return super().clean_up_from_scene(scene)
+
+    def _recover(self, error):
+        try:
+            self.abort()
+        except BaseException as cleanup:
+            BaseException.add_note(error, "table animation rollback failed: " + type(cleanup).__name__)
+
+    def abort(self):
+        if self._initial is None or self._cell_owner is not self.mobject._table_cells:
+            return
+        try:
+            super().abort()
+        finally:
+            self._restore_initial()
+            self._initial = self._original_children = None
+
+    def _restore_initial(self):
+        # Undo alignment padding using the original edges so existing cell,
+        # glyph, rule and annotation handles still refer to the live table.
+        for member, children in self._original_children:
+            if tuple(member.submobjects) != children:
+                member.set_submobjects(children)
+        self.mobject.become(self._initial)
+        for name in ('_restore_cells', '_restore_rules', '_table_data_partial'):
+            vars(self.mobject).pop(name, None)
+
+
+TableMobject._fmn_restore_animation = _TableRestore

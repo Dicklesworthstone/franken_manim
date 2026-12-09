@@ -85,6 +85,15 @@ animation at a partial endpoint. Reacquire cell and rule handles after a
 restore. The table root stays in its original scene and the restored members
 are independent copies of the saved family.
 
+Animate the same checkpoint with `scene.play(Restore(table))` or
+`scene.play(table.animate.restore())`. Both interpolate placement, style and
+glyphs through Transform, including when the row or column count changes.
+The table exposes its source headers, values and cell selectors during
+playback. A full endpoint installs the saved dataset. A rate that returns to
+zero or an aborted animation preserves the original cell and glyph handles.
+A partial endpoint keeps its displayed geometry and source data until a
+checkpoint is restored or the animation is completed.
+
 ## Sorting live rows
 
 Use a header name or column index with `sort_rows`. For example,

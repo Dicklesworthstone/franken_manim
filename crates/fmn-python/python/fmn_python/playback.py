@@ -111,6 +111,16 @@ def _install_restore_playback(g: dict[str, Any]) -> None:
     """Restore the public Transform lineage and constructor-selected target."""
     Restore, Transform, Mobject = g["Restore"], g["Transform"], g["Mobject"]
 
+    def restore_new(cls, mobject=None, *args, **kwargs):
+        # Composite mobjects can own additional endpoint state (e.g. table
+        # values). Keep ordinary Restore and authored animation subclasses on
+        # their existing paths, including native lowering for stock geometry.
+        if cls is Restore:
+            specialized = getattr_static(type(mobject), "_fmn_restore_animation", None)
+            if isinstance(specialized, type) and issubclass(specialized, Restore):
+                cls = specialized
+        return object.__new__(cls)
+
     def restore_init(self, mobject, path_arc=0.0, path_arc_axis=g["_OUT"],
                      path_func=None, **kwargs):
         saved = getattr(mobject, "saved_state", None)
@@ -145,6 +155,7 @@ def _install_restore_playback(g: dict[str, Any]) -> None:
     restore_init.__name__ = "__init__"
     restore_init.__qualname__ = Restore.__qualname__ + ".__init__"
     restore_init.__module__ = Restore.__module__
+    Restore.__new__ = staticmethod(restore_new)
     Restore.__init__ = restore_init
 
 

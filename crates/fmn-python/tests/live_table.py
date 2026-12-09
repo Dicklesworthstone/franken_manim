@@ -427,6 +427,110 @@ class LiveTableTests(unittest.TestCase):
         self.assertEqual(tuple(scene.mobjects), roots)
         self.assertEqual(tuple(foreign_scene.mobjects), foreign_roots)
 
+    def test_scene_and_builder_restore_captured_dataset_across_grid_shapes(self):
+        camera = m.Camera(resolution=(128, 72))
+        for builder, headers, rows in (
+                (False, ['only'], [['LONG SOURCE']]),
+                (True, ['A', 'B', 'C'], [['x', '', 'z']] * 3)):
+            with self.subTest(builder=builder):
+                table = self.table()
+                scene = m.Scene().add(table)
+                table.save_state()
+                saved = table.saved_state
+                table.set_data(rows, headers=headers).shift(m.RIGHT)
+                table.add(m.Dot(m.DOWN))
+                animation = (table.animate(run_time=.125).restore() if builder
+                             else m.Restore(mobject=table, path_arc=.4, run_time=.125))
+                # Keep the selected saved object live up to begin, even when
+                # the author saves another checkpoint after construction.
+                table.save_state()
+                saved.set_cell(0, 0, 'captured').set_color(m.RED)
+                expected = camera.capture_snapshot(saved).png()
+                scene.play(animation)
+                self.assertEqual(table.headers, saved.headers)
+                self.assertEqual(table.values, saved.values)
+                self.assertEqual(table.shape, saved.shape)
+                self.assertEqual(table.saved_state.headers, tuple(headers))
+                self.assertEqual(camera.capture_snapshot(table).png(), expected)
+                self.assertEqual(tuple(scene.mobjects), (table,))
+                self.assertGreaterEqual(scene.get_time(), .125)
+                self.assertIsNot(table.get_cell(0, 0), saved.get_cell(0, 0))
+                table.set_cell(0, 0, 'next')
+
+    def test_animated_restore_partial_keeps_live_source_selectors_and_recovers(self):
+        table = self.table()
+        camera = m.Camera(resolution=(128, 72))
+        scene = m.Scene().add(table)
+        table.save_state()
+        saved = table.saved_state
+        expected = camera.capture_snapshot(saved).png()
+        table.set_data([['x'], ['y'], ['z']], headers=['new']).shift(m.RIGHT)
+        original, cells = table.values, tuple(table.get_cell(i, 0) for i in range(3))
+        before = camera.capture_snapshot(table).png()
+        rules = tuple(table.get_rules())
+        animation = m.Restore(table, final_alpha_value=.5, rate_func=m.linear, lag_ratio=.01)
+        animation.begin()
+        animation.interpolate(.4)
+        self.assertEqual(tuple(table.get_cell(i, 0) for i in range(3)), cells)
+        self.assertEqual(tuple(table.get_rules()), rules)
+        animation.finish()
+        self.assertEqual(table.values, original)
+        partial_frame = camera.capture_snapshot(table).png()
+        self.assertNotIn(partial_frame, (before, expected))
+        with self.assertRaisesRegex(RuntimeError, 'unfinished'):
+            table.set_cell(0, 0, 'stale')
+        copied = table.copy()
+        copied._structure()
+        self.assertTrue(all(copied.get_cell(i, 0) is not cells[i] for i in range(3)))
+        table.save_state()
+        partial = table.saved_state
+        table.saved_state = saved
+        table.restore()
+        with self.assertRaisesRegex(RuntimeError, 'restored'):
+            animation.finish()
+        animation.abort()
+        self.assertEqual(camera.capture_snapshot(table).png(), expected)
+        table.saved_state = partial
+        table.restore()
+        self.assertEqual(table.values, original)
+        self.assertEqual(camera.capture_snapshot(table).png(), partial_frame)
+        self.assertTrue(all(table.get_cell(i, 0) in table.get_family() for i in range(3)))
+        table.saved_state = saved
+        table.restore()
+        self.assertEqual(tuple(scene.mobjects), (table,))
+
+    def test_returning_and_failed_restore_preserve_original_handles_and_pixels(self):
+        table = self.table()
+        scene = m.Scene().add(table)
+        table.save_state()
+        table.set_data([['different']], headers=['one']).shift(m.RIGHT)
+        cell = table.get_cell(0, 0)
+        glyph = cell._table_content[0]
+        camera = m.Camera(resolution=(128, 72))
+        before = camera.capture_snapshot(table).png()
+        scene.play(m.Restore(table, rate_func=m.there_and_back), run_time=.125)
+        self.assertIs(table.get_cell(0, 0), cell)
+        self.assertIs(cell._table_content[0], glyph)
+        self.assertEqual(camera.capture_snapshot(table).png(), before)
+        failure = RuntimeError('authored table path failed')
+        def path(a, b, alpha):
+            if .5 < alpha < 1:
+                raise failure
+            return a + alpha * (b - a)
+        animation = m.Restore(table, rate_func=m.linear, path_func=path)
+        animation.begin()
+        animation.interpolate(.4)
+        self.assertNotEqual(camera.capture_snapshot(table).png(), before)
+        with self.assertRaises(RuntimeError) as caught:
+            animation.interpolate(.7)
+        self.assertIs(caught.exception, failure)
+        self.assertEqual(table.values, (('different',),))
+        self.assertIs(table.get_cell(0, 0), cell)
+        self.assertIs(cell._table_content[0], glyph)
+        self.assertEqual(camera.capture_snapshot(table).png(), before)
+        animation.abort()
+        table.set_cell(0, 0, 'editable')
+
     def test_native_table_render_matches_raw_native_grid_at_one_four_threads(self):
         class Actual(m.Scene):
             def construct(self):
