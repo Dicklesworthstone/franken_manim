@@ -49,8 +49,8 @@ function device() {
     }};
   return audio;
 }
-async function fixture(audio = null, endsAt = null) {
-  const ids = ['canvas', 'status', 'scrub', 'play', 'labels', 'restartWorker', 'frameLabel', 'bundleFile', 'loadDemo', 'playSegment'];
+async function fixture(audio = null, endsAt = null, modeLoads = null) {
+  const ids = ['canvas', 'status', 'scrub', 'play', 'labels', 'restartWorker', 'frameLabel', 'bundleFile', 'loadDemo', 'playSegment', 'pictureOnly'];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const document = Object.assign(new EventTarget(), {hidden: false,
     getElementById: id => elements[id], createElement: () => new Element()});
@@ -63,10 +63,14 @@ async function fixture(audio = null, endsAt = null) {
     createSession(options) {
       session = {current: null, restartGate: null, failRestart: null, restartCalls: [], cancels: 0,
         renders: [], invalidations: 0, epoch: 0, pending: false, disposed: false, presented: [],
-        async load(read) {
+        async load(read, {pictureOnly}) {
           const epoch = ++this.epoch; this.pending = false; await read(new AbortController().signal);
           if (this.disposed || epoch !== this.epoch) return false;
-          this.current = movie(this.current ? null : audio); return true;
+          if (modeLoads) {
+            const next = modeLoads(pictureOnly);
+            this.current?.audio?.dispose(); this.current = next;
+          } else this.current = movie(this.current ? null : audio);
+          return true;
         },
         async restart(frame) {
           this.restartCalls.push(frame); const epoch = ++this.epoch;
@@ -241,4 +245,32 @@ test('an earlier Wasm player keeps continuous playback when segment bounds are u
   const f = await fixture();
   assert.equal(f.elements.playSegment.disabled, true);
   assert.equal(f.elements.play.disabled, false);
+});
+
+test('picture-only control retries a refused narration and reopens it with sound when available', async () => {
+  const audio = device(), modes = [];
+  let available = false;
+  const f = await fixture(null, frame => [frame < 2 ? 2 : 32, frame < 2 ? 32 : null], pictureOnly => {
+    modes.push(pictureOnly);
+    if (!pictureOnly && !available) throw new Error('Audio device unavailable.');
+    const source = movie(audio);
+    return {...source, audio: pictureOnly ? null : audio, pictureOnly};
+  });
+  assert.match(f.elements.status.textContent, /Audio device unavailable/);
+  const toggle = f.elements.pictureOnly;
+  toggle.checked = true; toggle.dispatchEvent(new Event('change')); await flush();
+  assert.equal(f.owner.current.audio, null);
+  assert.match(f.elements.status.textContent, /picture only \(soundtrack skipped\)/);
+  f.elements.playSegment.click(); await flush();
+  const [id, tick] = [...f.callbacks][0]; f.callbacks.delete(id); tick(1100);
+  assert.equal(f.elements.frameLabel.textContent, '1 / 31');
+  assert.equal(f.elements.playSegment.textContent, 'Continue');
+  assert.equal(audio.starts, 0);
+  available = true;
+  toggle.checked = false; toggle.dispatchEvent(new Event('change')); await flush();
+  assert.equal(f.owner.current.audio, audio);
+  assert.equal(f.elements.frameLabel.textContent, '0 / 31');
+  assert.deepEqual(modes, [false, true, false]);
+  f.elements.play.click(); await flush();
+  assert.equal(audio.starts, 1);
 });

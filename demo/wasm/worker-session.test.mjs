@@ -458,3 +458,62 @@ test('recorded segment ends follow the delivered picture on load, seek, resize a
   const bad = rig({endAt: () => 2});
   await assert.rejects(bad.load(), /segment boundaries/);
 });
+
+test('picture-only loading releases narrated PCM before playback and remembers the mode on restart', async () => {
+  const f = rig({sound: true, copyFailure: true}, {streamAudio: true, prepareAudio: null});
+  const read = async () => recording([9]);
+  assert(await f.session.load(read, {pictureOnly: true}));
+  const {audio, soundtrack, metadata, renderer} = f.session.current;
+  assert.equal(audio, null);
+  assert.equal(soundtrack, null);
+  assert.equal(metadata.hasSoundtrack, true);
+  assert.equal(metadata.audio.channels, 2);
+  assert.equal(f.natives[0].facts.pcmFrees, 1);
+  assert.deepEqual(f.natives[0].facts.copies, []);
+  await assert.rejects(renderer.readAudio(0, 1), /no retained soundtrack/);
+  f.session.render(7); await flush();
+  assert.deepEqual(f.frames.at(-1), {index: 7, bytes: expectedPixels(7)});
+  assert(await f.session.restart());
+  assert.equal(f.session.current.pictureOnly, true);
+  assert.equal(f.session.current.renderer.frame, 7);
+  assert.equal(f.natives[1].facts.pcmFrees, 1);
+  assert.deepEqual(f.natives[1].facts.copies, []);
+  const paused = f.session.current;
+  await assert.rejects(f.session.load(read), /requires an audio adapter/);
+  assert.equal(f.session.current, paused);
+  f.session.dispose();
+  assert.deepEqual(f.natives.map(n => n.facts.pcmFrees), [1, 1, 1]);
+});
+
+test('switching between narrated and picture-only loads replaces only an admitted generation', async () => {
+  const f = rig({sound: true});
+  const read = async () => recording([8]);
+  assert(await f.session.load(read));
+  const original = f.session.current.audio;
+  assert(original);
+  assert(await f.session.load(read, {pictureOnly: true}));
+  assert.equal(original.disposed, 1);
+  assert.equal(f.session.current.audio, null);
+  assert.deepEqual(f.natives[1].facts.copies, []);
+  assert(await f.session.load(read));
+  assert.notEqual(f.session.current.audio, original);
+  assert.equal(f.audio.length, 2);
+  assert(f.natives[2].facts.copies.length > 0);
+});
+
+test('picture-only loads retain admission limits and require worker confirmation', async () => {
+  const read = async () => recording();
+  const limited = rig({sound: true}, {maxAudioBytes: 4});
+  await assert.rejects(limited.session.load(read, {pictureOnly: true}), /PCM byte budget/);
+  assert.equal(limited.natives[0].facts.pcmFrees, 1);
+  assert.deepEqual(limited.natives[0].facts.copies, []);
+  for (const edit of [value => ({...value, audioMode: 'eager'}),
+                      value => ({...value, channels: [new ArrayBuffer(4)]})]) {
+    const f = rig({sound: true});
+    const pending = f.session.load(read, {pictureOnly: true});
+    await Promise.resolve(); f.workers[0].editReply = edit;
+    await assert.rejects(pending, /picture-only playback|Unexpected transferred audio/);
+    assert.equal(f.session.current, null);
+    assert.equal(f.natives[0].facts.pcmFrees, 1);
+  }
+});

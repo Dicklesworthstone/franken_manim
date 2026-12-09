@@ -43,7 +43,7 @@ export class PictureWorkerRuntime {
           throw new RangeError('Recording exceeds the worker input byte budget.');
         }
         const audioMode = message.audioMode ?? 'eager';
-        if (audioMode !== 'eager' && audioMode !== 'windowed') throw new Error('Unsupported worker audio mode.');
+        if (!['eager', 'windowed', 'picture-only'].includes(audioMode)) throw new Error('Unsupported worker audio mode.');
         const restoring = message.kind === 'restore';
         const expected = restoring ? sourceIdentity(message.source) : null;
         const firstFrame = restoring ? integer(message.frame, 'restore frame') : 0;

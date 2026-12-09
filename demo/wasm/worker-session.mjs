@@ -102,10 +102,10 @@ class PictureConnection {
     worker.onerror = event => { event.preventDefault?.(); this.#fail(new Error(`Picture worker failed: ${String(event.message || 'execution error').slice(0, 600)}`)); };
     worker.onmessageerror = () => this.#fail(new Error('Picture worker response could not be decoded.'));
   }
-  load(bytes, maxBundleBytes, maxAudioBytes, restore = null, streamAudio = false) {
+  load(bytes, maxBundleBytes, maxAudioBytes, restore, audioMode) {
     return new Promise((resolve, reject) => {
       this.#resolve = resolve; this.#reject = reject;
-      this.#audioMode = streamAudio ? 'windowed' : 'eager';
+      this.#audioMode = audioMode;
       this.#targetFrame = restore?.frame ?? 0;
       // Never transfer unrelated bytes outside a caller's subarray.
       const owned = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength ? bytes : bytes.slice();
@@ -164,6 +164,7 @@ class PictureConnection {
         if (!sameSource(sourceIdentity(value.source), this.source)) throw new Error('Picture worker returned a different recording.');
         this.metadata = metadata(value.metadata);
         if (this.#audioMode === 'windowed' && value.audioMode !== 'windowed') throw new Error('Worker does not support bounded audio windows.');
+        if (this.#audioMode === 'picture-only' && value.audioMode !== 'picture-only') throw new Error('Worker does not support picture-only playback.');
         if (this.metadata.audio && !restoring && this.#audioMode === 'eager') channelBuffers(value.channels, this.metadata.audio);
         else if (!Array.isArray(value.channels) || value.channels.length) throw new Error('Unexpected transferred audio.');
       } else if (value.kind !== 'frame' || value.frame !== active.frame) {
@@ -350,7 +351,7 @@ export class WorkerTimelineSession {
   }
   get current() { return this.#current; }
   get restarting() { return this.#restarting !== null; }
-  load(readBytes) { return this.#replace(readBytes, null); }
+  load(readBytes, {pictureOnly = false} = {}) { return this.#replace(readBytes, null, pictureOnly); }
   async restart(frame = null) {
     if (this.#disposed) throw new Error('Worker timeline session is disposed.');
     if (!this.#current || !this.#readBytes) throw new Error('No recording is loaded.');
@@ -361,7 +362,7 @@ export class WorkerTimelineSession {
     const index = frame ?? previous.audio?.frame ?? previous.renderer.frame;
     integer(index, 'restart frame', 0, previous.metadata.frameCount - 1);
     previous.renderer.invalidate();
-    return this.#replace(this.#readBytes, {previous, frame: index, source: previous.renderer.source});
+    return this.#replace(this.#readBytes, {previous, frame: index, source: previous.renderer.source}, previous.pictureOnly);
   }
   cancelRestart() {
     if (!this.#restarting) return false;
@@ -369,7 +370,8 @@ export class WorkerTimelineSession {
     this.#controller?.abort(); this.#candidate?.dispose(); this.#candidate = null;
     return true;
   }
-  async #replace(readBytes, restore) {
+  async #replace(readBytes, restore, pictureOnly) {
+    if (typeof pictureOnly !== 'boolean') throw new TypeError('pictureOnly must be boolean.');
     if (this.#disposed) throw new Error('Worker timeline session is disposed.');
     if (typeof readBytes !== 'function') throw new TypeError('A repeatable recording reader is required.');
     const generation = ++this.#generation;
@@ -389,15 +391,16 @@ export class WorkerTimelineSession {
           }
         });
       this.#candidate = renderer;
-      let channels = await renderer.load(bytes, this.#maxBytes, this.#maxAudioBytes, restore, this.#streamAudio);
+      const audioMode = pictureOnly ? 'picture-only' : this.#streamAudio ? 'windowed' : 'eager';
+      let channels = await renderer.load(bytes, this.#maxBytes, this.#maxAudioBytes, restore, audioMode);
       if (this.#disposed || generation !== this.#generation) return false;
       const info = renderer.metadata;
+      if (info.audio) audioInfo(info.audio, this.#maxAudioBytes);
       if (restore) {
         if (JSON.stringify(info) !== JSON.stringify(restore.previous.metadata)) throw new Error('Restarted recording metadata changed.');
         audio = restore.previous.audio;
         soundtrack = restore.previous.soundtrack;
-      } else if (info.audio) {
-        audioInfo(info.audio, this.#maxAudioBytes);
+      } else if (info.audio && !pictureOnly) {
         pcm = this.#streamAudio ? new WorkerSoundtrack(info.audio, renderer) : transferredSoundtrack(info.audio, channels);
         if (this.#streamAudio && info.audio.sampleFrames) soundtrack = pcm;
         // Drop the transfer envelope: a small eager soundtrack may free its
@@ -416,7 +419,7 @@ export class WorkerTimelineSession {
       if (this.#disposed || generation !== this.#generation) return false;
       const previous = this.#current;
       if (restore) soundtrack?.rebind(renderer);
-      this.#current = Object.freeze({renderer, metadata: info, audio, soundtrack});
+      this.#current = Object.freeze({renderer, metadata: info, audio, soundtrack, pictureOnly});
       this.#candidate = null; this.#readBytes = readBytes;
       // Closures above keep the renderer identity. Ownership is marked by the
       // current object rather than nulling that captured variable.

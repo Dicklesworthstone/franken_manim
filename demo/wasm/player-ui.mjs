@@ -42,7 +42,7 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
   const $ = id => document.getElementById(id);
   const canvas = $('canvas'), ctx = canvas.getContext('2d');
   const status = $('status'), scrub = $('scrub'), play = $('play'), labels = $('labels'), restartButton = $('restartWorker');
-  const segmentButton = $('playSegment');
+  const segmentButton = $('playSegment'), pictureOnly = $('pictureOnly');
   const resolution = $('resolution'), viewportLabel = $('viewportLabel');
   const inspectorElement = $('sceneInspector');
   const inspector = inspectorElement ? mountSceneInspector(document, inspectorElement, stop) : null;
@@ -51,6 +51,7 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
   let session = null, clock = null, raf = 0, loading = false, disposed = false;
   let loadEpoch = 0, playEpoch = 0, restartEpoch = 0, recovering = false, seeking = null, lastRequested = -1;
   let segmentEnds = null, shownFrame = 0, playingEnd = null, heldEnd = null;
+  let lastInput = null;
   const on = (element, type, fn) => element.addEventListener(type, fn, {signal: lifetime.signal});
   function message(text, error = false) {
     status.classList.toggle('err', error); status.textContent = text;
@@ -66,6 +67,7 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
       segmentButton.textContent = finished ? 'Presentation finished' : heldEnd === null ? 'Play segment' : 'Continue';
     }
     if (resolution) resolution.disabled = disposed;
+    if (pictureOnly) pictureOnly.disabled = disposed;
     scrub.disabled = !available;
     restartButton.disabled = Boolean(disposed || loading || !session?.current);
     restartButton.textContent = recovering ? 'Cancel restart' : 'Restart picture worker';
@@ -131,9 +133,10 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
   async function load(readBytes, name) {
     if (disposed) return false;
     const epoch = ++loadEpoch;
+    lastInput = {readBytes, name};
     stop(); loading = true; controls(); message(`Loading ${name}…`);
     try {
-      if (!await session.load(readBytes) || epoch !== loadEpoch || disposed) return false;
+      if (!await session.load(readBytes, {pictureOnly: Boolean(pictureOnly?.checked)}) || epoch !== loadEpoch || disposed) return false;
       const {metadata, audio} = session.current;
       segmentEnds = null; heldEnd = null;
       clock = audio ?? new FramePlaybackClock(metadata.fps, metadata.frameCount);
@@ -151,7 +154,8 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
       loading = false; session.present();
       message(`${name}: ${metadata.frameCount} frames @ ${metadata.fps} fps ` +
         `(${metadata.durationSeconds.toFixed(2)}s), ${metadata.hasCameraTrack ? 'recorded camera' : 'viewport camera'}; ` +
-        (metadata.audio ? `${metadata.audio.channels}-channel sound${metadata.audio.channels > 2 ? " (stereo preview)" : ""} @ ${metadata.audio.sampleRate} Hz; ` : '') +
+        (metadata.audio ? (session.current.pictureOnly ? 'picture only (soundtrack skipped); ' :
+          `${metadata.audio.channels}-channel sound${metadata.audio.channels > 2 ? " (stereo preview)" : ""} @ ${metadata.audio.sampleRate} Hz; `) : '') +
         `engine ${metadata.engineVersion} · worker rendering`);
       return true;
     } catch (error) {
@@ -217,7 +221,7 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
     stop(); disposed = true; ++loadEpoch; lifetime.abort();
     window.cancelAnimationFrame(resizeRaf); resizeRaf = 0; resizeObserver?.disconnect();
     densityQuery?.removeEventListener('change', densityChanged); densityQuery = null;
-    session?.dispose(); controls();
+    lastInput = null; session?.dispose(); controls();
   }
   try {
     if (!ctx) throw new Error('A Canvas 2D context is required.');
@@ -233,6 +237,9 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
       }
       watchDensity(); updateViewport();
     }
+    if (pictureOnly) on(pictureOnly, 'change', () => {
+      if (lastInput) void load(lastInput.readBytes, lastInput.name);
+    });
     on(scrub, 'input', () => seek(Number(scrub.value)));
     on(restartButton, 'click', () => { void restart(); });
     async function start(segment) {

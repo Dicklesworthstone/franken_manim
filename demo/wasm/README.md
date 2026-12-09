@@ -95,6 +95,14 @@ reading it. Loading a replacement renders its first frame before releasing the
 current player. A failed or superseded load keeps the prior movie, and replaced
 Wasm instances are freed. **Load demo** switches back to `bundle.fmtl`.
 
+Choose **Picture only** to open a narrated recording without an audio device.
+Changing the setting reopens the last selected recording from its first frame,
+so you can retry a file whose audio device refused to initialize. The worker
+validates the soundtrack metadata and releases its PCM before publishing the
+first picture. No audio samples cross to the page. Playback, scrubbing and
+segment stops follow the recorded picture frames, with no narration tail.
+Clear **Picture only** to reopen the recording with sound.
+
 Playback follows elapsed presentation time at the bundle FPS, independent of
 monitor refresh rate. Pause/resume and seeks reset the presentation anchor;
 a late browser callback catches up without retiming the recorded scene.
