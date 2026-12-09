@@ -71,8 +71,8 @@ use std::collections::HashMap;
 
 mod camera;
 mod prefix;
-pub(crate) use camera::CameraSourceKey;
 use camera::CameraTileCache;
+pub(crate) use camera::{CameraSourceKey, CameraSourceRef, CameraSourceRuns};
 pub use prefix::PrefixCacheStats;
 use prefix::{PrefixCache, PrefixInputs, PrefixMode, PrefixRow};
 
@@ -817,7 +817,7 @@ impl PixelTileCache {
     pub(crate) fn prepare_camera_frame(
         &mut self,
         projection: &crate::three_d::PreparedThreeDProjection,
-        sources: &[CameraSourceKey],
+        sources: &CameraSourceRuns,
     ) -> Result<(), PixelTileCacheError> {
         // Both raster routes share the caller's one retained-pixel allowance.
         // Release the opposite representation before admitting camera storage.

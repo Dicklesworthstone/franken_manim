@@ -12,7 +12,7 @@ use super::{
     ThreeDError, ThreeDJob, ThreeDPreparationLimits, TileScratchPool, Tiling, build_tile_draw_bins,
     build_triangle_tile_bins, compile_dot, compile_surface, compile_vector, same_projection_camera,
 };
-use crate::cache::CameraSourceKey;
+use crate::cache::{CameraSourceKey, CameraSourceRef, CameraSourceRuns};
 
 /// Source of the rows in one immutable camera projection.
 ///
@@ -236,7 +236,7 @@ impl CameraProjectionCache {
         &self,
         publication: &Publication,
         index: usize,
-        source: &CameraSourceKey,
+        source: CameraSourceRef<'_>,
         budget: &mut PreparationBudget,
     ) -> Option<(ProjectedDraw<()>, CompileCharge)> {
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -319,7 +319,7 @@ impl Publication {
     fn retain(
         &mut self,
         index: usize,
-        source: &CameraSourceKey,
+        source: CameraSourceRef<'_>,
         projected: &ProjectedDraw<()>,
         charge: CompileCharge,
         draw_count: usize,
@@ -371,7 +371,7 @@ impl Publication {
         }
         self.entries.push(CachedDraw {
             index,
-            source: source.clone(),
+            source: source.owned(),
             projected: Some(projected.clone()),
             charge,
             payload_bytes,
@@ -437,7 +437,7 @@ impl PreparedThreeDProjection {
     pub(crate) fn prepare_retained(
         camera: &Camera,
         draws: &[ThreeDDraw<'_>],
-        sources: &[CameraSourceKey],
+        sources: &CameraSourceRuns,
         tiling: Tiling,
         limits: ThreeDPreparationLimits,
         cache: &CameraProjectionCache,
@@ -476,7 +476,7 @@ impl PreparedThreeDProjection {
     fn try_prepare_retained(
         camera: &Camera,
         draws: &[ThreeDDraw<'_>],
-        sources: &[CameraSourceKey],
+        sources: &CameraSourceRuns,
         tiling: Tiling,
         limits: ThreeDPreparationLimits,
         cache: &CameraProjectionCache,
@@ -493,7 +493,7 @@ impl PreparedThreeDProjection {
         // The camera's constants, once for the projection rather than per point.
         let projection = camera.projection();
         let location = camera.location();
-        for (index, (&draw, source)) in draws.iter().zip(sources).enumerate() {
+        for (index, (&draw, source)) in draws.iter().zip(sources.iter()).enumerate() {
             let (row, charge) =
                 if let Some(reused) = cache.reuse(&publication, index, source, &mut budget) {
                     stats.reused_draws += 1;
@@ -701,7 +701,7 @@ mod tests {
             let projection = PreparedThreeDProjection::prepare_retained(
                 &camera,
                 &draws,
-                &sources,
+                &CameraSourceRuns::singletons(&sources),
                 tiling(),
                 ThreeDPreparationLimits::default(),
                 &cache,
@@ -779,7 +779,7 @@ mod tests {
             PreparedThreeDProjection::prepare_retained(
                 &camera,
                 &draws,
-                &sources,
+                &CameraSourceRuns::singletons(&sources),
                 tiling(),
                 defaults,
                 &cache,
@@ -795,7 +795,7 @@ mod tests {
             let warm = PreparedThreeDProjection::prepare_retained(
                 &camera,
                 &draws,
-                &sources,
+                &CameraSourceRuns::singletons(&sources),
                 tiling(),
                 limits,
                 &cache,
@@ -836,7 +836,7 @@ mod tests {
             let roomy = PreparedThreeDProjection::prepare_retained(
                 &camera,
                 &initial,
-                &keys,
+                &CameraSourceRuns::singletons(&keys),
                 tiling(),
                 defaults,
                 &cache,
@@ -858,7 +858,7 @@ mod tests {
             let warm = PreparedThreeDProjection::prepare_retained(
                 &camera,
                 &changed,
-                &changed_keys,
+                &CameraSourceRuns::singletons(&changed_keys),
                 tiling(),
                 limits,
                 &cache,
@@ -896,7 +896,7 @@ mod tests {
         let frozen = PreparedThreeDProjection::prepare_retained(
             &camera,
             &original,
-            &keys,
+            &CameraSourceRuns::singletons(&keys),
             tiling(),
             limits,
             &cache,
@@ -916,7 +916,7 @@ mod tests {
         let error = PreparedThreeDProjection::prepare_retained(
             &camera,
             &[ThreeDDraw::TrueDot(changed), ThreeDDraw::TrueDot(invalid)],
-            &changed_keys,
+            &CameraSourceRuns::singletons(&changed_keys),
             tiling(),
             limits,
             &cache,
@@ -931,7 +931,7 @@ mod tests {
         let prepared = PreparedThreeDProjection::prepare_retained(
             &camera,
             &repaired,
-            &changed_keys,
+            &CameraSourceRuns::singletons(&changed_keys),
             tiling(),
             limits,
             &cache,
@@ -956,7 +956,7 @@ mod tests {
         let projected = PreparedThreeDProjection::prepare_retained(
             &camera,
             &[dot],
-            &key,
+            &CameraSourceRuns::singletons(&key),
             tiling(),
             ThreeDPreparationLimits::default(),
             &cache,
@@ -964,7 +964,7 @@ mod tests {
         .unwrap();
         let charge = cache.state.lock().unwrap().entries[0].charge;
         let mut old = cache.begin(&camera);
-        old.retain(0, &key[0], &projected.draws[0], charge, 1);
+        old.retain(0, key[0].as_ref(), &projected.draws[0], charge, 1);
         assert!(old.retained_bytes() > 0);
         cache.set_budget(0);
         cache.publish(old);
@@ -972,7 +972,7 @@ mod tests {
 
         cache.set_budget(1024 * 1024);
         let mut old = cache.begin(&camera);
-        old.retain(0, &key[0], &projected.draws[0], charge, 1);
+        old.retain(0, key[0].as_ref(), &projected.draws[0], charge, 1);
         let mut changed = camera.clone();
         changed.set_light_source_position([5.0, -4.0, 3.0]).unwrap();
         let _current = cache.begin(&changed);
@@ -1044,7 +1044,7 @@ mod tests {
         let key = sources(1);
         let cache = CameraProjectionCache::new(spare_bytes - 1);
         let mut tiny = cache.begin(&camera);
-        tiny.retain(0, &key[0], &row, CompileCharge::default(), 1);
+        tiny.retain(0, key[0].as_ref(), &row, CompileCharge::default(), 1);
         cache.publish(tiny);
         assert_eq!(
             cache.retained_bytes(),
@@ -1057,7 +1057,7 @@ mod tests {
             + std::mem::size_of::<CachedDraw>();
         cache.set_budget(allowance);
         let mut full = cache.begin(&camera);
-        full.retain(0, &key[0], &row, CompileCharge::default(), 1);
+        full.retain(0, key[0].as_ref(), &row, CompileCharge::default(), 1);
         cache.publish(full);
         assert!(cache.retained_bytes() > 0 && cache.retained_bytes() <= allowance);
         drop(row);

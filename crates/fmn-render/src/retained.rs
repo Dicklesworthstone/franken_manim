@@ -17,7 +17,7 @@ use fmn_mobject::{
     Uniforms,
 };
 
-use crate::cache::CameraSourceKey;
+use crate::cache::CameraSourceRuns;
 use crate::plan::PlanIdentity;
 use crate::three_d::{
     CameraBandLayout, CameraProjectionCache, CameraProjectionStats, CloudDot,
@@ -854,9 +854,13 @@ pub(crate) struct PreparedCameraBands {
 
 impl PreparedCameraBands {
     fn material(&self, index: usize) -> crate::TextureMaterial<'_> {
-        self.frame
-            .scene
-            .texture_material(index)
+        let scene = &self.frame.scene;
+        let command = scene
+            .sources
+            .command_index(index)
+            .expect("projected material has a source command");
+        scene
+            .texture_material(&scene.commands[command])
             .expect("camera preparation validated every material")
             .expect("only texture shaders resolve a material")
     }
@@ -907,7 +911,7 @@ impl CameraProjection {
     fn get_or_prepare(
         &self,
         draws: &[ThreeDDraw<'_>],
-        sources: &[CameraSourceKey],
+        sources: &CameraSourceRuns,
     ) -> Result<Arc<PreparedThreeDProjection>, ThreeDError> {
         let mut prepared = self.prepared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(projection) = &*prepared {
@@ -936,8 +940,10 @@ struct PreparedCameraScene {
     // meshes/dot rows whenever any other source changes. Vectors remain in
     // the retained plan and therefore need no second world-geometry owner.
     world: Vec<Option<Arc<CameraWorldResource>>>,
+    // One command and source run per nonempty object. Projection and pixel
+    // caches still identify each expanded draw by its original part index.
     commands: Vec<PreparedCommand>,
-    sources: Vec<CameraSourceKey>,
+    sources: CameraSourceRuns,
 }
 
 #[derive(Debug)]
@@ -996,41 +1002,18 @@ impl PreparedCameraScene {
         Ok((mesh, &resource.uniforms))
     }
 
-    fn dot(&self, source: usize, part: usize) -> Result<TrueDotDraw, RetainedFrameRendererError> {
-        let resource = self.world_resource(source)?;
-        let CameraWorldGeometry::Dots(rows) = &resource.geometry else {
-            return Err(RetainedFrameRendererError::VectorPlanMismatch);
-        };
-        let point = rows
-            .get(part)
-            .ok_or(RetainedFrameRendererError::VectorPlanMismatch)?;
-        let uniforms = &resource.uniforms;
-        Ok(TrueDotDraw {
-            center: point.center,
-            radius: point.radius,
-            color: point.color,
-            glow_factor: uniforms.glow_factor,
-            anti_alias_width: uniforms.anti_alias_width,
-            shading: uniforms.shading,
-            is_fixed_in_frame: uniforms.is_fixed_in_frame,
-            clip_planes: uniforms.clip_planes,
-            depth_test: uniforms.depth_test,
-        })
-    }
-
     fn texture_material(
         &self,
-        index: usize,
+        command: &PreparedCommand,
     ) -> Result<Option<crate::TextureMaterial<'_>>, RetainedFrameRendererError> {
-        let (image, dark_image, surface) = match self.commands.get(index) {
-            Some(PreparedCommand::Surface {
+        let (image, dark_image, surface) = match command {
+            PreparedCommand::Surface {
                 image: Some(image),
                 dark_image,
                 ..
-            }) => (*image, *dark_image, true),
-            Some(PreparedCommand::Image { image, .. }) => (*image, None, false),
-            Some(_) => return Ok(None),
-            None => return Err(RetainedFrameRendererError::VectorPlanMismatch),
+            } => (*image, *dark_image, true),
+            PreparedCommand::Image { image, .. } => (*image, None, false),
+            _ => return Ok(None),
         };
         let image = self
             .images
@@ -1222,49 +1205,29 @@ fn prepare_camera_scene(
     let mut image_frame = plan.prepare_image_frame()?;
     let mut world = Vec::new();
     let mut commands = Vec::new();
-    let mut sources = Vec::new();
+    let mut sources = CameraSourceRuns::default();
     let mut stats = CameraPreparationStats::default();
-    let mut command_count = 0usize;
-    for item in draw_plan.items() {
-        let entry = stage
-            .get(item.mob)
-            .ok_or(RetainedFrameRendererError::InvalidPrimitive {
-                mob: item.mob,
-                reason: "draw-plan handle is stale",
-            })?;
-        let added_commands = match entry.render_primitive() {
-            RenderPrimitive::DotCloud => entry.buffer.len(),
-            _ => 1,
-        };
-        command_count = command_count.checked_add(added_commands).ok_or(
-            RetainedFrameRendererError::InvalidPrimitive {
-                mob: item.mob,
-                reason: "camera draw count overflows usize",
-            },
-        )?;
-    }
     world.try_reserve_exact(entries.len()).map_err(|_| {
         RetainedFrameRendererError::AllocationFailed {
             resource: "camera-world-resource",
             requested: entries.len(),
         }
     })?;
-    commands.try_reserve_exact(command_count).map_err(|_| {
+    commands.try_reserve_exact(entries.len()).map_err(|_| {
         RetainedFrameRendererError::AllocationFailed {
             resource: "prepared-command",
-            requested: command_count,
+            requested: entries.len(),
         }
     })?;
-    sources.try_reserve_exact(command_count).map_err(|_| {
+    sources.reserve(entries.len()).map_err(|_| {
         RetainedFrameRendererError::AllocationFailed {
             resource: "camera-source-identity",
-            requested: command_count,
+            requested: entries.len(),
         }
     })?;
     let mut vector_instance = 0u32;
     for (source_index, item) in draw_plan.items().iter().enumerate() {
         let source = &mut entries[source_index];
-        let first_command = commands.len();
         let entry = stage
             .get(item.mob)
             .ok_or(RetainedFrameRendererError::InvalidPrimitive {
@@ -1279,6 +1242,7 @@ fn prepare_camera_scene(
             stats.observe(resource, reused);
         }
         world.push(source.world.as_ref().map(Arc::clone));
+        let mut parts = 1;
         match entry.render_primitive() {
             RenderPrimitive::Vector => {
                 commands.push(PreparedCommand::Vector(vector_instance));
@@ -1310,13 +1274,13 @@ fn prepare_camera_scene(
                 });
             }
             RenderPrimitive::DotCloud => {
-                // Keep the immutable dot rows in their shared world resource.
-                // A changed neighbor adds only small source/part references,
-                // rather than copying every dot's coordinates and uniforms.
-                commands.extend((0..entry.buffer.len()).map(|part| PreparedCommand::Dot {
+                parts = entry.buffer.len();
+                if parts == 0 {
+                    continue;
+                }
+                commands.push(PreparedCommand::DotCloud {
                     source: source_index,
-                    part,
-                }));
+                });
             }
             RenderPrimitive::ImageQuad => {
                 let resource =
@@ -1339,13 +1303,13 @@ fn prepare_camera_scene(
                 });
             }
         }
-        for part in 0..commands.len() - first_command {
-            sources.push(CameraSourceKey::new(
-                &source.generation,
-                part,
-                source.volatile,
-            ));
-        }
+        let end = sources.len().checked_add(parts).ok_or(
+            RetainedFrameRendererError::InvalidPrimitive {
+                mob: item.mob,
+                reason: "camera draw count overflows usize",
+            },
+        )?;
+        sources.push(end, &source.generation, source.volatile);
     }
     if usize::try_from(vector_instance).ok() != Some(plan.shapes().instances().len()) {
         return Err(RetainedFrameRendererError::VectorPlanMismatch);
@@ -1396,27 +1360,41 @@ fn camera_world_resource(
     })))
 }
 
+fn dot_draw(point: &CloudDot, uniforms: &Uniforms) -> TrueDotDraw {
+    TrueDotDraw {
+        center: point.center,
+        radius: point.radius,
+        color: point.color,
+        glow_factor: uniforms.glow_factor,
+        anti_alias_width: uniforms.anti_alias_width,
+        shading: uniforms.shading,
+        is_fixed_in_frame: uniforms.is_fixed_in_frame,
+        clip_planes: uniforms.clip_planes,
+        depth_test: uniforms.depth_test,
+    }
+}
+
 fn camera_draws<'a>(
     plan: &'a RenderPlan,
     scene: &'a PreparedCameraScene,
 ) -> Result<Vec<ThreeDDraw<'a>>, RetainedFrameRendererError> {
     let commands = &scene.commands;
     let mut draws = Vec::new();
-    draws.try_reserve_exact(commands.len()).map_err(|_| {
+    draws.try_reserve_exact(scene.sources.len()).map_err(|_| {
         RetainedFrameRendererError::AllocationFailed {
             resource: "draw-reference",
-            requested: commands.len(),
+            requested: scene.sources.len(),
         }
     })?;
-    for (index, command) in commands.iter().enumerate() {
-        draws.push(match *command {
+    for command in commands {
+        let draw = match *command {
             PreparedCommand::Vector(instance) => {
                 ThreeDDraw::Vector(VectorDraw::new(plan, instance))
             }
             PreparedCommand::Surface { source, .. } => {
                 let (mesh, uniforms) = scene.mesh(source)?;
                 let mut draw = SurfaceDraw::new(mesh);
-                if let Some(material) = scene.texture_material(index)? {
+                if let Some(material) = scene.texture_material(command)? {
                     draw.material = SurfaceMaterial::Texture(material);
                 }
                 draw.shading = uniforms.shading;
@@ -1425,11 +1403,20 @@ fn camera_draws<'a>(
                 draw.depth_test = uniforms.depth_test;
                 ThreeDDraw::Surface(draw)
             }
-            PreparedCommand::Dot { source, part } => ThreeDDraw::TrueDot(scene.dot(source, part)?),
+            PreparedCommand::DotCloud { source } => {
+                let resource = scene.world_resource(source)?;
+                let CameraWorldGeometry::Dots(rows) = &resource.geometry else {
+                    return Err(RetainedFrameRendererError::VectorPlanMismatch);
+                };
+                draws.extend(
+                    rows.iter().map(|point| ThreeDDraw::TrueDot(dot_draw(point, &resource.uniforms))),
+                );
+                continue;
+            }
             PreparedCommand::Image { source, .. } => {
                 let (mesh, uniforms) = scene.mesh(source)?;
                 let material = scene
-                    .texture_material(index)?
+                    .texture_material(command)?
                     .ok_or(RetainedFrameRendererError::VectorPlanMismatch)?;
                 let mut draw = SurfaceDraw::image(mesh, material.light);
                 draw.material = SurfaceMaterial::Texture(material);
@@ -1438,22 +1425,21 @@ fn camera_draws<'a>(
                 draw.depth_test = uniforms.depth_test;
                 ThreeDDraw::Surface(draw)
             }
-        });
+        };
+        draws.push(draw);
     }
     Ok(draws)
 }
 
 #[derive(Debug, Clone, Copy)]
-enum PreparedCommand {
-    Vector(u32),
+enum PreparedCommand {    Vector(u32),
     Surface {
         source: usize,
         image: Option<u32>,
         dark_image: Option<u32>,
     },
-    Dot {
+    DotCloud {
         source: usize,
-        part: usize,
     },
     Image {
         source: usize,
@@ -3109,7 +3095,11 @@ mod tests {
         buffer.write(0, "glow_factor", &[-7.0, 31.0]);
         stage.get_mut(mob).unwrap().buffer = buffer;
         let frozen = renderer.prepare_with_camera(&stage, &camera).unwrap();
-        assert_eq!(frozen.scene.dot(0, 0).unwrap().glow_factor, 2.0);
+        let draws = camera_draws(&frozen.plan, &frozen.scene).unwrap();
+        let [ThreeDDraw::TrueDot(draw)] = draws.as_slice() else {
+            panic!("expected one dot")
+        };
+        assert_eq!(draw.glow_factor, 2.0);
         renderer.render_with_camera(&stage, &camera).unwrap();
         assert_eq!(renderer.frame().as_bytes(), original);
         stage
@@ -3158,6 +3148,70 @@ mod tests {
                 empty.frame().as_bytes(),
                 "later radius edits must not change the frozen invisible frame"
             );
+        }
+    }
+
+    #[test]
+    fn cloud_command_runs_preserve_texture_indices_and_cached_painter_order() {
+        fn cloud(points: &[f32]) -> Mobject {
+            let mut object = dot_cloud();
+            object.buffer.resize(points.len()).unwrap();
+            for (row, &x) in points.iter().enumerate() {
+                object.buffer.write(row, "point", &[x, 0.0, 0.5]);
+                object.buffer.write(row, "radius", &[0.9]);
+                object.buffer.write(row, "rgba", &[0.8, 0.2, 0.1, 0.7]);
+            }
+            object
+        }
+        let camera = camera();
+        let make_stage = |expanded| {
+            let mut stage = Stage::new();
+            for (positions, color) in [
+                (&[-2., -1., 0.][..], [22, 170, 240, 90]),
+                (&[][..], [210, 170, 30, 90]),
+                (&[1., 2.][..], [20, 255, 70, 90]),
+            ] {
+                if expanded {
+                    for x in positions {
+                        let dot = stage.add(cloud(std::slice::from_ref(x)));
+                        stage.add_to_scene(dot).unwrap();
+                    }
+                } else {
+                    let mob = stage.add(cloud(positions));
+                    stage.add_to_scene(mob).unwrap();
+                }
+                let image = stage.add(image_quad(&camera, color.repeat(4)));
+                stage.add_to_scene(image).unwrap();
+            }
+            stage
+        };
+        // Each explicit singleton gets its own command, so the oracle needs
+        // no expansion or index translation, even for the last texture.
+        let expected = fresh_camera_bits(&make_stage(true), &camera);
+        let grouped = make_stage(false);
+        let mut renderer = RetainedFrameRenderer::new(config(1)).unwrap();
+        let frozen = renderer.prepare_with_camera(&grouped, &camera).unwrap();
+        assert_eq!(frozen.scene.commands.len(), 5);
+        assert_eq!(frozen.scene.sources.len(), 8);
+        for (draw, command) in [0, 0, 0, 1, 2, 3, 3, 4].into_iter().enumerate() {
+            assert_eq!(frozen.scene.sources.command_index(draw), Some(command));
+        }
+        assert_eq!(frozen.scene.sources.command_index(8), None);
+        assert_eq!(frozen.render(1).unwrap().as_bytes(), expected);
+        let mut pixels = FrameBuffer::new(frozen.layout().unwrap());
+        for threads in [1, 4] {
+            let mut team = RasterTeam::new(threads).unwrap();
+            let mut cache = PixelTileCache::new();
+            for warm in [false, true] {
+                pixels.plane_mut(0).fill(0xa5);
+                let stats = frozen
+                    .render_cached_into_with_team(&mut team, &mut cache, &mut pixels)
+                    .unwrap();
+                assert_eq!(pixels.as_bytes(), expected);
+                if warm {
+                    assert!(stats.cache.hits > 0);
+                }
+            }
         }
     }
 

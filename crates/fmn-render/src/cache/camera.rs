@@ -30,15 +30,124 @@ impl CameraSourceKey {
         }
     }
 
-    pub(crate) fn is_volatile(&self) -> bool {
-        self.volatile
+    #[cfg(test)]
+    pub(crate) fn as_ref(&self) -> CameraSourceRef<'_> {
+        CameraSourceRef {
+            generation: &self.generation,
+            part: self.part,
+            volatile: self.volatile,
+        }
     }
 
-    pub(crate) fn matches(&self, other: &Self) -> bool {
+    pub(crate) fn matches(&self, other: CameraSourceRef<'_>) -> bool {
         !self.volatile
             && !other.volatile
             && self.part == other.part
-            && Arc::ptr_eq(&self.generation, &other.generation)
+            && Arc::ptr_eq(&self.generation, other.generation)
+    }
+}
+
+/// A draw's identity while its frozen source is alive. Cloning the generation
+/// is only necessary when a cache actually retains this draw past the capture.
+#[derive(Clone, Copy)]
+pub(crate) struct CameraSourceRef<'a> {
+    generation: &'a Arc<()>,
+    part: usize,
+    volatile: bool,
+}
+
+impl CameraSourceRef<'_> {
+    pub(crate) fn is_volatile(self) -> bool {
+        self.volatile
+    }
+
+    pub(crate) fn owned(self) -> CameraSourceKey {
+        CameraSourceKey::new(self.generation, self.part, self.volatile)
+    }
+}
+
+#[derive(Debug)]
+struct SourceRun {
+    end: usize,
+    generation: Arc<()>,
+    volatile: bool,
+}
+
+/// Frozen source identities and the correspondence between expanded logical
+/// draws and their source commands. Empty sources contribute no run.
+#[derive(Debug, Default)]
+pub(crate) struct CameraSourceRuns {
+    runs: Vec<SourceRun>,
+}
+
+impl CameraSourceRuns {
+    pub(crate) fn reserve(
+        &mut self,
+        count: usize,
+    ) -> Result<(), std::collections::TryReserveError> {
+        self.runs.try_reserve_exact(count)
+    }
+
+    pub(crate) fn push(&mut self, end: usize, generation: &Arc<()>, volatile: bool) {
+        debug_assert!(end > self.len());
+        self.runs.push(SourceRun {
+            end,
+            generation: Arc::clone(generation),
+            volatile,
+        });
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.runs.last().map_or(0, |run| run.end)
+    }
+
+    pub(crate) fn command_index(&self, draw: usize) -> Option<usize> {
+        let count = self.len();
+        if draw >= count {
+            return None;
+        }
+        // A scene made of single draws remains a direct table lookup.
+        Some(if count == self.runs.len() {
+            draw
+        } else {
+            self.runs.partition_point(|run| run.end <= draw)
+        })
+    }
+
+    fn first_draw(&self, command: usize) -> usize {
+        command
+            .checked_sub(1)
+            .map_or(0, |previous| self.runs[previous].end)
+    }
+
+    fn get(&self, draw: usize) -> Option<CameraSourceRef<'_>> {
+        let command = self.command_index(draw)?;
+        let run = &self.runs[command];
+        Some(CameraSourceRef {
+            generation: &run.generation,
+            part: draw - self.first_draw(command),
+            volatile: run.volatile,
+        })
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = CameraSourceRef<'_>> {
+        self.runs.iter().enumerate().flat_map(|(command, run)| {
+            (0..run.end - self.first_draw(command)).map(|part| CameraSourceRef {
+                generation: &run.generation,
+                part,
+                volatile: run.volatile,
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn singletons(keys: &[CameraSourceKey]) -> Self {
+        let mut sources = Self::default();
+        for (index, key) in keys.iter().enumerate() {
+            assert_eq!(key.part, 0);
+            sources.push(index + 1, &key.generation, key.volatile);
+        }
+        sources
     }
 }
 
@@ -184,7 +293,7 @@ impl CameraTileCache {
     pub(super) fn prepare(
         &mut self,
         projection: &PreparedThreeDProjection,
-        sources: &[CameraSourceKey],
+        sources: &CameraSourceRuns,
     ) -> Result<(), PixelTileCacheError> {
         self.stats = CacheStats::default();
         self.pending_stats = CacheStats::default();
@@ -224,7 +333,7 @@ impl CameraTileCache {
     fn prepare_tiles(
         &mut self,
         projection: &PreparedThreeDProjection,
-        sources: &[CameraSourceKey],
+        sources: &CameraSourceRuns,
     ) -> Result<(), PixelTileCacheError> {
         let (width, height) = projection.camera().pixel_shape();
         let edge = projection.tiling().fine_tile.max(1);
@@ -269,7 +378,7 @@ impl CameraTileCache {
                         .sources
                         .iter()
                         .zip(draws.clone())
-                        .all(|(before, draw)| before.matches(&sources[draw]))
+                        .all(|(before, draw)| sources.get(draw).is_some_and(|source| before.matches(source)))
                 {
                     tile.reused = true;
                     self.pending_stats.hits += 1;
@@ -360,7 +469,7 @@ impl CameraTileCache {
             let tile = &mut self.tiles[position];
             if tile.prepare(
                 commands,
-                draws.map(|draw| sources[draw].clone()),
+                draws.map(|draw| sources.get(draw).expect("validated tile source").owned()),
                 pixel_bytes,
                 allowance,
             ) {
