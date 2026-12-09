@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 import manimlib as m
-from fmn_python.raster_animation import RasterTransition
+from fmn_python.raster_animation import GifPlayback, RasterTransition
 
 
 def pixels(color, shape=(2, 3)):
@@ -21,6 +21,83 @@ GREEN = (0, 255, 0, 255)
 BLUE = (0, 0, 255, 255)
 PURPLE = (188, 0, 188, 255)
 CYAN = (0, 188, 188, 255)
+
+# Three 3x2 Pillow-indexed frames, delays 2/4/2 centiseconds, one repeat.
+GIF = bytes.fromhex(
+    "47494638396103000200810000ff000000000000000000000021ff0b4e45545343415045322e30"
+    "030101000021f90404020000002c00000000030002000008060001081c18100021f90405040001"
+    "002c00000000030002008100ff0000000000000000000008060001081c18100021f904050200"
+    "01002c0000000003000200810000ff00000000000000000008060001081c1810003b")
+
+
+class GifPlaybackTests(unittest.TestCase):
+    def test_timed_boundaries_backwards_seek_and_final_frame(self):
+        clip = GifPlayback(GIF, height=2)
+        self.assertEqual((clip.frame_delays, clip.repeat_count, clip.cycles), ((2,4,2), 1, 2))
+        self.assertAlmostEqual(clip.run_time, .16)
+        self.assertTrue(m._requires_python_animation(clip))
+        image = clip.mobject
+        clip.begin()
+        for alpha, color in [(0, RED), (.125, GREEN), (.375, BLUE), (.5, RED),
+                             (.875, BLUE), (.625, GREEN), (0, RED)]:
+            clip.interpolate(alpha)
+            np.testing.assert_array_equal(image.get_pixel_array(), pixels(color))
+        clip.finish()
+        np.testing.assert_array_equal(image.get_pixel_array(), pixels(BLUE))
+
+    def test_freezes_source_and_preserves_an_existing_image_quad(self):
+        image = m.ImageMobject(pixels(GREEN)).rotate(.3).shift(m.RIGHT)
+        points = image.get_points().copy()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "sequence.gif"
+            path.write_bytes(GIF)
+            clip = GifPlayback(path, image=image, cycles=1, run_time=.25)
+            path.unlink()
+        self.assertIs(clip.mobject, image)
+        scene = m.Scene()
+        scene.add(image)
+        scene.play(clip)
+        np.testing.assert_array_equal(image.get_pixel_array(), pixels(BLUE))
+        np.testing.assert_array_equal(image.get_points(), points)
+        self.assertEqual(image.image_path, str(path))
+
+    def test_zero_delay_and_fractional_frame_boundary(self):
+        clip = GifPlayback(GIF.replace(b"\x04\x02\x00\x00\x00\x2c",
+                                      b"\x04\x3a\x00\x00\x00\x2c", 1)
+                           .replace(b"\x05\x04\x00\x01\x00\x2c",
+                                    b"\x05\x00\x00\x01\x00\x2c", 1)
+                           .replace(b"\x05\x02\x00\x01\x00\x2c",
+                                    b"\x05\x29\x00\x01\x00\x2c", 1), cycles=1)
+        self.assertEqual(clip.frame_delays, (58, 0, 41))
+        self.assertEqual(clip.run_time, 1)
+        clip.begin()
+        for alpha, color in ((np.nextafter(.58, 0), RED), (.58, GREEN), (.59, BLUE)):
+            clip.interpolate(alpha)
+            np.testing.assert_array_equal(clip.mobject.get_pixel_array(), pixels(color))
+        clip.finish()
+
+    def test_scene_records_distinct_frames(self):
+        class MovingPicture(m.Scene):
+            def construct(self):
+                self.play(GifPlayback(GIF, height=4, cycles=1, run_time=1))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "sequence"
+            receipt = MovingPicture().render(output, format="png_sequence", fps=8,
+                                             resolution=(48,32), threads=1)
+            frames = [p.read_bytes() for p in sorted(output.glob("*.png"))]
+            self.assertEqual((receipt.frame_count, len(frames)), (8,8))
+            self.assertEqual(len(set(frames)), 3)
+
+    def test_infinite_loop_metadata_selects_one_finite_cycle_by_default(self):
+        source = GIF.replace(b"\x03\x01\x01\x00\x00", b"\x03\x01\x00\x00\x00", 1)
+        self.assertAlmostEqual(GifPlayback(source).run_time, .08)
+        self.assertAlmostEqual(GifPlayback(source, cycles=3).run_time, .24)
+        image = m.ImageMobject(pixels(GREEN))
+        with self.assertRaises(ValueError):
+            GifPlayback(GIF[:-1], image=image)
+        np.testing.assert_array_equal(image.get_pixel_array(), pixels(GREEN))
+        for count in (0, 65537):
+            with self.assertRaises(ValueError): GifPlayback(GIF, cycles=count)
 
 
 def mesh():
@@ -355,6 +432,9 @@ class RasterAnimationTests(unittest.TestCase):
         self.assertEqual(all_frames[0],all_frames[1]);self.assertEqual(all_frames[1],all_frames[2])
 
 
-result=unittest.TextTestRunner(verbosity=2).run(unittest.defaultTestLoader.loadTestsFromTestCase(RasterAnimationTests))
+result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(
+    unittest.defaultTestLoader.loadTestsFromTestCase(case)
+    for case in (RasterAnimationTests, GifPlaybackTests)
+))
 if not result.wasSuccessful():
     raise AssertionError('native raster animation acceptance failed')

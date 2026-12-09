@@ -47,6 +47,17 @@ def _encoded(value):
     return bytes(value)
 
 
+def _encoded_source(g, value):
+    if isinstance(value, (str, os.PathLike)):
+        path = g["_resolve_raster_image_path"](os.fsdecode(os.fspath(value)))
+        with path.open("rb") as stream:
+            encoded = stream.read(_MAX_ENCODED_BYTES + 1)
+        return _encoded(encoded), str(path)
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return _encoded(value), None
+    raise TypeError("encoded image must be bytes or a file path")
+
+
 def _source(g, value, ffmpeg_bin=None):
     """Prepare one raster and informational path without touching a target."""
     if ffmpeg_bin is not None:
@@ -58,17 +69,9 @@ def _source(g, value, ffmpeg_bin=None):
     capture_type = g.get("_CameraCapture")
     if capture_type is not None and isinstance(value, capture_type):
         return g["_RasterImage"].from_capture(value), None
-    if isinstance(value, (str, os.PathLike)):
-        # Resolve the filesystem protocol once, before the legacy asset resolver
-        # can stringify a PathLike and lose either its path or authored error.
-        path = g["_resolve_raster_image_path"](os.fsdecode(os.fspath(value)))
-        with path.open("rb") as stream:
-            encoded = stream.read(_MAX_ENCODED_BYTES + 1)
-        return g["_RasterImage"].decode(
-            _encoded(encoded), ffmpeg_bin=ffmpeg_bin, source_path=str(path),
-        ), str(path)
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return g["_RasterImage"].decode(_encoded(value), ffmpeg_bin=ffmpeg_bin), None
+    if isinstance(value, (str, os.PathLike, bytes, bytearray, memoryview)):
+        encoded, path = _encoded_source(g, value)
+        return g["_RasterImage"].decode(encoded, ffmpeg_bin=ffmpeg_bin, source_path=path), path
     return g["_RasterImage"](*_pixels(g["_np"], value)), None
 
 

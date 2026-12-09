@@ -5,11 +5,14 @@ resampling and publication; Choreo owns timing, compositions and frame capture.
 """
 from __future__ import annotations
 
+from bisect import bisect_right
 from functools import wraps
 import importlib
+from itertools import accumulate
 import math
+import operator
 
-from .image_authoring import _editing, _source, _pixels
+from .image_authoring import _editing, _encoded_source, _source, _pixels
 from .movement import _install_lifecycle
 
 _METADATA = ("image_path", "image_file", "dark_image_file", "texture_file", "num_textures")
@@ -18,6 +21,8 @@ _METADATA = ("image_path", "image_file", "dark_image_file", "texture_file", "num
 def __getattr__(name):
     if name == "RasterTransition":
         return importlib.import_module("manimlib")._RasterAnimation
+    if name == "GifPlayback":
+        return importlib.import_module("manimlib")._GifPlayback
     raise AttributeError(name)
 
 
@@ -30,6 +35,67 @@ def install_raster_animation(native):
     Animation = g["Animation"]
     Image, Textured = g["ImageMobject"], g["TexturedSurface"]
     NativePlan = g["_RasterTransition"]
+
+    class GifPlayback(Animation):
+        """Play an animated GIF on the scene clock, optionally on an existing image.
+
+        Bytes or a path are decoded once at construction. Each frame keeps its
+        encoded delay; a zero delay occupies one centisecond. Finite GIF loop
+        counts are honored. An indefinitely looping GIF plays once unless the
+        caller selects a finite number of cycles. run_time rescales the clip.
+        """
+        def __init__(self, source, *, image=None, height=None, cycles=None, **kwargs):
+            if image is not None and not isinstance(image, Image):
+                raise TypeError("GifPlayback image must be an ImageMobject")
+            if image is not None and height is not None:
+                raise ValueError("height only applies when GifPlayback constructs an image")
+            if cycles is not None:
+                if isinstance(cycles, bool):
+                    raise TypeError("GIF cycles must be an integer")
+                cycles = operator.index(cycles)
+                if not 1 <= cycles <= 65536:
+                    raise ValueError("GIF cycles must be in [1, 65536]")
+            encoded, self._gif_path = _encoded_source(g, source)
+            self.repeat_count, frames = g["_decode_gif_animation"](encoded, source_path=self._gif_path)
+            self.frame_delays = tuple(delay for delay, _ in frames)
+            self._gif_frames = tuple(frame for _, frame in frames)
+            self._gif_ends = tuple(accumulate(max(1, delay) for delay in self.frame_delays))
+            self.cycles = (self.repeat_count or 0) + 1 if cycles is None else cycles
+            if image is None:
+                image = Image(self._gif_frames[0], height=4.0 if height is None else height)
+                image.image_path = self._gif_path
+            if kwargs.get("run_time_frames") is None:
+                kwargs.setdefault("run_time", self._gif_ends[-1] * self.cycles / 100.0)
+            kwargs.setdefault("rate_func", g["_linear_rate"])
+            super().__init__(image, **kwargs)
+
+        def interpolate_mobject(self, alpha):
+            value = float(self.get_sub_alpha(self.time_spanned_alpha(alpha), 0, 1))
+            if not math.isfinite(value):
+                raise ValueError("GIF playback rate function must return a finite alpha")
+            period = self._gif_ends[-1]
+            if value >= 1:
+                index = len(self._gif_frames) - 1
+            else:
+                total = period * self.cycles
+                value = max(0.0, value)
+                # Compare in alpha space so an authored boundary such as 0.58
+                # selects the new frame even when 0.58 * 100 rounds below 58.
+                nearest = round(value * total)
+                tick = nearest if value >= nearest / total else nearest - 1
+                index = bisect_right(self._gif_ends, tick % period)
+            if index != self._gif_index:
+                self.mobject.set_image(self._gif_frames[index])
+                self.mobject.image_path = self._gif_path
+                self._gif_index = index
+
+    def prepare_gif(animation):
+        animation._gif_index = None
+
+    GifPlayback.__module__ = __name__
+    GifPlayback.__qualname__ = "GifPlayback"
+    _install_lifecycle(g, GifPlayback, prepare_gif)
+    g["_GifPlayback"] = GifPlayback
 
     class RasterTransition(Animation):
         """Crossfade one native image or material, without changing its geometry.

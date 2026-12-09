@@ -51,8 +51,7 @@ unshaped pixel arrays.
 
 BMP, WebP and TIFF inputs use the optional, governed ffmpeg decoder when
 you supply its executable explicitly. The bytes select a recognized image
-container; a filename extension never selects a decoder. An animated image
-contributes its first frame.
+container. Still-image constructors use the first frame of an animated image.
 
 ```python
 image = ImageMobject("diagram.webp", ffmpeg_bin="/usr/bin/ffmpeg")
@@ -72,6 +71,36 @@ External decoding uses the native argv-only media boundary, with bounded input,
 output, pixels, time and process resources. No URL, playlist or implicit network
 lookup is accepted. The decoded output retains its dimensions and top-row-first
 RGBA orientation; it is not resized to fit an output budget.
+
+### Play an animated GIF
+
+```python
+from fmn_python.raster_animation import GifPlayback
+
+self.play(GifPlayback("animation.gif", height=3, cycles=2))
+
+# Reuse a transformed image already in the scene. Fit one cycle into two seconds.
+self.play(GifPlayback(gif_bytes, image=image, cycles=1, run_time=2))
+```
+
+`GifPlayback` accepts the same local paths and encoded bytes as `ImageMobject`.
+It decodes the full sequence at construction, including partial updates,
+transparency and disposal, so playback can seek backwards or replay after the
+source file has moved. Passing `image=` keeps the existing quad, placement and
+updaters. A new image takes the GIF's aspect ratio and the requested height.
+
+The default linear scene clock uses the encoded centisecond delays. A zero
+delay occupies one centisecond. The default duration includes all finite repeats.
+A GIF with no repeat instruction or an infinite repeat plays one cycle by
+default. `cycles=` selects 1 through 65,536 complete passes. `run_time=`
+rescales the delays proportionally. A forward play holds the last displayed
+frame at its endpoint. The usual animation options, including easing and
+composition, operate on the same scene clock.
+
+Each published frame carries the GIF's encoded source hash and its own
+normalized pixel hash into capture and output. A clip admits up to 4,096
+frames, 16,777,216 pixels per display frame, 33,554,432 display pixels in
+total, and 64 MiB of encoded input.
 
 ### Input receipts and reproducible rendering
 

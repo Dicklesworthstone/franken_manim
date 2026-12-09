@@ -741,8 +741,62 @@ fn _raster_images_equal(
     }
 }
 
+type GifFrames = (Option<u16>, Vec<(u16, RasterImage)>);
+
+/// Decode one complete GIF into independent display resources. All frames
+/// of this job share an encoded source identity. Each displayed raster
+/// carries its own normalized pixel hash through capture and export.
+#[pyfunction(signature = (encoded, *, source_path=None))]
+fn _decode_gif_animation(
+    py: Python<'_>,
+    encoded: &Bound<'_, PyBytes>,
+    source_path: Option<String>,
+) -> PyResult<GifFrames> {
+    let bytes = encoded.as_bytes();
+    if source_path.as_ref().is_some_and(|path| path.len() > 4096) {
+        return Err(PyValueError::new_err("GIF source path exceeds 4096 bytes"));
+    }
+    py.detach(|| {
+        // At most 128 MiB of retained full-screen RGBA across all frames.
+        let decoded = fmn_codec::decode_gif_animation(
+            bytes,
+            MAX_ENCODED_BYTES as u64,
+            MAX_PIXELS,
+            MAX_IMAGE_INPUTS,
+            32 * 1024 * 1024,
+        )
+        .map_err(native_error)?;
+        let source_digest = sha256(bytes);
+        let identity = NEXT_IMAGE_INPUT_ID.fetch_add(1, Ordering::Relaxed);
+        let mut frames = Vec::with_capacity(decoded.frames.len());
+        for frame in decoded.frames {
+            let resource = ImageResource::rgba8(
+                decoded.width,
+                decoded.height,
+                frame.rgba,
+                ImageColorSpace::Srgb,
+                ImageSampler::default(),
+            )
+            .map_err(native_error)?;
+            let mut input = PortalImageInput::embedded(&resource);
+            input.identity = identity;
+            input.path.clone_from(&source_path);
+            input.report = Some(ImageDecodeReport {
+                format: fmn_output::ImageInputFormat::Gif,
+                source_digest,
+                pixel_digest: input.pixel_digest,
+                invocation: None,
+            });
+            register_inputs(&resource, Arc::from([input]))?;
+            frames.push((frame.delay_cs, RasterImage { resource }));
+        }
+        Ok((decoded.repeat_count, frames))
+    })
+}
+
 pub(crate) fn install(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<RasterImage>()?;
+    module.add_function(wrap_pyfunction!(_decode_gif_animation, module)?)?;
     initialization::install(module)?;
     transition::install(module)?;
     module.add_function(wrap_pyfunction!(_raster_images_equal, module)?)?;
