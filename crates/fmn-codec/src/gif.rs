@@ -14,7 +14,9 @@
 //! to a reserved transparent index (GIF's 1-bit transparency).
 
 mod decode;
-pub use decode::{DecodedGif, GifDecodeError, decode_gif};
+pub use decode::{
+    DecodedGif, GifAnimation, GifDecodeError, GifFrame, decode_gif, decode_gif_animation,
+};
 
 use std::collections::BTreeMap;
 

@@ -27,7 +27,10 @@ pub mod wav;
 pub mod y4m;
 
 pub use deflate::{CompressionLevel, deflate as deflate_bytes, deflate_segment, zlib_compress};
-pub use gif::{DecodedGif, GifDecodeError, GifError, GifStreamEncoder, decode_gif, encode_gif};
+pub use gif::{
+    DecodedGif, GifAnimation, GifDecodeError, GifError, GifFrame, GifStreamEncoder, decode_gif,
+    decode_gif_animation, encode_gif,
+};
 pub use inflate::{InflateError, inflate as inflate_bytes, zlib_decompress};
 pub use jpeg::{DecodedJpeg, JpegError, JpegLimits, decode as decode_jpeg};
 pub use png::{

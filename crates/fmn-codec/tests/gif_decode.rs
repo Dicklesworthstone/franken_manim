@@ -114,3 +114,89 @@ fn input_limits_and_damaged_frames_return_typed_refusals() {
         Err(GifDecodeError::Invalid(_))
     ));
 }
+
+fn animation_fixture() -> Vec<u8> {
+    // Independent three-pixel logical screen with black/red/green/blue palette.
+    let mut out = b"GIF89a\x03\0\x01\0\x81\0\0".to_vec();
+    out.extend_from_slice(&[0, 0, 0, 255, 0, 0, 0, 255, 0, 0, 0, 255]);
+    out.extend_from_slice(b"\x21\xff\x0bNETSCAPE2.0\x03\x01\x05\x00\x00");
+    for (left, width, disposal, delay, indices) in [
+        (0, 3, 1, 7, &[1, 1, 1][..]),
+        (0, 2, 3, 3, &[0, 2][..]), // transparent red overlay then restore prior red
+        (2, 1, 2, 9, &[3][..]),    // blue at right, clear to opaque black
+        (0, 1, 1, 0, &[2][..]),
+    ] {
+        out.extend_from_slice(&[
+            0x21,
+            0xf9,
+            4,
+            (disposal << 2) | u8::from(disposal == 3),
+            delay,
+            0,
+            0,
+            0,
+        ]);
+        out.extend_from_slice(&[0x2c, left, 0, 0, 0, width, 0, 1, 0, 0, 2]);
+        // Clear before each literal so every code is three bits wide.
+        let mut bits = 0u32;
+        let mut count = 0;
+        for &index in indices {
+            bits |= (4 | (u32::from(index as u8) << 3)) << count;
+            count += 6;
+        }
+        bits |= 5 << count;
+        let bytes = (count + 3usize).div_ceil(8);
+        out.push(bytes as u8);
+        out.extend_from_slice(&bits.to_le_bytes()[..bytes]);
+        out.push(0);
+    }
+    out.push(0x3b);
+    out
+}
+
+#[test]
+fn animated_disposal_transparency_delays_and_loop_extension() {
+    let bytes = animation_fixture();
+    let animation = fmn_codec::decode_gif_animation(&bytes, 1024, 3, 4, 12).unwrap();
+    assert_eq!(
+        (animation.width, animation.height, animation.repeat_count),
+        (3, 1, Some(5))
+    );
+    let red = [255, 0, 0, 255];
+    let green = [0, 255, 0, 255];
+    let blue = [0, 0, 255, 255];
+    let black = [0, 0, 0, 255];
+    for (frame, (delay, pixels)) in animation.frames.iter().zip([
+        (7, [red, red, red]),
+        (3, [red, green, red]),
+        (9, [red, red, blue]),
+        (0, [green, red, black]),
+    ]) {
+        assert_eq!(frame.delay_cs, delay);
+        assert_eq!(frame.rgba, pixels.concat());
+    }
+    assert_eq!(animation.frames.len(), 4);
+    assert_eq!(
+        decode_gif(&bytes, 1024, 3).unwrap().rgba,
+        animation.frames[0].rgba
+    );
+}
+
+#[test]
+fn animation_requires_trailer_and_charges_every_full_display_frame() {
+    let bytes = animation_fixture();
+    assert_eq!(
+        fmn_codec::decode_gif_animation(&bytes, 1024, 3, 3, 12),
+        Err(GifDecodeError::FrameLimit)
+    );
+    assert_eq!(
+        fmn_codec::decode_gif_animation(&bytes, 1024, 3, 4, 11),
+        Err(GifDecodeError::PixelLimit)
+    );
+    let truncated = &bytes[..bytes.len() - 1];
+    assert_eq!(
+        fmn_codec::decode_gif_animation(truncated, 1024, 3, 4, 12),
+        Err(GifDecodeError::Truncated)
+    );
+    assert!(decode_gif(truncated, 1024, 3).is_ok());
+}
