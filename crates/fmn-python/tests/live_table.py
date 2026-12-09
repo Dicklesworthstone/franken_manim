@@ -182,6 +182,159 @@ class LiveTableTests(unittest.TestCase):
         scene.play(tracker.animate.set_value(8),run_time=.25,rate_func=m.linear)
         self.assertEqual(table.values[0][1],'8')
 
+    def test_row_sort_moves_original_cells_to_native_sorted_layout(self):
+        rows = [('tall\nlabel', '10'), ('foo', '2'), ('bar', '2')]
+        sorted_rows = [rows[1], rows[2], rows[0]]
+        table = TableMobject(['name', 'n'], rows)
+        expected = TableMobject(['name', 'n'], sorted_rows)
+        for obj in (table, expected):
+            obj.stretch(1.6, 0).rotate(.4, axis=m.RIGHT).shift(m.UP)
+        scene = m.Scene().add(table)
+        cells = [table.get_cell(r, 'name') for r in range(3)]
+        glyph = cells[0]._table_content[0]
+        glyph.set_color(m.RED)
+        note = m.Dot(cells[0]._table_anchor.get_center() + .3*m.LEFT, radius=.02)
+        cells[0].add(note)
+        before = note.get_center() - cells[0]._table_anchor.get_center()
+        seen = []
+        def tick(obj, dt): seen.append(dt)
+        cells[0].add_updater(tick, call=False)
+        rule = table.get_rules()[2]
+        points_view = glyph.get_points()
+        self.assertIs(table.sort_rows('n', key=int), table)
+        self.assertEqual(table.values, tuple(sorted_rows))
+        self.assertEqual([table.get_cell(i, 0) for i in range(3)], [cells[1], cells[2], cells[0]])
+        self.assertIs(table.get_cell(2, 0)._table_content[0], glyph)
+        self.assertIs(table.get_rules()[2], rule)
+        self.assertEqual(glyph.get_color(), m.RED)
+        self.assertIn(tick, cells[0].updaters)
+        self.assertIs(cells[0].submobjects[-1], note)
+        np.testing.assert_allclose(points_view, glyph.get_points(), atol=2e-6)
+        np.testing.assert_allclose(note.get_center() - cells[0]._table_anchor.get_center(), before, atol=2e-6)
+        # A separate table laid out directly from sorted text checks row heights,
+        # horizontal rules, and centers after a 3D affine transform.
+        equal_geometry(self, table.get_rules(), expected.get_rules())
+        for i in range(3):
+            equal_geometry(self, table.get_cell(i, 0)._table_content, expected.get_cell(i, 0)._table_content)
+        self.assertEqual(scene.get_time(), 0)
+
+    def test_row_sort_animation_moves_rows_before_committing_metadata(self):
+        table = self.table()
+        other = table.copy().sort_rows('value', reverse=True)
+        cell = table.get_cell(0, 0)
+        original = table.values
+        start = cell._table_anchor.get_center().copy()
+        end = other.get_cell(1, 0)._table_anchor.get_center().copy()
+        animation = table.animate_sort_rows('value', reverse=True, rate_func=m.linear)
+        animation.begin()
+        animation.interpolate(.5)
+        self.assertEqual(table.values, original)
+        self.assertIs(table.get_cell(0, 0), cell)
+        np.testing.assert_allclose(cell._table_anchor.get_center(), .5 * (start + end), atol=2e-6)
+        animation.finish()
+        self.assertIs(table.get_cell(1, 0), cell)
+        self.assertEqual(table.values, other.values)
+        equal_geometry(self, table, other)
+        # The shorthand is a semantic row move, including when played in a scene.
+        scene = m.Scene().add(table)
+        scene.play(table.animate.sort_rows('name'), run_time=.125)
+        self.assertEqual(table.values, original)
+        self.assertIs(table.get_cell(0, 0), cell)
+
+    def test_partial_returning_aborted_and_deferred_sorts(self):
+        table = self.table()
+        original = table.copy()
+        cell = table.get_cell(0, 0)
+        animation = table.animate_sort_rows('name', reverse=True, rate_func=m.linear,
+                                            final_alpha_value=.5)
+        animation.begin()
+        animation.finish()
+        self.assertEqual(table.values, original.values)
+        with self.assertRaisesRegex(RuntimeError, 'unfinished'):
+            table.set_cell(0, 0, 'new')
+        animation.abort()
+        equal_geometry(self, table, original)
+        self.assertIs(table.get_cell(0, 0), cell)
+        returning = table.animate_sort_rows('name', reverse=True, rate_func=m.there_and_back)
+        returning.begin()
+        returning.interpolate(.5)
+        returning.finish()
+        equal_geometry(self, table, original)
+        self.assertEqual(table.values, original.values)
+        # Earlier data edits in the same scene can change the desired order.
+        pending = table.animate_sort_rows('value', key=int, rate_func=m.linear)
+        table.set_cell(0, 'value', '20')
+        scene = m.Scene().add(table)
+        scene.play(pending, run_time=.125)
+        self.assertEqual(table.values, (('b', '2'), ('a', '20')))
+        self.assertIs(table.get_cell(1, 0), cell)
+
+    def test_sort_key_errors_preserve_scene_and_reentry_is_retryable(self):
+        table = self.table()
+        cells = tuple(table._table_cells)
+        called = []
+        def key(value):
+            called.append(value)
+            if value == '2':
+                table.set_cell(0, 0, 'replace')
+            return value
+        with self.assertRaisesRegex(RuntimeError, 'reenter'):
+            table.sort_rows('value', key=key)
+        self.assertEqual(called, ['1', '2'])
+        self.assertEqual(table.values, (('a', '1'), ('b', '2')))
+        self.assertEqual(tuple(table._table_cells), cells)
+        def recolor(value):
+            table.get_cell(0, 0).set_color(m.RED)
+            return value
+        with self.assertRaisesRegex(RuntimeError, 'changed'):
+            table.sort_rows(0, key=recolor, reverse=True)
+        self.assertEqual(table.get_cell(0, 0)._table_content[0].get_color(), m.RED)
+        table.sort_rows(-1, reverse=True)
+        self.assertEqual(table.values[0][0], 'b')
+
+    def test_sort_rejects_conflicting_shared_rows_and_restores_path_failures(self):
+        table = self.table()
+        first, second = table.get_cell(0, 0), table.get_cell(1, 0)
+        note = m.Dot()
+        first.add(note)
+        second.add(note)
+        scene = m.Scene().add(table)
+        before = note.get_center().copy()
+        with self.assertRaisesRegex(ValueError, 'conflicting'):
+            table.sort_rows('name', reverse=True)
+        np.testing.assert_array_equal(note.get_center(), before)
+        self.assertIs(table.get_cell(0, 0), first)
+        second.remove(note)
+        expected = table.copy()
+        error = RuntimeError("path failed")
+        def path(start, end, alpha):
+            if .5 < alpha < 1:
+                raise error
+            return start + alpha * (end - start)
+        animation = table.animate_sort_rows('name', reverse=True, path_func=path, rate_func=m.linear)
+        animation.begin()
+        animation.interpolate(.4)
+        with self.assertRaises(RuntimeError) as caught:
+            animation.interpolate(.6)
+        self.assertIs(caught.exception, error)
+        self.assertEqual(table.values, expected.values)
+        equal_geometry(self, table, expected)
+        self.assertIs(table.get_cell(0, 0), first)
+        scene.play(table.animate.sort_rows('name', reverse=True), run_time=.125)
+        self.assertIs(table.get_cell(1, 0), first)
+
+    def test_sort_scene_replacement_carries_the_displayed_dataset(self):
+        table = self.table()
+        scene = m.Scene().add(table)
+        animation = table.animate_sort_rows('name', reverse=True, rate_func=m.linear)
+        animation.replace_mobject_with_target_in_scene = True
+        scene.play(animation, run_time=.125)
+        self.assertNotIn(table, scene.mobjects)
+        result = animation.target_mobject
+        self.assertIn(result, scene.mobjects)
+        self.assertEqual(result.values, (('b', '2'), ('a', '1')))
+        equal_geometry(self, result, table)
+
     def test_native_table_render_matches_raw_native_grid_at_one_four_threads(self):
         class Actual(m.Scene):
             def construct(self):

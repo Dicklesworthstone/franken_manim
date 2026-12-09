@@ -331,6 +331,113 @@ class TableMobject(m.VGroup):
                 self._publish(candidate)
         return self
 
+    def _row_sort(self, column, key, reverse):
+        if vars(self).get('_table_data_partial', False) or any(
+                vars(obj).get('_is_animating', False) or getattr(obj, 'locked_data_keys', ())
+                for obj in self.get_family()):
+            raise RuntimeError("finish the active table animation or release its locks before sorting")
+        before = self._stamp()
+        column = self._column(column)
+        rows = len(self.values)
+        values = self.values
+        order = sorted(range(rows), key=lambda i: values[i][column] if key is None
+                       else key(values[i][column]), reverse=reverse)
+        if self._stamp() != before:
+            raise RuntimeError("table changed while evaluating its sort keys")
+        if order == list(range(rows)):
+            return None
+
+        return order
+
+    def _position_sorted_rows(self, order):
+        rows, cols = self.shape
+        # Native horizontal rules supply the actual row bands, including
+        # multiline heights and the current table's affine orientation.
+        rules = self._table_rules
+        tops = [rule.get_start().copy() for rule in rules.submobjects[1:rows + 1]]
+        tops.append(self._table_anchors[0].get_center())
+        cursor = tops[0].copy()
+        # Fixed table parts also participate in alias admission. An annotation
+        # may share a child with a header, rule, or the root's own annotation.
+        owned = (self._table_rules, self._table_cells, self._table_anchors)
+        fixed = [*self._table_cells.submobjects[:cols], rules[0], rules[1],
+                 *rules.submobjects[rows + 1:], self._table_anchors,
+                 *(member for member in self.submobjects if member not in owned)]
+        groups = [(fixed, np.zeros(3))]
+        for dest, src in enumerate(order):
+            cells = self._table_cells.submobjects[(src + 1) * cols:(src + 2) * cols]
+            groups.append((cells, cursor - tops[src]))
+            if dest:
+                groups.append(((rules[1 + dest],), cursor - tops[dest]))
+            cursor = cursor + (tops[src + 1] - tops[src])
+
+        # A drawable shared across independently moving rows has no single
+        # destination. For equal movements, translate its family only once.
+        moves, owners = {}, {}
+        for members, delta in groups:
+            shift = tuple(delta)
+            if not np.isfinite(delta).all():
+                raise ValueError("table row placement must be finite")
+            for member in members:
+                for child in member.get_family():
+                    if owners.setdefault(id(child), shift) != shift:
+                        raise ValueError("shared table members require conflicting row movements")
+            moves.setdefault(shift, []).extend(members)
+        for shift, members in moves.items():
+            if any(shift):
+                band = m.Group(*members)
+                try:
+                    band.shift(shift)
+                finally:
+                    band.remove(*members)
+
+    def _install_sort_pose(self, source):
+        # Row translations never change record topology. Copy world-space
+        # rows into their existing storage so exported glyph views stay live.
+        for live, saved in zip(self.get_family(), source.get_family(), strict=True):
+            if live.get_num_points():
+                live.get_points()
+                saved.get_points()
+                live.data[:] = saved.data
+            elif not live.submobjects:
+                live.shift(saved.get_center() - live.get_center())
+
+    def _commit_row_order(self, order):
+        if order is None:
+            return
+        cols = len(self.headers)
+        cells = tuple(self._table_cells.submobjects)
+        values = tuple(self.values[i] for i in order)
+        self._table_cells.set_submobjects([
+            *cells[:cols], *(cell for i in order for cell in cells[(i + 1) * cols:(i + 2) * cols])
+        ])
+        self._table_values = values
+
+    def sort_rows(self, column, *, key=None, reverse=False):
+        """Stably sort rows by column name or index; key receives displayed cell text."""
+        with _EDITS.hold(self, message="table sorting cannot reenter its table"):
+            order = self._row_sort(column, key, reverse)
+            if order is not None:
+                initial = self.copy()
+                original_cells = tuple(self._table_cells.submobjects)
+                try:
+                    self._position_sorted_rows(order)
+                    self._commit_row_order(order)
+                except BaseException as error:
+                    try:
+                        self._table_cells.set_submobjects(original_cells)
+                        self._install_sort_pose(initial)
+                    except BaseException as cleanup:
+                        BaseException.add_note(error, "table sort rollback failed: " + type(cleanup).__name__)
+                    raise
+        return self
+
+    def animate_sort_rows(self, column, *, key=None, reverse=False, **kwargs):
+        """Move the original row families to their sorted positions at playback."""
+        return TableRowSort(self, column, key=key, reverse=reverse, **kwargs)
+
+    sort_rows._override_animate = animate_sort_rows
+
     def animate_data(self, rows, *, headers=None, **animation_config):
         """Morph an equal-shaped table using the normal Transform lifecycle.
 
@@ -391,3 +498,95 @@ class TableDataAnimation(m.Transform):
         finally:
             if self._table_initial is not None:
                 self.mobject._publish(self._table_initial)
+
+
+class TableRowSort(m.Transform):
+    """Transform live row geometry and publish the permutation at a full endpoint."""
+
+    def __init__(self, table, column, *, key=None, reverse=False, **kwargs):
+        self._sort_args = column, key, reverse
+        self._sort_initial = None
+        super().__init__(table, None, **kwargs)
+
+    def begin(self):
+        if self._sort_initial is not None:
+            self.abort()
+        table = self.mobject
+        with _EDITS.hold(table, message="table sorting cannot reenter its table"):
+            self._sort_order = table._row_sort(*self._sort_args)
+            before = table._stamp()
+            target = table.copy()
+            if self._sort_order is not None:
+                target._position_sorted_rows(self._sort_order)
+            if table._stamp() != before:
+                raise RuntimeError("table changed while preparing its row animation")
+            self._sort_cells = tuple(table._table_cells.submobjects)
+            self._sort_values = table.values
+            self._sort_initial = table.copy()
+            try:
+                self.target_mobject = target
+                return super().begin()
+            except BaseException as error:
+                self._recover_sort(error)
+                raise
+
+    def interpolate_mobject(self, alpha):
+        self._sort_at_start = self._sort_at_end = True
+        try:
+            return super().interpolate_mobject(alpha)
+        except BaseException as error:
+            self._recover_sort(error)
+            raise
+
+    def interpolate_submobject(self, submobject, start, target, alpha):
+        self._sort_at_start &= alpha <= 0
+        self._sort_at_end &= alpha >= 1
+        return super().interpolate_submobject(submobject, start, target, alpha)
+
+    def finish(self):
+        if self._sort_initial is None:
+            return
+        table = self.mobject
+        with _EDITS.hold(table, message="table sorting cannot reenter its table"):
+            try:
+                super().finish()
+                if self._sort_at_end:
+                    table._install_sort_pose(self.target_mobject)
+                    table._commit_row_order(self._sort_order)
+                elif self._sort_at_start:
+                    table._install_sort_pose(self._sort_initial)
+                else:
+                    table._table_data_partial = True
+                    return
+                vars(table).pop('_table_data_partial', None)
+                self._sort_initial = None
+            except BaseException as error:
+                self._recover_sort(error)
+                raise
+
+    def clean_up_from_scene(self, scene):
+        if self.replace_mobject_with_target_in_scene:
+            # The interpolation target kept the original row order so glyphs
+            # traveled with their cells. A requested scene replacement needs
+            # the committed row inventory as well as the displayed geometry.
+            self.target_mobject = self.mobject.copy()
+        return super().clean_up_from_scene(scene)
+
+    def _recover_sort(self, error):
+        try:
+            self.abort()
+        except BaseException as cleanup:
+            BaseException.add_note(error, "table sort cleanup failed: " + type(cleanup).__name__)
+
+    def abort(self):
+        initial, self._sort_initial = self._sort_initial, None
+        if initial is None:
+            return
+        try:
+            super().abort()
+        finally:
+            table = self.mobject
+            table._table_cells.set_submobjects(self._sort_cells)
+            table._install_sort_pose(initial)
+            table._table_values = self._sort_values
+            vars(table).pop('_table_data_partial', None)

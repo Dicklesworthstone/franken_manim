@@ -76,6 +76,32 @@ refusal; the authored edit is not erased. Copying/checkpointing inside that inpu
 callback does not copy an active-operation lock. The guard excludes reentry, not
 arbitrary concurrent Scene mutation.
 
+## Sorting live rows
+
+Use a header name or column index with `sort_rows`. For example,
+`table.sort_rows("error", key=float)` orders displayed numbers numerically.
+The default compares cell strings. Equal keys keep their original order,
+including with `reverse=True`. The key receives each selected cell's text
+once, in current row order.
+
+```python
+scene.play(table.animate_sort_rows("error", key=float, path_arc=0.3), run_time=1)
+scene.play(table.animate.sort_rows("method", reverse=True))
+```
+
+Sorting moves the existing rows, including styled glyphs, annotations and
+updaters. Variable-height rows retain their native band heights through
+rotation and affine transforms. The header and outer rules stay in place.
+A shared drawable that would have to move to two different destinations
+raises an error before its geometry changes.
+
+An animated sort reads its keys when playback begins. During the motion,
+`values` and positional selectors address the original rows. A full end
+commits the new order. Returning to the beginning or aborting restores the
+original arrangement. An intentionally partial end keeps the displayed
+intermediate geometry until the sort finishes, is aborted, or a scene
+checkpoint is restored.
+
 ## Animating values
 
 `table.animate_data(rows, headers=..., **animation_options)` returns a
