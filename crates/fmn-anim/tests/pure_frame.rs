@@ -50,13 +50,14 @@ fn vector_curve(stage: &mut Stage, x: f32) -> Mob {
     mob
 }
 
-fn extra_mechanism(kind: usize, mob: Mob) -> Box<dyn Animation> {
+fn extra_mechanism(kind: usize, stage: &Stage, mob: Mob) -> Box<dyn Animation> {
     match kind {
         0 => Box::new(fmn_anim::show_creation(mob)),
         1 => Box::new(fmn_anim::show_passing_flash(mob, 0.35)),
         2 => Box::new(fmn_anim::v_fade_in(mob)),
         3 => Box::new(fmn_anim::v_fade_out(mob)),
         4 => Box::new(fmn_anim::v_fade_in_then_out(mob)),
+        6 => Box::new(fmn_anim::apply_wave(stage, mob, [0.5, 1.0, 0.25], 0.7)),
         _ => Box::new(
             fmn_anim::Rotating::new(mob)
                 .with_angle(1.3)
@@ -398,7 +399,7 @@ fn partial_owner_advances_keep_native_mechanisms_serial_bits_and_late_cleanup() 
         for jumping in [false, true] {
             let mut stage = begin.materialize();
             let mut animation: Box<dyn Animation> = match kind {
-                0..=5 => extra_mechanism(kind, root),
+                0..=5 => extra_mechanism(kind, &stage, root),
                 6 => Box::new(Transform::new(root, target)),
                 7 => Box::new(fmn_anim::DrawBorderThenFill::new(root)),
                 8 => Box::new(fmn_anim::show_increasing_subsets(&stage, root).unwrap()),
@@ -1200,7 +1201,7 @@ fn reveal_vector_fade_and_rotation_use_native_pair_interpolation_on_workers() {
         stage.attach(root, second).unwrap();
         stage.add_to_scene(root).unwrap();
         stage.shift(root, [0.2, 0.3, 0.4]);
-        let mut animation = extra_mechanism(kind, root);
+        let mut animation = extra_mechanism(kind, &stage, root);
         animation.state_mut().config.run_time = 0.5;
         animation.state_mut().config.time_span = Some((0.03125, 0.4375));
         animation.state_mut().config.lag_ratio = 0.3;
@@ -1213,8 +1214,47 @@ fn reveal_vector_fade_and_rotation_use_native_pair_interpolation_on_workers() {
 }
 
 #[test]
+fn waves_keep_construction_bounds_family_lag_and_reversing_rates_on_workers() {
+    let mut stage = Stage::new();
+    let root = stage.add(Mobject::new());
+    for x in [-1.0, 1.0] {
+        let child = vector_curve(&mut stage, x);
+        stage.attach(root, child).unwrap();
+    }
+    stage.add_to_scene(root).unwrap();
+    let mut wave = extra_mechanism(6, &stage, root);
+    // The factory's original domain stays fixed across this edit.
+    stage.shift(root, [0.3, 0.5, 0.2]);
+    wave.state_mut().config.run_time = 0.5;
+    wave.state_mut().config.time_span = Some((0.0, 0.4375));
+    wave.state_mut().config.lag_ratio = 0.03;
+    wave.state_mut().config.rate_func = RateFunc::Sampled(Arc::from([0.0, 0.9, 0.1, 0.65, 1.0]));
+    assert_parallel_matches_serial(stage, vec![wave]);
+}
+
+#[test]
+fn an_authored_homotopy_named_apply_wave_stays_on_the_owner() {
+    let mut stage = Stage::new();
+    let mob = vector_curve(&mut stage, 0.0);
+    let wave = fmn_anim::Homotopy::new(|x, y, z, t| [x, y + t, z], mob).with_config(AnimConfig {
+        name: "ApplyWave".into(),
+        ..AnimConfig::default()
+    });
+    assert_eq!(wave.effect_signature(), AnimationSignature::Unclassified);
+    let mut animations: Vec<Box<dyn Animation>> = vec![Box::new(wave)];
+    let clock = RationalFrameClock::new(30).unwrap();
+    let open = open_play(&mut stage, &clock, &mut animations).unwrap();
+    assert!(animations[0].freeze_interpolation().is_none());
+    assert_eq!(
+        PureSegment::freeze(&stage, &clock, &RngRoot::from_seed(5), &animations, &open)
+            .unwrap_err(),
+        PureFrameRefusal::NotAtPureBegin
+    );
+}
+
+#[test]
 fn additional_mechanisms_keep_owner_final_alpha_removal_and_flash_restoration() {
-    for kind in 0..6 {
+    for kind in 0..7 {
         let mut initial = Stage::new();
         let mob = vector_curve(&mut initial, -1.0);
         let begin = initial.snapshot();
@@ -1224,7 +1264,7 @@ fn additional_mechanisms_keep_owner_final_alpha_removal_and_flash_restoration() 
             let mut clock = RationalFrameClock::new(8).unwrap();
             clock.advance_frames(3).unwrap();
             let rng = RngRoot::from_seed(912);
-            let mut animation = extra_mechanism(kind, mob);
+            let mut animation = extra_mechanism(kind, &stage, mob);
             animation.state_mut().config.run_time = 0.5;
             animation.state_mut().config.final_alpha_value = 0.375;
             let mut animations = vec![animation];
@@ -1267,7 +1307,7 @@ fn additional_mechanisms_keep_owner_final_alpha_removal_and_flash_restoration() 
 
 #[test]
 fn pair_mechanisms_refuse_live_views_updaters_and_cross_mechanism_aliases() {
-    for kind in 0..6 {
+    for kind in 0..7 {
         for effect in 0..3 {
             let mut stage = Stage::new();
             let mob = vector_curve(&mut stage, 0.0);
@@ -1277,7 +1317,7 @@ fn pair_mechanisms_refuse_live_views_updaters_and_cross_mechanism_aliases() {
             } else if effect == 1 {
                 view = Some(stage.get_mut(mob).unwrap().buffer.export_view(true));
             }
-            let mut animations = vec![extra_mechanism(kind, mob)];
+            let mut animations = vec![extra_mechanism(kind, &stage, mob)];
             if effect == 2 {
                 let target = stage.copy_family(mob).unwrap();
                 stage.shift(target, [2.0, 0.0, 0.0]);
@@ -1307,10 +1347,10 @@ fn pair_authored_rate(t: f64) -> f64 {
 
 #[test]
 fn pair_mechanisms_never_admit_an_authored_rate_callback() {
-    for kind in 0..6 {
+    for kind in 0..7 {
         let mut stage = Stage::new();
         let mob = vector_curve(&mut stage, 0.0);
-        let mut animation = extra_mechanism(kind, mob);
+        let mut animation = extra_mechanism(kind, &stage, mob);
         animation.state_mut().config.rate_func = RateFunc::Base(pair_authored_rate)
             .squish(0.1, 0.9)
             .not_quite_there(0.8);

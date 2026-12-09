@@ -43,7 +43,33 @@ mod path_cache;
 
 // -------------------------------------------------------------- Homotopy
 
-type HomotopyMap = dyn Fn(f64, f64, f64, f64) -> Result<Vec3, AnimError>;
+type HomotopyCallback = dyn Fn(f64, f64, f64, f64) -> Result<Vec3, AnimError>;
+
+enum HomotopyMap {
+    Authored(Box<HomotopyCallback>),
+    Wave(WaveMap),
+}
+
+/// Construction-time parameters of the built-in, callback-free wave.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct WaveMap {
+    pub(crate) left: f64,
+    pub(crate) right: f64,
+    pub(crate) displacement: Vec3,
+}
+
+impl WaveMap {
+    fn map(self, point: Vec3, t: f64) -> Vec3 {
+        let phase = if self.left == self.right {
+            0.5
+        } else {
+            (point[0] - self.left) / (self.right - self.left)
+        };
+        let power = fmn_dmath::exp(2.0 * (phase - 0.5));
+        let nudge = fmn_core::rate::there_and_back(fmn_dmath::pow(t, power));
+        std::array::from_fn(|axis| point[axis] + nudge * self.displacement[axis])
+    }
+}
 
 /// Homotopy (movement.py:17): animate a point map over the family.
 ///
@@ -52,7 +78,7 @@ type HomotopyMap = dyn Fn(f64, f64, f64, f64) -> Result<Vec3, AnimError>;
 /// sample, allowing a scientific map to refuse its domain with a typed error.
 pub struct Homotopy {
     state: AnimState,
-    homotopy: Box<HomotopyMap>,
+    homotopy: HomotopyMap,
     smoothed: bool,
     atomic: bool,
     error: Option<AnimError>,
@@ -104,9 +130,20 @@ impl Homotopy {
         };
         Self {
             state: AnimState::new(mobject, config),
-            homotopy: Box::new(homotopy),
+            homotopy: HomotopyMap::Authored(Box::new(homotopy)),
             smoothed: false,
             atomic: true,
+            error: None,
+            scratch: None,
+        }
+    }
+
+    pub(crate) fn wave(state: AnimState, wave: WaveMap) -> Self {
+        Self {
+            state,
+            homotopy: HomotopyMap::Wave(wave),
+            smoothed: false,
+            atomic: false,
             error: None,
             scratch: None,
         }
@@ -132,7 +169,7 @@ impl Homotopy {
                 let (member, start) = homotopy_pair(stage, row)?;
                 let starting = PointGeometry::starting(stage, start)?;
                 starting.publish(stage, member)?;
-                map_homotopy_member(stage, member, self.homotopy.as_ref(), time)?;
+                map_homotopy_member(stage, member, &self.homotopy, time)?;
                 if self.smoothed {
                     stage.make_family_smooth(member)?;
                 }
@@ -158,7 +195,7 @@ impl Homotopy {
             let staged = scratch.members[index].1;
             let starting = PointGeometry::starting(stage, row[1])?;
             starting.publish(&mut scratch.stage, staged)?;
-            map_homotopy_member(&mut scratch.stage, staged, self.homotopy.as_ref(), time)?;
+            map_homotopy_member(&mut scratch.stage, staged, &self.homotopy, time)?;
         }
         let prepared = scratch
             .members
@@ -184,6 +221,22 @@ impl Animation for Homotopy {
 
     fn state_mut(&mut self) -> &mut AnimState {
         &mut self.state
+    }
+
+    fn effect_signature(&self) -> AnimationSignature {
+        match self.homotopy {
+            HomotopyMap::Wave(_) => AnimationSignature::Pure,
+            HomotopyMap::Authored(_) => AnimationSignature::Unclassified,
+        }
+    }
+
+    fn freeze_interpolation(&self) -> Option<crate::pure_frame::FrozenAnimation> {
+        match self.homotopy {
+            HomotopyMap::Wave(wave) if self.deferred_error().is_none() => {
+                crate::pure_frame::FrozenAnimation::wave(self.state.clone(), wave)
+            }
+            _ => None,
+        }
     }
 
     fn setup(&mut self, stage: &mut Stage) -> Result<(), AnimError> {
@@ -289,7 +342,10 @@ fn map_homotopy_member(
         if point.iter().any(|coordinate| !coordinate.is_finite()) {
             return Err(StageError::InvalidPointMap("Homotopy input points must be finite").into());
         }
-        let point = homotopy(point[0], point[1], point[2], time)?;
+        let point = match homotopy {
+            HomotopyMap::Authored(callback) => callback(point[0], point[1], point[2], time)?,
+            HomotopyMap::Wave(wave) => wave.map(point, time),
+        };
         validate_mapped_point(point)?;
         mapped.push(point);
     }

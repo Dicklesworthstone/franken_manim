@@ -470,35 +470,17 @@ pub fn show_creation_then_fade_out(
 /// `direction = UP`, `amplitude = 0.2`, `run_time = 1`.
 #[must_use]
 pub fn apply_wave(stage: &Stage, mobject: Mob, direction: Vec3, amplitude: f64) -> Homotopy {
-    let left_x = stage.get_left(mobject)[0];
-    let right_x = stage.get_right(mobject)[0];
-    let vect = [
-        amplitude * direction[0],
-        amplitude * direction[1],
-        amplitude * direction[2],
-    ];
-    let mut anim = Homotopy::new(
-        move |x, y, z, t| {
-            // A vertical or point-sized family has no left/right phase.
-            // Use its midpoint rather than passing 0/0 into the wave map.
-            let alpha = if left_x == right_x {
-                0.5
-            } else {
-                (x - left_x) / (right_x - left_x)
-            };
-            let power = fmn_dmath::exp(2.0 * (alpha - 0.5));
-            let nudge = rate::there_and_back(fmn_dmath::pow(t, power));
-            [
-                x + nudge * vect[0],
-                y + nudge * vect[1],
-                z + nudge * vect[2],
-            ]
-        },
-        mobject,
-    );
-    anim.state_mut().config.name = "ApplyWave".to_owned();
-    anim.state_mut().config.run_time = 1.0;
-    anim
+    let wave = crate::movement::WaveMap {
+        left: stage.get_left(mobject)[0],
+        right: stage.get_right(mobject)[0],
+        displacement: direction.map(|component| amplitude * component),
+    };
+    let config = AnimConfig {
+        name: "ApplyWave".to_owned(),
+        run_time: 1.0,
+        ..AnimConfig::default()
+    };
+    Homotopy::wave(AnimState::new(mobject, config), wave)
 }
 
 // --------------------------------------------- the surrounding rectangle

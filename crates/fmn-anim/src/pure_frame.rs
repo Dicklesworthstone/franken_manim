@@ -52,6 +52,7 @@ enum FrozenMechanism {
     Subsets(crate::ShowIncreasingSubsets),
     CrossFade(crate::FadeTransform),
     Wiggle(crate::WiggleOutThenIn),
+    Wave(AnimState, crate::movement::WaveMap),
     StrokeFlash(crate::VShowPassingFlash),
     VectorFade(VFade),
     Rotation(Rotating),
@@ -164,15 +165,18 @@ fn rate_allows_owner_advance(rate: &RateFunc) -> bool {
 
 impl FrozenAnimation {
     fn prepare<A: Animation>(mut animation: A, row_width: usize) -> Option<A> {
-        let state = animation.state();
+        Self::prepare_state(animation.state_mut(), row_width)?;
+        Some(animation)
+    }
+
+    fn prepare_state(state: &mut AnimState, row_width: usize) -> Option<()> {
         if state.starting_mobject().is_none()
             || state.families().iter().any(|row| row.len() != row_width)
         {
             return None;
         }
-        let rate = freeze_rate(&state.config.rate_func)?;
-        animation.state_mut().config.rate_func = rate;
-        Some(animation)
+        state.config.rate_func = freeze_rate(&state.config.rate_func)?;
+        Some(())
     }
 
     pub(crate) fn transform(transform: Transform) -> Option<Self> {
@@ -214,6 +218,13 @@ impl FrozenAnimation {
     pub(crate) fn stroke_flash(animation: crate::VShowPassingFlash) -> Option<Self> {
         Some(Self {
             mechanism: FrozenMechanism::StrokeFlash(Self::prepare(animation, 2)?),
+        })
+    }
+
+    pub(crate) fn wave(mut state: AnimState, wave: crate::movement::WaveMap) -> Option<Self> {
+        Self::prepare_state(&mut state, 2)?;
+        Some(Self {
+            mechanism: FrozenMechanism::Wave(state, wave),
         })
     }
 
@@ -279,6 +290,7 @@ impl FrozenAnimation {
             FrozenMechanism::CrossFade(animation) => animation.state(),
             FrozenMechanism::VectorFade(animation) => animation.state(),
             FrozenMechanism::Rotation(animation) => animation.state(),
+            FrozenMechanism::Wave(state, _) => state,
             FrozenMechanism::PathMotion(animation) => animation.state(),
             FrozenMechanism::Group(group) => &group.state,
         }
@@ -300,7 +312,7 @@ impl FrozenAnimation {
                 // Captured paths can refuse a non-finite intermediate sample.
                 // Worker jobs observe every requested sample; owner catch-up
                 // must not skip a refusal merely because the last sample works.
-                FrozenMechanism::PathMotion(_) => false,
+                FrozenMechanism::PathMotion(_) | FrozenMechanism::Wave(_, _) => false,
                 // Exact composed frame arithmetic has sample-specific typed
                 // failures. Keep its ordinary driver until a whole-interval
                 // admission proof is available, just as for exact rate tables.
@@ -417,6 +429,11 @@ impl FrozenAnimation {
             FrozenMechanism::Subsets(animation) => evaluate(animation, stage, alpha)?,
             FrozenMechanism::StrokeFlash(animation) => evaluate(animation, stage, alpha)?,
             FrozenMechanism::Wiggle(animation) => evaluate(animation, stage, alpha)?,
+            FrozenMechanism::Wave(state, map) => {
+                let mut animation = crate::Homotopy::wave(state.clone(), *map);
+                animation.interpolate(stage, alpha);
+                check_animation_error(stage, &animation)?;
+            }
             FrozenMechanism::CrossFade(animation) => evaluate(animation, stage, alpha)?,
             FrozenMechanism::VectorFade(animation) => evaluate(animation, stage, alpha)?,
             FrozenMechanism::Rotation(animation) => evaluate(animation, stage, alpha)?,
