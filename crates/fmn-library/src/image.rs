@@ -23,7 +23,7 @@
 //! resource. Lumen interns repeated resources and consumes these same UVs.
 
 mod gif_playback;
-pub use gif_playback::GifPlayback;
+pub use gif_playback::{GifPlayback, GifPlaybackLimits};
 
 use fmn_codec::png::ColorIntent;
 use fmn_codec::{JpegError, JpegLimits, PngError, PngLimits, decode_jpeg, decode_png};

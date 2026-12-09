@@ -1,11 +1,38 @@
 //! Animated GIF playback on Choreo's scene clock.
 use std::sync::Arc;
 
-use fmn_anim::{AnimConfig, AnimError, FrameDuration, RateFunc, UpdateFromFunc};
+use fmn_anim::{
+    AnimConfig, AnimError, ClockError, FrameDuration, RateFunc, RationalTime, UpdateFromFunc,
+};
 use fmn_core::rate::CatalogRate;
 use fmn_mobject::{ImageColorSpace, ImageResource, ImageSampler, Mob, RenderPrimitive, Stage};
 
 use super::{ImageError, ImageMobject};
+
+/// Resource ceilings for animated image input. Callers can tighten any of the
+/// standard playback limits, including the sum of all composited screen pixels.
+#[derive(Clone, Copy, Debug)]
+pub struct GifPlaybackLimits {
+    /// Maximum length of the encoded file.
+    pub max_input_bytes: u64,
+    /// Maximum logical-screen pixels in any one frame.
+    pub max_pixels: u64,
+    /// Maximum number of composited frames.
+    pub max_frames: usize,
+    /// Maximum logical-screen pixels summed over all frames.
+    pub max_total_pixels: u64,
+}
+
+impl Default for GifPlaybackLimits {
+    fn default() -> Self {
+        Self {
+            max_input_bytes: 64 * 1024 * 1024,
+            max_pixels: 16 * 1024 * 1024,
+            max_frames: 4096,
+            max_total_pixels: 32 * 1024 * 1024,
+        }
+    }
+}
 
 /// A decoded GIF clip. Clones and concurrent plays share its immutable frames.
 ///
@@ -38,12 +65,25 @@ impl GifPlayback {
     /// # Errors
     /// A malformed or over-budget GIF is refused before a clip is returned.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, ImageError> {
+        Self::from_bytes_with_limits(bytes, GifPlaybackLimits::default())
+    }
+
+    /// Apply tighter input or playback budgets before decoding. Values above
+    /// the standard playback ceilings retain the standard ceiling.
+    ///
+    /// # Errors
+    /// Refuses under the same conditions as [`Self::from_bytes`].
+    pub fn from_bytes_with_limits(
+        bytes: &[u8],
+        limits: GifPlaybackLimits,
+    ) -> Result<Self, ImageError> {
+        let ceiling = GifPlaybackLimits::default();
         let decoded = fmn_codec::decode_gif_animation(
             bytes,
-            64 * 1024 * 1024,
-            16 * 1024 * 1024,
-            4096,
-            32 * 1024 * 1024,
+            limits.max_input_bytes.min(ceiling.max_input_bytes),
+            limits.max_pixels.min(ceiling.max_pixels),
+            limits.max_frames.min(ceiling.max_frames),
+            limits.max_total_pixels.min(ceiling.max_total_pixels),
         )
         .map_err(ImageError::Gif)?;
         let mut ticks = 0;
@@ -86,6 +126,48 @@ impl GifPlayback {
         ImageMobject::from_single_resource(self.frames[0].1.clone())
     }
 
+    /// Number of composited images in one pass.
+    #[must_use]
+    pub fn frame_count(&self) -> usize {
+        self.frames.len()
+    }
+
+    /// One immutable composited texture by encoded index.
+    #[must_use]
+    pub fn frame(&self, index: usize) -> Option<&ImageResource> {
+        self.frames.get(index).map(|(_, image)| image)
+    }
+
+    /// Sample this clip at an elapsed scene time without starting an animation.
+    /// Every delay occupies at least one centisecond, just as in `play_on`.
+    /// After the configured plays end, the final picture remains selected.
+    /// Sampling uses the clip's authored time. Timing overrides passed to a
+    /// scene animation affect that animation's playback.
+    /// The returned descriptor can be cloned into `Stage::set_image_resource`
+    /// without decoding or copying the underlying pixels.
+    ///
+    /// # Errors
+    /// Refuses a zero frame rate or a negative elapsed frame count.
+    pub fn resource_at(&self, time: RationalTime) -> Result<&ImageResource, ClockError> {
+        if time.fps() == 0 {
+            return Err(ClockError::ZeroFps);
+        }
+        let frames = u64::try_from(time.frames()).map_err(|_| ClockError::NegativeFrameAdvance)?;
+        let tick = u128::from(frames) * 100 / u128::from(time.fps());
+        let period = self.period();
+        if tick >= u128::from(period) * u128::from(self.cycles) {
+            return Ok(&self.frames[self.frames.len() - 1].1);
+        }
+        Ok(self.at_cycle_tick(tick % u128::from(period)))
+    }
+
+    fn at_cycle_tick(&self, tick: u128) -> &ImageResource {
+        &self.frames[self
+            .frames
+            .partition_point(|(end, _)| u128::from(*end) <= tick)]
+        .1
+    }
+
     fn period(&self) -> u64 {
         self.frames[self.frames.len() - 1].0
     }
@@ -112,7 +194,7 @@ impl GifPlayback {
         };
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
         let within_cycle = tick as u64 % self.period();
-        &self.frames[self.frames.partition_point(|(end, _)| *end <= within_cycle)].1
+        self.at_cycle_tick(u128::from(within_cycle))
     }
 
     /// Bind this clip to a live image quad on the ordinary animation lifecycle.

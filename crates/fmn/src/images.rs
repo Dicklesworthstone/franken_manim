@@ -4,8 +4,9 @@
 //! [`PreparedImage::mobject`] to a [`crate::Stage`]. PNG, JPEG and GIF use the native
 //! codecs. BMP, WebP and TIFF require an explicitly supplied
 //! [`FfmpegCapability`]; enabling a Cargo feature alone never authorizes a
-//! process here. This loader selects the first frame of animated inputs.
-//! Use [`fmn_library::GifPlayback`] to play a complete GIF on the scene clock.
+//! process here. Still-image methods select the first frame of animated inputs.
+//! [`ImageLoader::load_gif_animation`] prepares a complete [`GifPlayback`] from a
+//! bounded local file. Use [`GifPlayback::resource_at`] for exact random access.
 //!
 //! ```
 //! use fmn::prelude::*;
@@ -31,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use fmn_config::config::DeterminismMode;
-use fmn_library::{ImageError, ImageMobject};
+use fmn_library::{GifPlayback, GifPlaybackLimits, ImageError, ImageMobject};
 use fmn_mobject::{ImageColorSpace, ImageResource, ImageSampler};
 use fmn_output::{Boundary, DecodedImage, FfmpegTool, ImageDecoder, JobLimits};
 use fmn_platform::fs::{FileSystem, FsError, StdFs};
@@ -247,6 +248,61 @@ impl ImageLoader {
             .read_bounded(path, self.max_input_bytes)
             .map_err(ImageLoadError::Read)?;
         self.prepare(&bytes, Some(path.to_path_buf()))
+    }
+
+    /// Read one complete animated GIF through the host filesystem.
+    /// Both the loader's image limits and the supplied clip limits apply.
+    ///
+    /// ```
+    /// # use fmn::prelude::*;
+    /// # use std::path::Path;
+    /// # fn example(path: &Path, stage: &mut Stage<'_>) -> Result<(), Box<dyn std::error::Error>> {
+    /// let loader = ImageLoader::new(ImageLoadOptions::default())?;
+    /// let clip = loader.load_gif_animation(path, GifPlaybackLimits::default())?;
+    /// let image = stage.add(clip.first_image().with_height(2.0))?;
+    /// let halfway_through_a_second = RationalTime::zero(24) + 12;
+    /// let texture = clip.resource_at(halfway_through_a_second)?;
+    /// stage.set_image_resource(image, Some(texture.clone()))?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    /// Refuses bounded-read failures, malformed GIFs and over-budget clips.
+    pub fn load_gif_animation(
+        &self,
+        path: impl AsRef<Path>,
+        limits: GifPlaybackLimits,
+    ) -> Result<GifPlayback, ImageLoadError> {
+        self.load_gif_animation_with_fs(path, limits, &StdFs)
+    }
+
+    /// Read an animated GIF once with the supplied filesystem capability.
+    /// The returned clip owns its immutable frames and needs no later I/O.
+    ///
+    /// # Errors
+    /// The same refusals as [`Self::load_gif_animation`].
+    pub fn load_gif_animation_with_fs(
+        &self,
+        path: impl AsRef<Path>,
+        mut limits: GifPlaybackLimits,
+        fs: &dyn FileSystem,
+    ) -> Result<GifPlayback, ImageLoadError> {
+        limits.max_input_bytes = limits
+            .max_input_bytes
+            .min(self.options.limits.max_input_bytes)
+            .min(GifPlaybackLimits::default().max_input_bytes);
+        limits.max_pixels = limits.max_pixels.min(self.options.limits.max_pixels);
+        // max_input_bytes was capped by this loader's validated usize bound.
+        let input_limit = usize::try_from(limits.max_input_bytes)
+            .map_err(|_| ImageLoadError::Decode(ImageDecodeError::InvalidLimits))?;
+        let bytes = fs
+            .read_bounded(path.as_ref(), input_limit)
+            .map_err(ImageLoadError::Read)?;
+        GifPlayback::from_bytes_with_limits(&bytes, limits).map_err(|error| match error {
+            ImageError::Gif(error) => ImageLoadError::Decode(ImageDecodeError::NativeGif(error)),
+            other => ImageLoadError::Image(other),
+        })
     }
 
     fn prepare(
