@@ -13,7 +13,7 @@ pub(super) struct ContextPaints {
     pub(super) stroke: (Option<Paint>, f64),
 }
 
-/// Index only marker ancestry. The XML element and depth limits bound both
+/// Index paint-definition ancestry. The XML element and depth limits bound both
 /// traversal and retained ancestor references; duplicate IDs follow `ids`.
 pub(super) fn collect_paths<'tree>(
     root: &'tree Element,
@@ -26,7 +26,7 @@ pub(super) fn collect_paths<'tree>(
         out: &mut HashMap<&'tree str, Vec<&'tree Element>>,
     ) {
         path.push(el);
-        if local_name(&el.name) == "marker"
+        if matches!(local_name(&el.name), "marker" | "clipPath")
             && let Some(id) = attr(el, "id")
             && ids.get(id).is_some_and(|target| std::ptr::eq(*target, el))
         {
@@ -40,16 +40,6 @@ pub(super) fn collect_paths<'tree>(
     let mut result = HashMap::new();
     visit(root, ids, &mut Vec::new(), &mut result);
     result
-}
-
-/// A marker property accepts only `none` or one same-document URL. Reuse the
-/// paint URL grammar, including its external-reference refusal.
-pub(super) fn parse_reference(value: &str, line: usize) -> Result<Option<String>, SvgError> {
-    match parse_paint(value, line)? {
-        Some((PaintInput::None, _)) => Ok(None),
-        Some((PaintInput::Url(id), _)) => Ok(Some(id)),
-        _ => Err(malformed(line, "marker reference must be none or url(#id)")),
-    }
 }
 
 fn subject(el: &Element) -> CssSubject<'_> {
@@ -115,7 +105,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             return Ok(style.clone());
         }
         let ancestry = self
-            .marker_paths
+            .reference_paths
             .get(id)
             .ok_or_else(|| malformed(1, "marker definition ancestry is missing"))?;
         let mut style = self.definition_defaults.clone();
@@ -291,7 +281,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         let definition_path = if self.stylesheet.rules.is_empty() {
             Vec::new()
         } else {
-            self.marker_paths
+            self.reference_paths
                 .get(id)
                 .ok_or_else(|| malformed(line, "marker definition ancestry is missing"))?
                 .iter()
@@ -305,7 +295,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         let first_shape = self.shapes.len();
         self.use_stack.push(id.to_owned());
         self.render_depth = depth;
-        let result = self.render_children(target, contents, &style, user_space);
+        let result = self.render_scope_content(target, contents, &style, user_space, None);
         self.render_depth -= 1;
         self.use_stack.pop();
         self.css_path = old_path;
@@ -362,12 +352,12 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 tolerance,
                 subject_fill_rule: shape.style.fill_rule,
                 clip_fill_rule: FillRule::NonZero,
-                limits: self.marker_clip_remaining,
+                limits: self.clip_remaining,
             },
         )
-        .map_err(|source| SvgError::MarkerClip { line, source })?;
+        .map_err(|source| SvgError::Clip { line, source })?;
         let used = result.stats;
-        let remaining = &mut self.marker_clip_remaining;
+        let remaining = &mut self.clip_remaining;
         remaining.max_flattened_segments = remaining
             .max_flattened_segments
             .saturating_sub(used.flattened_segments);

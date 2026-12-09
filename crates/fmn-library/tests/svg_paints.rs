@@ -71,6 +71,119 @@ fn marker_context_paints_are_resolved_before_explicit_constructor_overrides() {
     assert_eq!(arrow.points()[0], [10.0, 0.0, 0.0]);
 }
 
+#[test]
+fn clipped_fills_and_holes_match_authored_native_pixels_through_animation_and_worker_counts() {
+    use fmn_anim::{Animation, Transform};
+    use fmn_core::color::LinearRgba;
+    use fmn_mobject::Stage;
+    use fmn_render::{
+        EngineIdentity, FrameConfig, RetainedFrameRenderer, RetainedFrameRendererConfig, ScreenMap,
+        Tiling, Viewport,
+    };
+
+    // The clip children overlap with opposite windings. Their union is one
+    // rectangle, and must neither erase nor double-paint the overlapping band.
+    let clipped = build(
+        r##"<svg><defs><clipPath id="c">
+          <path d="M1 1H5V5H1Z" fill="none" opacity="0"/>
+          <path d="M3 1V5H7V1Z"/>
+        </clipPath></defs><g clip-path="url(#c)">
+          <rect width="8" height="6" fill="#224488" fill-opacity=".6"/>
+          <path fill="#ff4020" fill-opacity=".5" fill-rule="evenodd"
+                d="M0 0H8V6H0Z M3 2H5V4H3Z"/>
+        </g></svg>"##,
+    );
+    // This oracle has no clipping references or even-odd normalization. Its
+    // coordinates and opposite-winding hole are authored independently.
+    let authored = build(
+        r##"<svg>
+          <path fill="#224488" fill-opacity=".6" d="M1 1H7V5H1Z"/>
+          <path fill="#ff4020" fill-opacity=".5"
+                d="M1 1H7V5H1Z M3 2V4H5V2Z"/>
+        </svg>"##,
+    );
+    assert_eq!(clipped.children().len(), 2);
+    assert!((area(&clipped.children()[0]).abs() - 24.0).abs() < 1e-9);
+    assert!((area(&clipped.children()[1]).abs() - 20.0).abs() < 1e-9);
+    assert!(
+        clipped
+            .children()
+            .iter()
+            .all(|child| child.children().is_empty())
+    );
+
+    let render_animation = |family: &VMobject, threads| {
+        let mut stage = Stage::new();
+        let source = stage.add(family.clone());
+        stage.add_to_scene(source).unwrap();
+        let target = stage.add(family.clone().shifted([0.75, 0.5, 0.0]));
+        let mut animation = Transform::new(source, target);
+        animation.begin(&mut stage).unwrap();
+        let mut renderer = RetainedFrameRenderer::new(RetainedFrameRendererConfig {
+            frame: FrameConfig::new(
+                Viewport {
+                    width: 112,
+                    height: 88,
+                },
+                ScreenMap {
+                    scale: 12.0,
+                    origin: [8.0, 8.0],
+                    y_up: false,
+                },
+                LinearRgba {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.0,
+                },
+            ),
+            tiling: Tiling {
+                macro_tile: 32,
+                fine_tile: 8,
+            },
+            engine: EngineIdentity::certified(),
+            threads,
+        })
+        .unwrap();
+        let mut frames = Vec::new();
+        for alpha in [0.0, 0.5, 1.0] {
+            animation.interpolate(&mut stage, alpha);
+            renderer.render(&stage, 0).unwrap();
+            frames.push(renderer.frame().plane(0).to_vec());
+        }
+        frames
+    };
+    let reference = render_animation(&authored, 1);
+    assert_ne!(
+        reference[0], reference[2],
+        "the native family must actually move"
+    );
+    // The renderer's frozen plane is tight linear-light RGBA16F. These interior
+    // samples independently check the hole, normal alpha compositing and clip
+    // exterior, rather than merely comparing two potentially empty pictures.
+    assert_eq!(reference[0].len(), 112 * 88 * 8);
+    let alpha_bits = |x: usize, y: usize| {
+        let offset = (y * 112 + x) * 8 + 6;
+        u16::from_le_bytes([reference[0][offset], reference[0][offset + 1]])
+    };
+    assert_eq!(alpha_bits(8, 8), 0);
+    assert!(
+        (0x38cc..=0x38ce).contains(&alpha_bits(56, 44)),
+        "hole retains only the .6-alpha blue fill"
+    );
+    assert!(
+        (0x3a65..=0x3a67).contains(&alpha_bits(32, 32)),
+        ".5 over .6 has .8 alpha"
+    );
+    for threads in [1, 4, 16] {
+        assert_eq!(
+            render_animation(&clipped, threads),
+            reference,
+            "clipped native pixels with {threads} workers"
+        );
+    }
+}
+
 fn area(mob: &VMobject) -> f64 {
     mob.path()
         .unwrap()

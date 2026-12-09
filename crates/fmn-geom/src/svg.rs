@@ -36,7 +36,7 @@
 //! | `fill-rule` (nonzero/evenodd), stroke cap/join/miterlimit, dasharray/dashoffset | accepted |
 //! | `display:none`, `visibility`                       | accepted; hidden descendants can restore `visibility:visible` |
 //! | `color`                                            | accepted (feeds `currentColor`) |
-//! | `clip-path` attributes and `clipPath` elements     | **rejected** — [`SvgError::UnsupportedFeature`] `"clip-path"` |
+//! | `clip-path` and `clipPath` | accepted for bounded filled-vector `userSpaceOnUse` clips; transformed child silhouettes union, nested clips intersect; objectBoundingBox and general stroke-surface clipping are named refusals |
 //! | `mask` attributes and elements                     | **rejected** — `"mask"` |
 //! | `linearGradient`/`radialGradient`/`meshgradient`, and `fill`/`stroke` `url(#…)` resolving to one | **rejected** — `"gradient"` |
 //! | `pattern`/`hatch`, and `url(#…)` resolving to one  | **rejected** — `"pattern"` |
@@ -54,8 +54,8 @@
 //! CSS identifiers use unescaped ASCII names. Sheets are collected in document
 //! order before rendering, including sheets in `defs` or after a shape. Unknown
 //! sheet properties are refused; unrelated unknown inline properties retain
-//! their documented ignored behavior, but inline clipping/filter/mask
-//! properties are refused just like their presentation attributes. Text outside
+//! their documented ignored behavior, but inline filter/mask properties are
+//! refused just like their presentation attributes. Text outside
 //! `style` is ignored. Text layout, raster images, scripting, animation, and paint
 //! servers remain outside the subset. The cubic→quadratic tolerance
 //! is measured in the resulting viewport: every element divides it by a
@@ -83,6 +83,8 @@ use fmn_core::types::Vec3;
 
 use crate::{FillRule, GeomError, QuadPath, cubic, repair_projected_path_handles, scalar};
 
+#[path = "svg/clipping.rs"]
+mod clipping;
 #[path = "svg/marker_path.rs"]
 mod marker_path;
 #[path = "svg/markers.rs"]
@@ -206,12 +208,12 @@ pub enum SvgError {
         /// `"filter"`, `"marker"`, or an element name.
         feature: String,
     },
-    /// A `use` or marker reference cycle (`#a` → … → `#a`).
+    /// A `use`, marker or clipping reference cycle (`#a` → … → `#a`).
     Cycle {
         /// The id that closed the cycle.
         id: String,
     },
-    /// A `use`, marker or paint-server reference to an id that does not exist.
+    /// A `use`, marker, clipping or paint-server reference to an unknown id.
     MissingReference {
         /// 1-based line number.
         line: usize,
@@ -224,9 +226,9 @@ pub enum SvgError {
         /// The kernel error.
         source: GeomError,
     },
-    /// Bounded filled-marker viewport clipping was refused by Chisel.
-    MarkerClip {
-        /// 1-based line of the marker definition.
+    /// Bounded SVG filled-set clipping was refused by Chisel.
+    Clip {
+        /// 1-based line of the clipping definition.
         line: usize,
         /// The original work-budget, numeric-domain or topology diagnostic.
         source: crate::BooleanError,
@@ -311,8 +313,8 @@ impl std::fmt::Display for SvgError {
                 write!(f, "line {line}: reference to unknown id `#{id}`")
             }
             Self::Geometry { source } => write!(f, "geometry kernel refused: {source}"),
-            Self::MarkerClip { line, source } => {
-                write!(f, "line {line}: marker viewport clipping refused: {source}")
+            Self::Clip { line, source } => {
+                write!(f, "line {line}: SVG clipping refused: {source}")
             }
         }
     }
@@ -322,7 +324,7 @@ impl std::error::Error for SvgError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Geometry { source } => Some(source),
-            Self::MarkerClip { source, .. } => Some(source),
+            Self::Clip { source, .. } => Some(source),
             _ => None,
         }
     }
@@ -338,15 +340,15 @@ pub struct SvgLimits {
     /// figure, far too small for a decompression-style bomb.
     pub max_bytes: usize,
     /// Maximum original and expanded element nesting depth (root is depth 1),
-    /// including use/marker references. Default 32.
+    /// including use/marker/clipPath references. Default 32.
     pub max_depth: usize,
     /// Maximum path-data commands across the whole document (implicit
     /// repetitions count). Default `1 << 20`.
     pub max_path_commands: usize,
-    /// Maximum derived path points across all shapes, including subdivision
-    /// and `use`/marker instances. Default `1 << 20`.
+    /// Maximum live derived path points, including subdivision, instances and
+    /// temporary clipping geometry. Default `1 << 20`.
     pub max_output_points: usize,
-    /// Maximum combined `use` and marker expansions across the whole document.
+    /// Maximum combined `use`, marker and clipPath expansions in the document.
     /// Default 1024.
     pub max_use_expansions: usize,
     /// Maximum element count. Default `1 << 16`.
@@ -357,9 +359,9 @@ pub struct SvgLimits {
     /// compared bytes and visited declarations, including `use`/marker expansions.
     /// Default `1 << 24`.
     pub max_css_match_work: usize,
-    /// Aggregate filled-marker clipping work across every instance in the
-    /// document. Uses Chisel's ordinary declared boolean limits by default.
-    pub marker_clip_limits: crate::BooleanLimits,
+    /// Aggregate clipping work across every clipPath and marker viewport in
+    /// the document. Uses Chisel's declared boolean limits by default.
+    pub clip_limits: crate::BooleanLimits,
 }
 
 impl Default for SvgLimits {
@@ -373,7 +375,7 @@ impl Default for SvgLimits {
             max_elements: 1 << 16,
             max_css_rules: 4096,
             max_css_match_work: 1 << 24,
-            marker_clip_limits: crate::BooleanLimits::DEFAULT,
+            clip_limits: crate::BooleanLimits::DEFAULT,
         }
     }
 }
@@ -1673,6 +1675,8 @@ struct Style {
     fill: PaintInput,
     fill_opacity: f64,
     fill_rule: FillRule,
+    clip_rule: FillRule,
+    clip_path: Option<String>,
     stroke: PaintInput,
     stroke_width: Length,
     stroke_opacity: f64,
@@ -1705,6 +1709,8 @@ impl Default for Style {
             fill: PaintInput::Color(BLACK, 1.0),
             fill_opacity: 1.0,
             fill_rule: FillRule::NonZero,
+            clip_rule: FillRule::NonZero,
+            clip_path: None,
             stroke: PaintInput::None,
             stroke_width: Length::User(1.0),
             stroke_opacity: 1.0,
@@ -1829,6 +1835,8 @@ const PRESENTATION_PROPERTIES: &[&str] = &[
     "fill",
     "fill-opacity",
     "fill-rule",
+    "clip-rule",
+    "clip-path",
     "stroke",
     "stroke-width",
     "stroke-opacity",
@@ -2235,7 +2243,7 @@ fn css_declarations(
             .position(|&known| known == name)
         else {
             let refused = match name.as_str() {
-                "clip-path" | "mask" | "filter" => Some(name.as_str()),
+                "mask" | "filter" => Some(name.as_str()),
                 _ => None,
             };
             if let Some(feature) = refused {
@@ -2347,7 +2355,8 @@ impl Style {
                 .len()
                 .saturating_mul(std::mem::size_of::<Length>())
                 .saturating_add(paint_bytes(&self.fill))
-                .saturating_add(paint_bytes(&self.stroke)),
+                .saturating_add(paint_bytes(&self.stroke))
+                .saturating_add(self.clip_path.as_ref().map_or(0, String::len)),
             |work, id| work.saturating_add(id.len()),
         )
     }
@@ -2434,6 +2443,7 @@ impl Style {
         let parent_local_opacity = self.local_opacity;
         let parent_display_none = self.display_none;
         let parent_overflow_hidden = self.overflow_hidden;
+        let parent_clip_path = self.clip_path.take();
         // Opacity and display do not inherit. Ancestor display:none is handled
         // by subtree elision; ancestor opacity is folded after local resolution.
         self.local_opacity = 1.0;
@@ -2444,7 +2454,7 @@ impl Style {
         for (name, winner) in PRESENTATION_PROPERTIES.iter().zip(winners) {
             let Some(winner) = winner else { continue };
             let value = winner.value.trim();
-            let inherited = !matches!(*name, "opacity" | "display" | "overflow");
+            let inherited = !matches!(*name, "opacity" | "display" | "overflow" | "clip-path");
             if value.eq_ignore_ascii_case("inherit") {
                 if *name == "opacity" {
                     self.local_opacity = parent_local_opacity;
@@ -2452,6 +2462,9 @@ impl Style {
                     self.display_none = parent_display_none;
                 } else if *name == "overflow" {
                     self.overflow_hidden = parent_overflow_hidden;
+                } else if *name == "clip-path" {
+                    work.charge(parent_clip_path.as_ref().map_or(0, String::len))?;
+                    self.clip_path = parent_clip_path.clone();
                 }
             } else if value.eq_ignore_ascii_case("initial")
                 || (value.eq_ignore_ascii_case("unset") && !inherited)
@@ -2477,6 +2490,8 @@ impl Style {
             "fill" => self.fill = initial.fill,
             "fill-opacity" => self.fill_opacity = initial.fill_opacity,
             "fill-rule" => self.fill_rule = initial.fill_rule,
+            "clip-rule" => self.clip_rule = initial.clip_rule,
+            "clip-path" => self.clip_path = None,
             "stroke" => self.stroke = initial.stroke,
             "stroke-width" => self.stroke_width = initial.stroke_width,
             "stroke-opacity" => self.stroke_opacity = initial.stroke_opacity,
@@ -2529,6 +2544,14 @@ impl Style {
                     }
                 };
             }
+            "clip-rule" => {
+                self.clip_rule = match keyword.as_str() {
+                    "nonzero" => FillRule::NonZero,
+                    "evenodd" => FillRule::EvenOdd,
+                    other => return Err(malformed(line, format!("unknown clip-rule {other:?}"))),
+                };
+            }
+            "clip-path" => self.clip_path = fragment_reference(value, line, "clip-path")?,
             "stroke-width" => {
                 let w = parse_length(value, line, "stroke-width")?;
                 if w.value() < 0.0 {
@@ -2625,7 +2648,7 @@ impl Style {
                     "marker-mid" => 1,
                     _ => 2,
                 };
-                self.markers[index] = markers::parse_reference(value, line)?;
+                self.markers[index] = fragment_reference(value, line, "marker")?;
             }
             "overflow" => {
                 self.overflow_hidden = match keyword.as_str() {
@@ -2637,6 +2660,23 @@ impl Style {
             _ => {}
         }
         Ok(())
+    }
+}
+
+/// All fragment paint references share one URL grammar and external-refusal
+/// boundary, while retaining the property name in value diagnostics.
+fn fragment_reference(
+    value: &str,
+    line: usize,
+    property: &str,
+) -> Result<Option<String>, SvgError> {
+    match parse_paint(value, line)? {
+        Some((PaintInput::None, _)) => Ok(None),
+        Some((PaintInput::Url(id), _)) => Ok(Some(id)),
+        _ => Err(malformed(
+            line,
+            format!("{property} reference must be none or url(#id)"),
+        )),
     }
 }
 
@@ -3563,17 +3603,27 @@ fn parse_viewbox(text: Option<&str>, line: usize) -> Result<Option<[f64; 4]>, Sv
 
 // ------------------------------------------------------------- interpreter
 
+/// All geometry enters through the same parser. Clip silhouettes discard paint
+/// roles; bounds include hidden geometry without evaluating clipping effects.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollectionMode {
+    Paint,
+    Clip,
+    Bounds,
+}
+
 /// The document interpreter: resolves the tree into [`SvgShape`]s under the
 /// declared budgets.
 struct Interpreter<'a, 'tree> {
     limits: &'a SvgLimits,
     tolerance: f64,
     ids: HashMap<String, &'tree Element>,
-    marker_paths: HashMap<&'tree str, Vec<&'tree Element>>,
+    reference_paths: HashMap<&'tree str, Vec<&'tree Element>>,
     marker_styles: HashMap<String, Style>,
     definition_defaults: Style,
     context_paints: Option<markers::ContextPaints>,
-    marker_clip_remaining: crate::BooleanLimits,
+    clip_remaining: crate::BooleanLimits,
+    collection_mode: CollectionMode,
     render_depth: usize,
     commands: usize,
     points: usize,
@@ -3590,16 +3640,17 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
     fn new(limits: &'a SvgLimits, root: &'tree Element, tolerance: f64) -> Self {
         let mut ids = HashMap::new();
         collect_ids(root, &mut ids);
-        let marker_paths = markers::collect_paths(root, &ids);
+        let reference_paths = markers::collect_paths(root, &ids);
         Self {
             limits,
             tolerance,
             ids,
-            marker_paths,
+            reference_paths,
             marker_styles: HashMap::new(),
             definition_defaults: Style::default(),
             context_paints: None,
-            marker_clip_remaining: limits.marker_clip_limits,
+            clip_remaining: limits.clip_limits,
+            collection_mode: CollectionMode::Paint,
             render_depth: 1,
             commands: 0,
             points: 0,
@@ -3644,7 +3695,7 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         self.push_css_subject(root)?;
         style.cascade(root, &self.stylesheet, &self.css_path, &mut self.css_work)?;
         if !style.display_none {
-            self.render_children(root, affine, &style, vp.user_space(view_box))?;
+            self.render_scope_content(root, affine, &style, vp.user_space(view_box), None)?;
         }
         Ok(SvgDocument {
             width,
@@ -3668,6 +3719,32 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         Ok(())
     }
 
+    /// Capture temporary geometry without publishing it into the caller's
+    /// shape stream. Successful captures retain their point reservation until
+    /// the consumer releases them; traversal and work counters never roll back.
+    fn capture_children(
+        &mut self,
+        el: &'tree Element,
+        affine: Affine,
+        style: &Style,
+        vp: Viewport,
+        mode: CollectionMode,
+    ) -> Result<Vec<SvgShape>, SvgError> {
+        let old_shapes = std::mem::take(&mut self.shapes);
+        let old_mode = std::mem::replace(&mut self.collection_mode, mode);
+        let old_points = self.points;
+        let result = self.render_children(el, affine, style, vp);
+        let captured = std::mem::replace(&mut self.shapes, old_shapes);
+        self.collection_mode = old_mode;
+        match result {
+            Ok(()) => Ok(captured),
+            Err(error) => {
+                self.points = old_points;
+                Err(error)
+            }
+        }
+    }
+
     /// The named-refusal checks that apply to every element, wherever it
     /// appears: remote references and the rejected attribute features.
     fn check_refusals(&self, el: &Element) -> Result<(), SvgError> {
@@ -3679,14 +3756,6 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                         return Err(SvgError::ExternalRef {
                             line: el.line,
                             reference: value.clone(),
-                        });
-                    }
-                }
-                "clip-path" => {
-                    if value.trim() != "none" {
-                        return Err(SvgError::UnsupportedFeature {
-                            line: el.line,
-                            feature: "clip-path".to_owned(),
                         });
                     }
                 }
@@ -3761,7 +3830,9 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         let line = el.line;
         let name = local_name(el.name.as_str());
         self.check_refusals(el)?;
-        if matches!(name, "style" | "marker") || (name == "symbol" && use_host.is_none()) {
+        if matches!(name, "style" | "marker" | "clipPath")
+            || (name == "symbol" && use_host.is_none())
+        {
             // Definitions do not draw in the ordinary document traversal.
             return Ok(());
         }
@@ -3776,13 +3847,92 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         if style.display_none {
             return Ok(());
         }
+        if self.collection_mode != CollectionMode::Paint {
+            // Markers and paint roles are not part of a clipping silhouette or
+            // an object's geometry bounds. Keep the cascaded clip-rule intact.
+            style.markers = [None, None, None];
+        }
         // The element's own transform composes after its parent's.
         let element_transform = match attr(el, "transform") {
             Some(t) => parse_transform(t, line)?,
             None => Affine::IDENTITY,
         };
-        let affine = affine.then(element_transform);
+        let mut affine = affine.then(element_transform);
+        let mut vp = vp;
+        if matches!(name, "svg" | "symbol") {
+            let view_box = parse_viewbox(attr(el, "viewBox"), line)?;
+            let size = Viewport {
+                width: viewport_dimension(el, use_host, "width", vp.width)?,
+                height: viewport_dimension(el, use_host, "height", vp.height)?,
+            };
+            if size.width == 0.0 || size.height == 0.0 {
+                return Ok(());
+            }
+            let x = opt_length(el, "x", vp, Viewport::x, line)?.unwrap_or(0.0);
+            let y = opt_length(el, "y", vp, Viewport::y, line)?.unwrap_or(0.0);
+            let mut map = viewbox_affine(view_box, size, attr(el, "preserveAspectRatio"), line)?;
+            vp = size.user_space(view_box);
+            if name == "symbol" {
+                if let Some(rx) = symbol_anchor(el, "refX", vp.width)? {
+                    map.e = -map.a * rx;
+                }
+                if let Some(ry) = symbol_anchor(el, "refY", vp.height)? {
+                    map.f = -map.d * ry;
+                }
+            }
+            affine = affine.then(Affine::translate(x, y).then(map));
+        } else if name == "use" {
+            // SVG2 includes use's x/y in its own user coordinate system,
+            // including the coordinate system of an attached clipping path.
+            let x = opt_length(el, "x", vp, Viewport::x, line)?.unwrap_or(0.0);
+            let y = opt_length(el, "y", vp, Viewport::y, line)?.unwrap_or(0.0);
+            affine = affine.then(Affine::translate(x, y));
+        }
+        self.render_scope_content(el, affine, &style, vp, use_host)
+    }
+
+    fn render_scope_content(
+        &mut self,
+        el: &'tree Element,
+        affine: Affine,
+        style: &Style,
+        vp: Viewport,
+        use_host: Option<&Element>,
+    ) -> Result<(), SvgError> {
+        let first_shape = self.shapes.len();
+        let clip = style
+            .clip_path
+            .as_deref()
+            .filter(|_| self.collection_mode != CollectionMode::Bounds);
+        let tolerance = self.tolerance;
+        if clip.is_some() {
+            self.tolerance *= 0.5;
+            if self.tolerance == 0.0 {
+                self.tolerance = tolerance;
+                return Err(geom(GeomError::ToleranceUnreachable { needed: usize::MAX }));
+            }
+        }
+        let result = self.render_content(el, affine, style, vp, use_host);
+        self.tolerance = tolerance;
+        result?;
+        if let Some(id) = clip {
+            self.apply_clip(id, first_shape, affine, style, vp, el.line)?;
+        }
+        Ok(())
+    }
+
+    fn render_content(
+        &mut self,
+        el: &'tree Element,
+        affine: Affine,
+        style: &Style,
+        vp: Viewport,
+        _use_host: Option<&Element>,
+    ) -> Result<(), SvgError> {
+        let line = el.line;
+        let name = local_name(&el.name);
         if style.visibility_hidden
+            && self.collection_mode != CollectionMode::Bounds
             && matches!(
                 name,
                 "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
@@ -3791,39 +3941,14 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             // Hidden shapes have no geometry to allocate or refine. Their
             // children still participate because visibility is inherited and
             // may be overridden, unlike display:none's subtree suppression.
-            return self.render_children(el, affine, &style, vp);
+            return self.render_children(el, affine, style, vp);
         }
         match name {
-            "g" | "a" => {
-                self.render_children(el, affine, &style, vp)?;
+            "g" | "a" | "svg" | "symbol" | "marker" => {
+                self.render_children(el, affine, style, vp)?;
             }
             "defs" | "title" | "desc" | "metadata" => {}
-            "svg" | "symbol" => {
-                let view_box = parse_viewbox(attr(el, "viewBox"), line)?;
-                let size = Viewport {
-                    width: viewport_dimension(el, use_host, "width", vp.width)?,
-                    height: viewport_dimension(el, use_host, "height", vp.height)?,
-                };
-                if size.width > 0.0 && size.height > 0.0 {
-                    let x = opt_length(el, "x", vp, Viewport::x, line)?.unwrap_or(0.0);
-                    let y = opt_length(el, "y", vp, Viewport::y, line)?.unwrap_or(0.0);
-                    let mut map =
-                        viewbox_affine(view_box, size, attr(el, "preserveAspectRatio"), line)?;
-                    let user_space = size.user_space(view_box);
-                    if name == "symbol" {
-                        // Only explicitly anchored axes discard their viewBox alignment offset.
-                        if let Some(rx) = symbol_anchor(el, "refX", user_space.width)? {
-                            map.e = -map.a * rx;
-                        }
-                        if let Some(ry) = symbol_anchor(el, "refY", user_space.height)? {
-                            map.f = -map.d * ry;
-                        }
-                    }
-                    let placed = affine.then(Affine::translate(x, y).then(map));
-                    self.render_children(el, placed, &style, user_space)?;
-                }
-            }
-            "use" => self.render_use(el, affine, &style, vp)?,
+            "use" => self.render_use(el, affine, style, vp)?,
             "path" => {
                 let d = attr(el, "d").ok_or_else(|| malformed(line, "path element without `d`"))?;
                 let marked = style.markers.iter().any(Option::is_some);
@@ -3853,9 +3978,9 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                     },
                     other => other,
                 })?;
-                self.emit(path, SvgShapeKind::Path, affine, &style, vp, line)?;
-                self.render_markers(&sites, affine, &style, vp, line)?;
-                self.render_children(el, affine, &style, vp)?;
+                self.emit(path, SvgShapeKind::Path, affine, style, vp, line)?;
+                self.render_markers(&sites, affine, style, vp, line)?;
+                self.render_children(el, affine, style, vp)?;
             }
             "rect" => {
                 let x = opt_length(el, "x", vp, Viewport::x, line)?.unwrap_or(0.0);
@@ -3887,16 +4012,16 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                         rect_path(x, y, w, h, rx, ry)?,
                         kind,
                         affine,
-                        &style,
+                        style,
                         vp,
                         line,
                     )?;
                     if style.markers.iter().any(Option::is_some) {
                         let sites = marker_path::marker_sites_for_rect(x, y, w, h, rx, ry);
-                        self.render_markers(&sites, affine, &style, vp, line)?;
+                        self.render_markers(&sites, affine, style, vp, line)?;
                     }
                 }
-                self.render_children(el, affine, &style, vp)?;
+                self.render_children(el, affine, style, vp)?;
             }
             "circle" => {
                 let cx = opt_length(el, "cx", vp, Viewport::x, line)?.unwrap_or(0.0);
@@ -3907,14 +4032,14 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                     }
                     if r > 0.0 {
                         let path = ellipse_path(cx, cy, r, r)?;
-                        self.emit(path, SvgShapeKind::Circle, affine, &style, vp, line)?;
+                        self.emit(path, SvgShapeKind::Circle, affine, style, vp, line)?;
                         if style.markers.iter().any(Option::is_some) {
                             let sites = marker_path::marker_sites_for_ellipse(cx, cy, r, r);
-                            self.render_markers(&sites, affine, &style, vp, line)?;
+                            self.render_markers(&sites, affine, style, vp, line)?;
                         }
                     }
                 }
-                self.render_children(el, affine, &style, vp)?;
+                self.render_children(el, affine, style, vp)?;
             }
             "ellipse" => {
                 let cx = opt_length(el, "cx", vp, Viewport::x, line)?.unwrap_or(0.0);
@@ -3928,13 +4053,13 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 }
                 if rx > 0.0 && ry > 0.0 {
                     let path = ellipse_path(cx, cy, rx, ry)?;
-                    self.emit(path, SvgShapeKind::Ellipse, affine, &style, vp, line)?;
+                    self.emit(path, SvgShapeKind::Ellipse, affine, style, vp, line)?;
                     if style.markers.iter().any(Option::is_some) {
                         let sites = marker_path::marker_sites_for_ellipse(cx, cy, rx, ry);
-                        self.render_markers(&sites, affine, &style, vp, line)?;
+                        self.render_markers(&sites, affine, style, vp, line)?;
                     }
                 }
-                self.render_children(el, affine, &style, vp)?;
+                self.render_children(el, affine, style, vp)?;
             }
             "line" => {
                 let x1 = opt_length(el, "x1", vp, Viewport::x, line)?.unwrap_or(0.0);
@@ -3944,12 +4069,12 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 let mut path = QuadPath::new();
                 path.start_new_path([x1, y1, 0.0]);
                 path.add_line_to([x2, y2, 0.0], false).map_err(geom)?;
-                self.emit(path, SvgShapeKind::Line, affine, &style, vp, line)?;
+                self.emit(path, SvgShapeKind::Line, affine, style, vp, line)?;
                 if style.markers.iter().any(Option::is_some) {
                     let sites = marker_sites_for_polyline(&[[x1, y1], [x2, y2]], false);
-                    self.render_markers(&sites, affine, &style, vp, line)?;
+                    self.render_markers(&sites, affine, style, vp, line)?;
                 }
-                self.render_children(el, affine, &style, vp)?;
+                self.render_children(el, affine, style, vp)?;
             }
             "polyline" | "polygon" => {
                 let raw = attr(el, "points")
@@ -3972,16 +4097,15 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                     } else {
                         SvgShapeKind::Polyline
                     };
-                    self.emit(path, kind, affine, &style, vp, line)?;
+                    self.emit(path, kind, affine, style, vp, line)?;
                     if style.markers.iter().any(Option::is_some) {
                         let (vertices, _) = numbers.as_chunks::<2>();
                         let sites = marker_sites_for_polyline(vertices, name == "polygon");
-                        self.render_markers(&sites, affine, &style, vp, line)?;
+                        self.render_markers(&sites, affine, style, vp, line)?;
                     }
                 }
-                self.render_children(el, affine, &style, vp)?;
+                self.render_children(el, affine, style, vp)?;
             }
-            "clipPath" => return Err(unsupported(line, "clip-path")),
             "mask" => return Err(unsupported(line, "mask")),
             "linearGradient" | "radialGradient" | "meshgradient" => {
                 return Err(unsupported(line, "gradient"));
@@ -4023,15 +4147,12 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
                 id: id.to_owned(),
             })?;
         self.admit_reference()?;
-        let x = opt_length(el, "x", vp, Viewport::x, line)?.unwrap_or(0.0);
-        let y = opt_length(el, "y", vp, Viewport::y, line)?.unwrap_or(0.0);
-        let placed = affine.then(Affine::translate(x, y));
         self.use_stack.push(id.to_owned());
         // The instance inherits the host style, but selector ancestry starts
         // at the root of this use-element shadow tree.
         let old_scope = self.css_scope;
         self.css_scope = self.css_path.len();
-        let result = self.render_element(target, placed, style, vp, Some(el));
+        let result = self.render_element(target, affine, style, vp, Some(el));
         self.css_scope = old_scope;
         self.use_stack.pop();
         result
@@ -4047,7 +4168,9 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         vp: Viewport,
         line: usize,
     ) -> Result<(), SvgError> {
-        if !path.has_points() || style.visibility_hidden {
+        if !path.has_points()
+            || (style.visibility_hidden && self.collection_mode != CollectionMode::Bounds)
+        {
             return Ok(());
         }
         self.points = self
@@ -4101,6 +4224,27 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
         }
         let mut path = path;
         path.set_points(points).map_err(geom)?;
+        if self.collection_mode != CollectionMode::Paint {
+            self.shapes.push(SvgShape {
+                path,
+                kind,
+                style: SvgStyle {
+                    fill: Some(Paint::Color(BLACK)),
+                    fill_opacity: 1.0,
+                    fill_rule: style.clip_rule,
+                    stroke: None,
+                    stroke_width: 0.0,
+                    stroke_opacity: 0.0,
+                    line_cap: LineCap::Butt,
+                    line_join: LineJoin::Miter,
+                    miter_limit: 4.0,
+                    stroke_dasharray: Vec::new(),
+                    stroke_dashoffset: 0.0,
+                    opacity: 1.0,
+                },
+            });
+            return Ok(());
+        }
         // Documented flattening: stroke geometry lengths scale by sqrt|det|.
         let scale = affine.stroke_scale(line)?;
         let fill = self.resolve_paint(&style.fill, style.color, line)?;
@@ -4886,6 +5030,7 @@ mod tests {
             "<svg><use xlink:href=\"file:///etc/passwd\"/></svg>",
             "<svg><a href=\"https://example.com\"><rect width=\"1\" height=\"1\"/></a></svg>",
             "<svg><rect width=\"1\" height=\"1\" fill=\"url(http://evil.example/g.svg#g)\"/></svg>",
+            "<svg><rect width=\"1\" height=\"1\" clip-path=\"url(http://evil.example/c.svg#c)\"/></svg>",
         ] {
             assert!(
                 matches!(parse(doc), Err(SvgError::ExternalRef { .. })),
@@ -4897,10 +5042,6 @@ mod tests {
     #[test]
     fn reject_matrix_names_the_four_headline_features() {
         let cases = [
-            (
-                "<svg><rect width=\"1\" height=\"1\" clip-path=\"url(#c)\"/></svg>",
-                "clip-path",
-            ),
             (
                 "<svg><rect width=\"1\" height=\"1\" mask=\"url(#m)\"/></svg>",
                 "mask",
@@ -5105,6 +5246,9 @@ mod tests {
             "marker-start=\"url(#m)\"",
             "marker-end=\"url(#m)\"",
             "fill=\"context-stroke\"",
+            "<clipPath id=\"c\">",
+            "clip-path=\"url(#c)\"",
+            "clip-rule=\"evenodd\"",
         ];
         const SEEDS: &[&[u8]] = &[
             b"<svg width=\"10\" height=\"10\"><rect width=\"5\" height=\"5\"/></svg>",
@@ -5119,6 +5263,9 @@ mod tests {
             b"<svg><defs><marker id=\"m\" markerUnits=\"userSpaceOnUse\">\
               <path fill=\"context-stroke\" d=\"M-1 0L4 0L0 1Z\"/></marker></defs>\
               <path stroke=\"red\" marker-end=\"url(#m)\" d=\"M0 0L10 0\"/></svg>",
+            b"<svg><defs><clipPath id=\"c\"><rect width=\"3\" height=\"3\"/>\
+              </clipPath></defs><g clip-path=\"url(#c)\"><path fill-rule=\"evenodd\"\
+              d=\"M-1 -1H5V5H-1Z M1 1H2V2H1Z\"/></g></svg>",
         ];
         let limits = SvgLimits {
             max_bytes: 1 << 16,
@@ -5129,7 +5276,7 @@ mod tests {
             max_elements: 1 << 10,
             max_css_rules: 128,
             max_css_match_work: 1 << 16,
-            marker_clip_limits: crate::BooleanLimits {
+            clip_limits: crate::BooleanLimits {
                 max_flattened_segments: 1 << 10,
                 max_pair_tests: 1 << 16,
                 max_intersections: 1 << 10,

@@ -83,7 +83,8 @@ stylesheet processing instructions are refused. The supported media value is
 unconditional `all` (or an omitted/empty attribute); the supported type is
 `text/css`. At-rules, sibling combinators, attribute selectors,
 pseudo selectors, CSS escapes, variables and unsupported sheet properties have
-named errors. Clipping, masks, filters and paint servers retain their
+named errors. `clip-path` and `clip-rule` use the same cascade for the filled-vector
+clipping subset described below. Masks, filters and paint servers retain their
 named refusals when expressed through CSS as well. Unrelated unknown properties
 in legacy inline `style` attributes keep their earlier documented ignored
 behavior; embedded rules use the stricter property admission.
@@ -122,6 +123,74 @@ alphas; use `fade` for relative fading that leaves originally unpainted channels
 unpainted. As with other native
 mobjects, explicit low-level record edits can alter the underlying geometry and
 paint data; role metadata is not a restriction on writable record views.
+
+## Clipping filled vector artwork
+
+Same-document `clipPath` references can crop filled paths and basic shapes,
+including complete groups and `use` instances. Imported clipping becomes ordinary
+editable native fill geometry, so subsequent transforms, copies, styling and
+animations do not need an SVG renderer or a retained clipping object:
+
+```python
+source = '''<svg width="12" height="8">
+  <defs>
+    <clipPath id="window">
+      <rect x="1" y="1" width="10" height="6"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#window)">
+    <path fill="#4263eb" d="M0 0H12V8H0Z"/>
+    <path fill="#ff4020" fill-rule="evenodd"
+          d="M0 0H12V8H0Z M4 2H8V6H4Z"/>
+  </g>
+</svg>'''
+figure = SVGMobject(svg_string=source, width=8, stroke_width=None)
+```
+
+The default `clipPathUnits="userSpaceOnUse"` places the clipping geometry in the
+referencing element's coordinate system. The clip definition's `transform` and
+its children's transforms apply there, followed by the complete host transform.
+A clipped `use` includes its `x` and `y` placement. The admitted units in this
+version are `userSpaceOnUse`; `objectBoundingBox` has the named refusal
+`clipPath objectBoundingBox units`.
+
+Children of a clipping definition contribute their filled silhouettes. Their
+sets are unioned individually, so overlapping children cannot cancel each other
+through opposite windings or acquire extra opacity. `fill`, `stroke`, stroke
+width, markers and opacity do not change that silhouette. `clip-rule` determines
+holes within each child and inherits from the definition's original DOM ancestry;
+it is independent of the child's `fill-rule` and the referencing host's paint.
+The clip definition can contain the admitted basic shapes and paths, or a `use`
+that directly references one such shape. Groups, text and indirect `use` chains
+inside a clip definition have named refusals.
+
+Embedded CSS and inline styles can set `clip-path` and `clip-rule`, including
+`inherit`, `initial`, `unset` and `!important`. `clip-path` is not an inherited
+property: an enclosing group clips its completed descendants as a scope. A clip
+on an individual definition child intersects that child's silhouette before the
+children are unioned; a clip on the `clipPath` intersects the completed union.
+Nested host clips then intersect those results. Definition ancestors supply
+ordinary inherited properties and selector ancestry, but their own clipping does
+not apply to the referenced definition.
+
+Hidden clip children do not contribute: `display:none` excludes a child's
+subtree, while a child can restore inherited `visibility:hidden` with
+`visibility:visible`. A referenced `clipPath` remains usable when its own display
+or a definition ancestor's display is `none`. An empty clipping region removes
+all of the host scope's geometry. These filled-set and inheritance rules follow
+[SVG clipping](https://www.w3.org/TR/SVG11/masking.html#ClippingPaths) and
+[CSS Masking's SVG clipping paths](https://www.w3.org/TR/css-masking-1/#svg-clipping-paths).
+
+This feature currently clips filled vectors. A nonempty clip applied to any
+declared stroke has the named refusal `clip-path stroke surfaces`, including
+strokes with zero width or opacity and strokes wholly inside the region. Clipping
+a stroke correctly requires its painted surface, caps and joins; preserving a
+clipped centerline would change the imported geometry when it is restyled. The
+exact empty-region case removes strokes too. General clipping does not enable
+masks, filters, gradient paints or external resources. Missing or wrong-kind clip
+targets, reference cycles and external URLs produce checked import errors; this
+is the importer's strict admission policy, rather than a browser's recovery from
+invalid references.
 
 ## Arrowheads and other markers
 
@@ -199,16 +268,19 @@ Stroked geometry that requires clipping still has the named refusal
 caps and joins. This also applies to initially transparent strokes, whose
 authored roles remain editable. Use `overflow="visible"` when the decoration is
 intended to extend outside its viewport. Marker viewport clipping does not add
-general `clipPath`, masking, filters or gradient paint servers.
+masking, filters or gradient paint servers. General filled-vector `clipPath`
+support is described above and has its own explicit stroke-surface limit.
 
-Native callers can lower `SvgLimits.marker_clip_limits`, a `BooleanLimits` budget
-shared by every clipped marker in the complete document. Flattened segments,
+Native callers can lower `SvgLimits.clip_limits`, a `BooleanLimits` budget
+shared by every general clip and clipped marker in the complete document. Flattened segments,
 intersection candidates, intersection events, face classification and output
-segments all debit that aggregate budget; a repeated marker does not receive a
-fresh allowance. Typed `SvgError::MarkerClip` errors retain the underlying
-boolean failure. The final clipped topology also consumes the document's point
-budget, even when clipping adds vertices. The nesting limit bounds the actual
-expanded group/use/marker traversal as well as the authored XML tree.
+segments all debit that aggregate budget; a repeated definition does not receive
+a fresh allowance. Typed `SvgError::Clip` errors retain the underlying boolean
+failure. Captured clip operands, temporary boolean results and final clipped
+topology also consume the document's point budget, even when clipping adds
+vertices. Clip references share the existing expansion, command and CSS-work
+budgets. The nesting limit bounds the actual expanded group/use/marker/clipPath
+traversal as well as the authored XML tree.
 
 ## Ownership and input boundaries
 

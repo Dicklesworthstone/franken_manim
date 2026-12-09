@@ -367,7 +367,7 @@ fn custom_budgets_bite() {
         max_elements: 16,
         max_css_rules: 16,
         max_css_match_work: 1 << 12,
-        marker_clip_limits: BooleanLimits::DEFAULT,
+        clip_limits: BooleanLimits::DEFAULT,
     };
     assert!(matches!(
         SvgDocument::parse_with_limits(b"<svg><g><g><g><g><g/></g></g></g></g></svg>", &limits),
@@ -1093,7 +1093,6 @@ fn css_unsupported_constructs_refuse_by_name_instead_of_mispainting() {
             "<style>rect { transform:translate(2px) }</style>",
             "CSS property `transform`",
         ),
-        ("<style>rect { clip-path:url(#clip) }</style>", "clip-path"),
         (
             "<rect width='1' height='1' style='mask:url(#mask)'/>",
             "mask",
@@ -1620,7 +1619,7 @@ fn marker_clipping_spends_one_boolean_budget_across_all_instances() {
     let definition = "<marker id='m' markerUnits='userSpaceOnUse'>\
                       <path d='M-1 0L4 0L0 1Z'/></marker>";
     let limits = SvgLimits {
-        marker_clip_limits: BooleanLimits {
+        clip_limits: BooleanLimits {
             max_output_segments: 4,
             ..BooleanLimits::DEFAULT
         },
@@ -1640,7 +1639,7 @@ fn marker_clipping_spends_one_boolean_budget_across_all_instances() {
     );
     assert!(matches!(
         SvgDocument::parse_with_limits(twice.as_bytes(), &limits),
-        Err(SvgError::MarkerClip {
+        Err(SvgError::Clip {
             source: BooleanError::ResourceLimit {
                 phase: BooleanPhase::Output,
                 ..
@@ -2211,4 +2210,456 @@ fn defaults_do_not_bypass_document_admission_limits_or_named_feature_refusals() 
         ),
         Err(SvgError::UnsupportedFeature { .. })
     ));
+}
+
+fn clip_fixture(definitions: &str, content: &str) -> String {
+    format!("<svg><defs>{definitions}</defs>{content}</svg>")
+}
+
+#[test]
+fn clip_children_union_their_individual_silhouettes_without_paint_or_opacity() {
+    // Opposite windings overlap over eight square units. A concatenation of
+    // their contours would cancel that overlap; their geometric union is 24.
+    let source = clip_fixture(
+        "<clipPath id='c' opacity='0'>\
+         <path fill='none' stroke='blue' stroke-width='80' opacity='0' d='M0 0H4V4H0Z'/>\
+         <path fill='red' d='M2 0V4H6V0Z'/></clipPath>",
+        "<rect x='-1' y='-1' width='8' height='6' fill='red' fill-opacity='.6' \
+         opacity='.5' clip-path='url(#c)'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 1);
+    let shape = &document.shapes[0];
+    assert!((shape.path.area_vector()[2].abs() - 24.0).abs() < 1e-9);
+    assert_eq!(shape.kind, SvgShapeKind::Path);
+    assert_eq!(shape.style.fill_rule, FillRule::NonZero);
+    assert_eq!(shape.style.fill_opacity, 0.6);
+    assert_eq!(shape.style.opacity, 0.5);
+    assert!(
+        shape
+            .path
+            .points()
+            .iter()
+            .all(|point| { (0.0..=6.0).contains(&point[0]) && (0.0..=4.0).contains(&point[1]) })
+    );
+}
+
+#[test]
+fn clip_rule_uses_definition_css_ancestry_and_is_independent_of_fill_rule() {
+    let compound = "M0 0H10V10H0Z M3 3H7V7H3Z";
+    for (clip_rule, fill_rule, expected) in
+        [("evenodd", "nonzero", 84.0), ("nonzero", "evenodd", 100.0)]
+    {
+        let source = format!(
+            "<svg><defs clip-rule='{clip_rule}'><clipPath id='c'>\
+             <path fill-rule='{fill_rule}' d='{compound}'/></clipPath></defs>\
+             <rect width='10' height='10' clip-rule='{fill_rule}' clip-path='url(#c)'/></svg>"
+        );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        assert_eq!(document.shapes.len(), 1);
+        assert!((document.shapes[0].path.area_vector()[2].abs() - expected).abs() < 1e-9);
+    }
+    let source = format!(
+        "<svg><defs display='none' clip-rule='nonzero' clip-path='url(#absent)'>\
+         <clipPath id='c' display='none'><path class='hole' clip-rule='nonzero' \
+         style='clip-rule:nonzero' fill-rule='nonzero' d='{compound}'/></clipPath></defs>\
+         <style>defs clipPath > .hole {{clip-rule:evenodd!important}}\
+         .host .hole {{clip-rule:nonzero!important}}</style>\
+         <g class='host' clip-rule='nonzero'><rect width='10' height='10' \
+         clip-path='url(#c)'/></g></svg>"
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 1);
+    assert_eq!(document.shapes[0].path.subpaths().len(), 2);
+    assert!((document.shapes[0].path.area_vector()[2].abs() - 84.0).abs() < 1e-9);
+}
+
+#[test]
+fn clip_visibility_controls_children_but_definition_display_does_not_disable_references() {
+    let source = clip_fixture(
+        "<clipPath id='c' display='none' visibility='hidden'>\
+         <rect width='4' height='4' visibility='visible'/>\
+         <rect x='10' width='10' height='4'/>\
+         <rect x='20' width='10' height='4' display='none' visibility='visible'/>\
+         <rect x='40' width='10' height='4' fill='none' opacity='0' visibility='visible'/>\
+         </clipPath>",
+        "<rect width='60' height='4' clip-path='url(#c)'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 1);
+    assert_eq!(document.shapes[0].path.subpaths().len(), 2);
+    assert!((document.shapes[0].path.area_vector()[2].abs() - 56.0).abs() < 1e-9);
+}
+
+#[test]
+fn clip_path_obeys_the_cascade_without_implicitly_inheriting() {
+    let definitions = "<clipPath id='left'><rect width='2' height='4'/></clipPath>\
+                       <clipPath id='right'><rect x='2' width='2' height='4'/></clipPath>";
+    for (inline, expected_area) in [("clip-path:none", 8.0), ("clip-path:none!important", 16.0)] {
+        let source = clip_fixture(
+            definitions,
+            &format!(
+                "<style>.cut {{clip-path:url(#right)!important}}</style>\
+                 <rect class='cut' width='4' height='4' clip-path='url(#left)' style='{inline}'/>"
+            ),
+        );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        assert!((document.shapes[0].path.area_vector()[2].abs() - expected_area).abs() < 1e-9);
+        if expected_area == 8.0 {
+            assert!(
+                document.shapes[0]
+                    .path
+                    .points()
+                    .iter()
+                    .all(|point| point[0] >= 2.0)
+            );
+        }
+    }
+    for child_style in [
+        "",
+        "clip-path:unset",
+        "clip-path:initial",
+        "clip-path:inherit",
+    ] {
+        let source = clip_fixture(
+            definitions,
+            &format!(
+                "<g clip-path='url(#right)'><rect x='-2' width='4' height='4' \
+                 transform='translate(2)' style='{child_style}'/></g>"
+            ),
+        );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        if child_style == "clip-path:inherit" {
+            assert!(document.shapes.is_empty());
+        } else {
+            assert_eq!(document.shapes.len(), 1);
+            assert!((document.shapes[0].path.area_vector()[2].abs() - 8.0).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn clipping_a_use_applies_its_xy_and_complete_host_affine_to_the_clip() {
+    let source = clip_fixture(
+        "<rect id='source' width='8' height='6'/>\
+         <clipPath id='c' transform='translate(2 1)'>\
+         <rect x='1' y='2' width='3' height='2'/></clipPath>",
+        "<use href='#source' x='10' y='20' transform='matrix(2 0 1 3 5 7)' clip-path='url(#c)'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 1);
+    let shape = &document.shapes[0];
+    assert!((shape.path.area_vector()[2].abs() - 36.0).abs() < 1e-8);
+    for expected in [[54.0, 76.0], [60.0, 76.0], [62.0, 82.0], [56.0, 82.0]] {
+        assert!(
+            shape.path.points().iter().step_by(2).any(|point| {
+                (point[0] - expected[0]).abs() < 1e-9 && (point[1] - expected[1]).abs() < 1e-9
+            }),
+            "missing transformed clip corner {expected:?}"
+        );
+    }
+}
+
+#[test]
+fn nested_clipping_intersects_each_child_before_union_and_each_host_scope_afterward() {
+    let source = clip_fixture(
+        "<clipPath id='left'><rect width='2' height='6'/></clipPath>\
+         <clipPath id='top'><rect width='6' height='3'/></clipPath>\
+         <clipPath id='bottom'><rect y='1' width='6' height='5'/></clipPath>\
+         <clipPath id='empty'/>\
+         <g clip-path='url(#empty)'><clipPath id='union' clip-path='url(#top)'>\
+         <rect width='6' height='6' clip-path='url(#left)'/>\
+         <rect x='4' width='2' height='6'/></clipPath></g>",
+        "<g clip-path='url(#bottom)'><rect width='6' height='6' clip-path='url(#union)'/></g>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 1);
+    let shape = &document.shapes[0];
+    assert_eq!(shape.path.subpaths().len(), 2);
+    assert!((shape.path.area_vector()[2].abs() - 8.0).abs() < 1e-9);
+    assert!(
+        shape.path.points().iter().all(|point| {
+            (1.0..=3.0).contains(&point[1]) && (point[0] <= 2.0 || point[0] >= 4.0)
+        })
+    );
+}
+
+#[test]
+fn empty_clip_regions_remove_all_paint_including_declared_strokes() {
+    for child in [
+        "",
+        "<rect width='10' height='10' display='none'/>",
+        "<line x2='10' stroke='red' stroke-width='100'/>",
+    ] {
+        let source = clip_fixture(
+            &format!("<clipPath id='c'>{child}</clipPath>"),
+            "<rect width='10' height='10' fill='blue' stroke='red' clip-path='url(#c)'/>",
+        );
+        assert!(
+            SvgDocument::parse(source.as_bytes())
+                .unwrap()
+                .shapes
+                .is_empty()
+        );
+    }
+}
+
+#[test]
+fn clip_direct_use_admits_shapes_and_preserves_the_strict_content_model() {
+    let source = clip_fixture(
+        "<rect id='base' x='1' y='1' width='2' height='3'/>\
+         <clipPath id='c'><use href='#base' x='3' y='2' transform='translate(1 1)'/></clipPath>",
+        "<rect width='10' height='10' clip-path='url(#c)'/>",
+    );
+    let document = SvgDocument::parse(source.as_bytes()).unwrap();
+    assert_eq!(document.shapes.len(), 1);
+    let path = &document.shapes[0].path;
+    assert!((path.area_vector()[2].abs() - 6.0).abs() < 1e-9);
+    assert!(
+        path.points()
+            .iter()
+            .all(|point| { (5.0..=7.0).contains(&point[0]) && (4.0..=7.0).contains(&point[1]) })
+    );
+    for (definition, expected) in [
+        (
+            "<clipPath id='c'><g><rect width='2' height='2'/></g></clipPath>",
+            "clipPath child g",
+        ),
+        (
+            "<rect id='base' width='2' height='2'/><use id='alias' href='#base'/><clipPath id='c'><use href='#alias'/></clipPath>",
+            "clipPath indirect use",
+        ),
+        (
+            "<g id='group'><rect width='2' height='2'/></g><clipPath id='c'><use href='#group'/></clipPath>",
+            "clipPath indirect use",
+        ),
+        (
+            "<clipPath id='c' clipPathUnits='objectBoundingBox'><rect width='1' height='1'/></clipPath>",
+            "clipPath objectBoundingBox units",
+        ),
+    ] {
+        let source = clip_fixture(
+            definition,
+            "<rect width='10' height='10' clip-path='url(#c)'/>",
+        );
+        assert!(
+            matches!(SvgDocument::parse(source.as_bytes()),
+            Err(SvgError::UnsupportedFeature { feature, .. }) if feature == expected),
+            "{expected}"
+        );
+    }
+}
+
+#[test]
+fn clip_reference_errors_remain_typed_and_cycles_cross_nested_definitions() {
+    assert!(matches!(
+        SvgDocument::parse(b"<svg><rect width='1' height='1' clip-path='url(#missing)'/></svg>"),
+        Err(SvgError::MissingReference { .. })
+    ));
+    for reference in [
+        "url(https://example.invalid/clip.svg#c)",
+        "url(file:///clip.svg#c)",
+        "url(data:image/svg+xml,x)",
+    ] {
+        let source = format!("<svg><rect width='1' height='1' clip-path='{reference}'/></svg>");
+        assert!(matches!(
+            SvgDocument::parse(source.as_bytes()),
+            Err(SvgError::ExternalRef { .. })
+        ));
+    }
+    for definition in [
+        "<rect id='c' width='1' height='1'/>",
+        "<clipPath id='c' clipPathUnits='screen'><rect width='1' height='1'/></clipPath>",
+    ] {
+        let source = clip_fixture(
+            definition,
+            "<rect width='1' height='1' clip-path='url(#c)'/>",
+        );
+        assert!(matches!(
+            SvgDocument::parse(source.as_bytes()),
+            Err(SvgError::Malformed { .. })
+        ));
+    }
+    let source = clip_fixture(
+        "<clipPath id='a' clip-path='url(#b)'><rect width='1' height='1'/></clipPath>\
+         <clipPath id='b'><rect width='1' height='1' clip-path='url(#a)'/></clipPath>",
+        "<rect width='1' height='1' clip-path='url(#a)'/>",
+    );
+    assert!(matches!(
+        SvgDocument::parse(source.as_bytes()),
+        Err(SvgError::Cycle { .. })
+    ));
+}
+
+#[test]
+fn nonempty_general_clips_refuse_declared_stroke_surfaces_including_latent_strokes() {
+    for paint in ["", "stroke-opacity='0'", "opacity='0'", "stroke-width='0'"] {
+        let source = clip_fixture(
+            "<clipPath id='c'><rect width='10' height='10'/></clipPath>",
+            &format!(
+                "<rect x='2' y='2' width='2' height='2' stroke='red' {paint} clip-path='url(#c)'/>"
+            ),
+        );
+        assert!(matches!(SvgDocument::parse(source.as_bytes()),
+            Err(SvgError::UnsupportedFeature { feature, .. }) if feature == "clip-path stroke surfaces"));
+    }
+}
+
+#[test]
+fn clip_expansions_commands_points_and_boolean_work_use_document_wide_budgets() {
+    let definition = "<clipPath id='c'><path d='M1 1H3V3H1Z'/></clipPath>";
+    let host = "<path d='M0 0H4V4H0Z' clip-path='url(#c)'/>";
+    let once = clip_fixture(definition, host);
+    let twice = clip_fixture(definition, &host.repeat(2));
+    let limits = SvgLimits {
+        max_use_expansions: 1,
+        ..Default::default()
+    };
+    assert_eq!(
+        SvgDocument::parse_with_limits(once.as_bytes(), &limits)
+            .unwrap()
+            .shapes
+            .len(),
+        1
+    );
+    assert!(matches!(
+        SvgDocument::parse_with_limits(twice.as_bytes(), &limits),
+        Err(SvgError::TooManyUseExpansions { .. })
+    ));
+    let limits = SvgLimits {
+        max_path_commands: 6,
+        ..Default::default()
+    };
+    assert!(matches!(
+        SvgDocument::parse_with_limits(once.as_bytes(), &limits),
+        Err(SvgError::TooManyCommands { .. })
+    ));
+    let limits = SvgLimits {
+        max_output_points: 20,
+        ..Default::default()
+    };
+    assert!(matches!(
+        SvgDocument::parse_with_limits(once.as_bytes(), &limits),
+        Err(SvgError::TooManyPoints { .. }
+            | SvgError::Clip {
+                source: BooleanError::ResourceLimit { .. },
+                ..
+            })
+    ));
+    let limits = SvgLimits {
+        clip_limits: BooleanLimits {
+            max_pair_tests: 0,
+            ..BooleanLimits::DEFAULT
+        },
+        ..Default::default()
+    };
+    assert!(matches!(
+        SvgDocument::parse_with_limits(once.as_bytes(), &limits),
+        Err(SvgError::Clip {
+            source: BooleanError::ResourceLimit {
+                phase: BooleanPhase::PairTests,
+                ..
+            },
+            ..
+        })
+    ));
+    // Normalizing one rectangle and intersecting it each emit four segments.
+    // Eight allows one instance but must not reset for the next reference.
+    let limits = SvgLimits {
+        clip_limits: BooleanLimits {
+            max_output_segments: 8,
+            ..BooleanLimits::DEFAULT
+        },
+        ..Default::default()
+    };
+    assert_eq!(
+        SvgDocument::parse_with_limits(once.as_bytes(), &limits)
+            .unwrap()
+            .shapes
+            .len(),
+        1
+    );
+    assert!(matches!(
+        SvgDocument::parse_with_limits(twice.as_bytes(), &limits),
+        Err(SvgError::Clip {
+            source: BooleanError::ResourceLimit {
+                phase: BooleanPhase::Output,
+                ..
+            },
+            ..
+        })
+    ));
+    assert_eq!(
+        SvgDocument::parse(twice.as_bytes()).unwrap().shapes.len(),
+        2
+    );
+}
+
+#[test]
+fn curved_general_clipping_respects_declared_tolerance_after_host_magnification() {
+    let scale = 64.0;
+    let tolerance = 0.01;
+    let source = clip_fixture(
+        "<clipPath id='c'><rect width='3' height='3'/></clipPath>",
+        "<path d='M-2 0A2 2 0 1 0 2 0A2 2 0 1 0 -2 0Z' transform='scale(64)' clip-path='url(#c)'/>",
+    );
+    let document =
+        SvgDocument::parse_with_tolerance(source.as_bytes(), &SvgLimits::default(), tolerance)
+            .unwrap();
+    assert_eq!(document.shapes.len(), 1);
+    let path = &document.shapes[0].path;
+    let local_tolerance = tolerance / scale;
+    let area_error = (std::f64::consts::PI + 4.0) * local_tolerance
+        + std::f64::consts::PI * local_tolerance * local_tolerance;
+    let area = path.area_vector()[2].abs() / (scale * scale);
+    assert!(
+        (area - std::f64::consts::PI).abs() <= area_error,
+        "quarter-disc area {area}, allowed error {area_error}"
+    );
+    assert!(path.points().iter().all(|point| {
+        point[0] >= -tolerance
+            && point[0] <= 2.0 * scale + tolerance
+            && point[1] >= -tolerance
+            && point[1] <= 2.0 * scale + tolerance
+    }));
+}
+
+#[test]
+fn general_and_marker_clipping_share_the_same_remaining_boolean_work() {
+    let definitions = "<clipPath id='c'><rect x='1' y='1' width='2' height='2'/></clipPath>\
+                       <marker id='m' markerUnits='userSpaceOnUse'>\
+                       <path d='M-1 0L4 0L0 1Z'/></marker>";
+    let filled = "<rect width='4' height='4' clip-path='url(#c)'/>";
+    let decorated = "<line x2='10' marker-end='url(#m)'/>";
+    let limits = SvgLimits {
+        clip_limits: BooleanLimits {
+            max_output_segments: 8,
+            ..BooleanLimits::DEFAULT
+        },
+        ..Default::default()
+    };
+    for content in [filled, decorated] {
+        SvgDocument::parse_with_limits(clip_fixture(definitions, content).as_bytes(), &limits)
+            .unwrap();
+    }
+    for content in [
+        format!("{filled}{decorated}"),
+        format!("{decorated}{filled}"),
+    ] {
+        let source = clip_fixture(definitions, &content);
+        assert!(matches!(
+            SvgDocument::parse_with_limits(source.as_bytes(), &limits),
+            Err(SvgError::Clip {
+                source: BooleanError::ResourceLimit {
+                    phase: BooleanPhase::Output,
+                    ..
+                },
+                ..
+            })
+        ));
+        assert_eq!(
+            SvgDocument::parse(source.as_bytes()).unwrap().shapes.len(),
+            3
+        );
+    }
 }
