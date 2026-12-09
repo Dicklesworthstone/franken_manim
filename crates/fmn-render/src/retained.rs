@@ -20,8 +20,8 @@ use fmn_mobject::{
 use crate::cache::CameraSourceKey;
 use crate::plan::PlanIdentity;
 use crate::three_d::{
-    CameraBandLayout, CameraProjectionCache, CameraProjectionStats, PreparedThreeDProjection,
-    ThreeDPreparationLimits, same_projection_camera,
+    CameraBandLayout, CameraProjectionCache, CameraProjectionStats, CloudDot,
+    PreparedThreeDProjection, ThreeDPreparationLimits, same_projection_camera,
 };
 use crate::vector_frame::RetainedVectorFrame;
 use crate::{
@@ -949,7 +949,9 @@ struct CameraWorldResource {
 #[derive(Debug)]
 enum CameraWorldGeometry {
     Mesh(SurfaceMesh),
-    Dots(Vec<TrueDotDraw>),
+    // Center, radius and color vary per point. The frozen owner above
+    // stores clipping, lighting and other material state once per cloud.
+    Dots(Vec<CloudDot>),
 }
 
 impl CameraPreparationStats {
@@ -995,12 +997,25 @@ impl PreparedCameraScene {
     }
 
     fn dot(&self, source: usize, part: usize) -> Result<TrueDotDraw, RetainedFrameRendererError> {
-        let CameraWorldGeometry::Dots(rows) = &self.world_resource(source)?.geometry else {
+        let resource = self.world_resource(source)?;
+        let CameraWorldGeometry::Dots(rows) = &resource.geometry else {
             return Err(RetainedFrameRendererError::VectorPlanMismatch);
         };
-        rows.get(part)
-            .copied()
-            .ok_or(RetainedFrameRendererError::VectorPlanMismatch)
+        let point = rows
+            .get(part)
+            .ok_or(RetainedFrameRendererError::VectorPlanMismatch)?;
+        let uniforms = &resource.uniforms;
+        Ok(TrueDotDraw {
+            center: point.center,
+            radius: point.radius,
+            color: point.color,
+            glow_factor: uniforms.glow_factor,
+            anti_alias_width: uniforms.anti_alias_width,
+            shading: uniforms.shading,
+            is_fixed_in_frame: uniforms.is_fixed_in_frame,
+            clip_planes: uniforms.clip_planes,
+            depth_test: uniforms.depth_test,
+        })
     }
 
     fn texture_material(
@@ -1357,7 +1372,7 @@ fn camera_world_resource(
         | RenderPrimitive::CameraSortedSurfaceGrid { .. }
         | RenderPrimitive::CameraSortedTriangleMesh
         | RenderPrimitive::TriangleMesh => CameraWorldGeometry::Mesh(surface_mesh(stage, mob)?),
-        RenderPrimitive::DotCloud => CameraWorldGeometry::Dots(dot_draws(stage, mob)?),
+        RenderPrimitive::DotCloud => CameraWorldGeometry::Dots(cloud_points(stage, mob)?),
         RenderPrimitive::ImageQuad => {
             let image =
                 entry
@@ -1699,7 +1714,7 @@ fn image_mesh(stage: &Stage, mob: Mob) -> Result<SurfaceMesh, RetainedFrameRende
 /// apply_matrix and a parent Group's point transforms leave it unchanged.
 /// Applying placement to the radius here would also make baking a point/data
 /// view change the rendered size, since only pointlike fields are baked.
-fn dot_draws(stage: &Stage, mob: Mob) -> Result<Vec<TrueDotDraw>, RetainedFrameRendererError> {
+fn cloud_points(stage: &Stage, mob: Mob) -> Result<Vec<CloudDot>, RetainedFrameRendererError> {
     let entry = stage
         .get(mob)
         .ok_or(RetainedFrameRendererError::InvalidPrimitive {
@@ -1707,8 +1722,8 @@ fn dot_draws(stage: &Stage, mob: Mob) -> Result<Vec<TrueDotDraw>, RetainedFrameR
             reason: "dot-cloud handle is stale",
         })?;
     let placement = entry.placement();
-    let mut draws = Vec::new();
-    draws.try_reserve_exact(entry.buffer.len()).map_err(|_| {
+    let mut points = Vec::new();
+    points.try_reserve_exact(entry.buffer.len()).map_err(|_| {
         RetainedFrameRendererError::InvalidPrimitive {
             mob,
             reason: "dot-cloud draw allocation failed",
@@ -1724,20 +1739,13 @@ fn dot_draws(stage: &Stage, mob: Mob) -> Result<Vec<TrueDotDraw>, RetainedFrameR
                 mob,
                 reason: "dot-cloud radius field is absent",
             })?;
-        let mut draw = TrueDotDraw::new(
-            placement.apply_point(record_vec3(stage, mob, record, "point")?),
+        points.push(CloudDot {
+            center: placement.apply_point(record_vec3(stage, mob, record, "point")?),
             radius,
-            record_rgba(stage, mob, record)?,
-        );
-        draw.glow_factor = entry.uniforms().glow_factor;
-        draw.anti_alias_width = entry.uniforms().anti_alias_width;
-        draw.shading = entry.uniforms().shading;
-        draw.is_fixed_in_frame = entry.uniforms().is_fixed_in_frame;
-        draw.clip_planes = entry.uniforms().clip_planes;
-        draw.depth_test = entry.uniforms().depth_test;
-        draws.push(draw);
+            color: record_rgba(stage, mob, record)?,
+        });
     }
-    Ok(draws)
+    Ok(points)
 }
 
 #[cfg(test)]
@@ -3100,7 +3108,8 @@ mod tests {
         }
         buffer.write(0, "glow_factor", &[-7.0, 31.0]);
         stage.get_mut(mob).unwrap().buffer = buffer;
-        assert_eq!(dot_draws(&stage, mob).unwrap()[0].glow_factor, 2.0);
+        let frozen = renderer.prepare_with_camera(&stage, &camera).unwrap();
+        assert_eq!(frozen.scene.dot(0, 0).unwrap().glow_factor, 2.0);
         renderer.render_with_camera(&stage, &camera).unwrap();
         assert_eq!(renderer.frame().as_bytes(), original);
         stage
@@ -3149,6 +3158,89 @@ mod tests {
                 empty.frame().as_bytes(),
                 "later radius edits must not change the frozen invisible frame"
             );
+        }
+    }
+
+    #[test]
+    fn compact_cloud_rows_bind_all_frozen_uniforms_and_match_explicit_dots() {
+        // One camera-world record per point, independent of the number of
+        // clip planes. Exercise the actual stored type to catch a regression.
+        let mut stage = Stage::new();
+        let mut object = dot_cloud();
+        object.buffer.resize(2).unwrap();
+        object.buffer.write(1, "point", &[1.5, 0.0, -0.25]);
+        object.buffer.write(1, "rgba", &[1.0, 0.0, 0.0, 0.6]);
+        object.buffer.write(1, "radius", &[0.8]);
+        let mob = stage.add(object);
+        stage.add_to_scene(mob).unwrap();
+        let shift = [0.5, -0.25, 0.0];
+        stage
+            .set_placement(
+                mob,
+                Placement::new([[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]], shift),
+            )
+            .unwrap();
+        let u = stage.uniforms_mut(mob).unwrap();
+        u.glow_factor = 1.5;
+        u.anti_alias_width = 0.4;
+        u.shading = [0.1, 0.3, 0.5];
+        u.is_fixed_in_frame = 0.25;
+        u.clip_planes[0] = [1., 0., 0., -1.95];
+        u.depth_test = true;
+        let u = *u;
+
+        let camera = camera();
+        let mut renderer = RetainedFrameRenderer::new(config(1)).unwrap();
+        let frozen = renderer.prepare_with_camera(&stage, &camera).unwrap();
+        let CameraWorldGeometry::Dots(rows) = &frozen.scene.world_resource(0).unwrap().geometry
+        else {
+            panic!("expected the frozen cloud table");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            std::mem::size_of_val(&rows[0]),
+            8 * std::mem::size_of::<f64>()
+        );
+        assert!(std::mem::size_of_val(&rows[0]) < std::mem::size_of::<TrueDotDraw>() / 2);
+
+        // Independent oracle: explicit world centers, the original colors
+        // and all six shared uniforms. Do not rebuild it from retained rows.
+        let oracle = [
+            ([2.5, 0.25, 0.5], 0.45f32, [0.2f32, 1., 0.2, 1.]),
+            ([2.0, -0.25, -0.25], 0.8f32, [1.0f32, 0., 0., 0.6]),
+        ]
+        .map(|(center, radius, [r, g, b, a])| {
+            let decode = |x| fmn_frame::transfer::srgb_decode(f64::from(x));
+            ThreeDDraw::TrueDot(TrueDotDraw {
+                center,
+                radius: f64::from(radius),
+                color: LinearRgba {
+                    r: decode(r),
+                    g: decode(g),
+                    b: decode(b),
+                    a: f64::from(a),
+                },
+                glow_factor: u.glow_factor,
+                anti_alias_width: u.anti_alias_width,
+                shading: u.shading,
+                is_fixed_in_frame: u.is_fixed_in_frame,
+                clip_planes: u.clip_planes,
+                depth_test: u.depth_test,
+            })
+        });
+        let expected = crate::ThreeDJob::new(&camera, &oracle, config(1).tiling)
+            .unwrap()
+            .render(1)
+            .unwrap();
+        assert_ne!(
+            expected.as_bytes(),
+            fresh_camera_bits(&Stage::new(), &camera)
+        );
+        stage.uniforms_mut(mob).unwrap().clip_planes[0][3] = -99.;
+        let mut actual = FrameBuffer::new(frozen.layout().unwrap());
+        for threads in [1, 4] {
+            frozen.render_into(threads, &mut actual).unwrap();
+            assert_eq!(actual.as_bytes(), expected.as_bytes());
         }
     }
 
@@ -3207,7 +3299,7 @@ mod tests {
                 stage
                     .set_placement(mob, Placement::new(linear, [0.0; 3]))
                     .unwrap();
-                let draws = dot_draws(&stage, mob).expect("finite affine dot placement");
+                let draws = cloud_points(&stage, mob).expect("finite affine dot placement");
                 assert_eq!(draws[0].center, center, "{name}");
                 assert_eq!(draws[0].radius, f64::from(0.45f32), "{name}");
                 let mut renderer = RetainedFrameRenderer::new(config(threads)).unwrap();
