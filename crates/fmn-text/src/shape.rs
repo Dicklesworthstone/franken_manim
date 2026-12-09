@@ -40,6 +40,16 @@ pub enum ShapedItem {
         /// Original source bytes, including an entire markup entity.
         span: (usize, usize),
     },
+    /// A zero-width break opportunity. A selected soft hyphen displays its
+    /// styled glyph at the end of the preceding line.
+    Opportunity {
+        /// Original byte range of the formatting character.
+        span: (usize, usize),
+        /// Optional hyphen shown only when wrapping at this marker.
+        hyphen: Option<ShapedGlyph>,
+        /// Kerning between surrounding letters when the line stays joined.
+        join_kern: f64,
+    },
     /// A forced line break. CRLF contributes one break covering both characters.
     Newline {
         /// Source span of the newline.
@@ -50,7 +60,10 @@ pub enum ShapedItem {
 /// Mandatory Unicode line endings. A CR followed by LF counts as one break.
 #[must_use]
 pub fn is_hard_break(ch: char) -> bool {
-    matches!(ch, '\r' | '\n' | '\u{000b}' | '\u{000c}' | '\u{0085}' | '\u{2028}' | '\u{2029}')
+    matches!(
+        ch,
+        '\r' | '\n' | '\u{000b}' | '\u{000c}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
 }
 
 /// Whitespace that separates words for wrapping and justification. Unicode
@@ -114,6 +127,15 @@ pub fn shape(
     chars: &[StyledChar],
     ligatures: bool,
 ) -> Result<Vec<ShapedItem>, TextError> {
+    shape_for_layout(book, chars, ligatures, false)
+}
+
+pub(crate) fn shape_for_layout(
+    book: &FontBook,
+    chars: &[StyledChar],
+    ligatures: bool,
+    wrap: bool,
+) -> Result<Vec<ShapedItem>, TextError> {
     let mut items = Vec::new();
     let mut run: Vec<(usize, u16)> = Vec::new(); // (chars index, gid)
     let mut run_face: Option<FaceSel> = None;
@@ -135,6 +157,29 @@ pub fn shape(
                 span.1 = lf.span.1;
             }
             items.push(ShapedItem::Newline { span });
+            continue;
+        }
+        if matches!(sc.ch, '\u{ad}' | '\u{200b}') {
+            if wrap {
+                flush(&mut items, &mut run, &run_face);
+                run_face = None;
+                let hyphen = if sc.ch == '\u{ad}' {
+                    let mut mark = sc.clone();
+                    mark.ch = '-';
+                    let mut visible = shape(book, &[mark], false)?;
+                    match visible.pop() {
+                        Some(ShapedItem::Glyph(glyph)) => Some(glyph),
+                        _ => unreachable!("the visible hyphen shapes as one glyph"),
+                    }
+                } else {
+                    None
+                };
+                items.push(ShapedItem::Opportunity {
+                    span: sc.span,
+                    hyphen,
+                    join_kern: 0.0,
+                });
+            }
             continue;
         }
         let (family_name, face) = resolve_family(book, sc)?;
@@ -168,7 +213,10 @@ pub fn shape(
                     span: sc.span,
                 }
             } else {
-                ShapedItem::Space { width, span: sc.span }
+                ShapedItem::Space {
+                    width,
+                    span: sc.span,
+                }
             });
             continue;
         }
@@ -202,6 +250,35 @@ pub fn shape(
         run.push((ix, gid));
     }
     flush(&mut items, &mut run, &run_face);
+    if wrap {
+        for i in 0..items.len().saturating_sub(2) {
+            let [
+                ShapedItem::Glyph(left),
+                ShapedItem::Opportunity {
+                    hyphen, join_kern, ..
+                },
+                ShapedItem::Glyph(right),
+            ] = &mut items[i..i + 3]
+            else {
+                continue;
+            };
+            let face = book.resolve_face(&left.face.family, left.face.key)?;
+            let kern = |right: &ShapedGlyph| {
+                if left.face == right.face
+                    && left.size == right.size
+                    && left.baseline_shift == right.baseline_shift
+                {
+                    kern_em(face, left.gid, right.gid) * left.size
+                } else {
+                    0.0
+                }
+            };
+            *join_kern = kern(right);
+            if let Some(mark) = hyphen {
+                mark.kern = kern(mark);
+            }
+        }
+    }
     Ok(items)
 }
 

@@ -1722,3 +1722,95 @@ fn tabbed_justification_keeps_anchored_columns() {
     assert!((result.glyphs[2].x - natural.glyphs[2].x).abs() < EPS);
     assert!((result.glyphs[3].x - natural.glyphs[3].x - 0.1).abs() < EPS);
 }
+
+#[test]
+fn discretionary_breaks_keep_original_spans_and_only_ink_at_selected_hyphens() {
+    let book = book();
+    for (marker, hyphen) in [('\u{ad}', true), ('\u{200b}', false)] {
+        let source = format!("re{marker}mark");
+        let span = (2, 2 + marker.len_utf8());
+        let ordinary = plain(&book, "remark");
+        let unwrapped = plain(&book, &source);
+        assert_eq!(unwrapped.width, ordinary.width);
+        assert!(unwrapped.select(span).is_empty());
+        let width = plain(&book, "re-").width + 0.01;
+        for breaker in [LineBreaker::Greedy, LineBreaker::LeastBadness] {
+            let mut req = TextRequest::plain(&source);
+            req.width = Some(width);
+            req.breaker = breaker;
+            let wrapped = lay(&book, &req);
+            assert_eq!(wrapped.lines.len(), 2);
+            let (start, end) = wrapped.lines[0].glyphs;
+            let line: String = wrapped.glyphs[start..end].iter().map(|g| g.ch).collect();
+            assert_eq!(line, if hyphen { "re-" } else { "re" });
+            assert_eq!(wrapped.glyphs[end].span, (span.1, span.1 + 1));
+            assert_eq!(wrapped.select(span), if hyphen { vec![2] } else { vec![] });
+            assert!((wrapped.lines[0].width - plain(&book, &line).width).abs() < EPS);
+            req.width = Some(100.0);
+            let wide = lay(&book, &req);
+            assert_eq!(wide.lines.len(), 1);
+            assert_eq!(wide.glyphs.len(), ordinary.glyphs.len());
+            assert!((wide.width - ordinary.width).abs() < EPS);
+        }
+    }
+}
+
+#[test]
+fn conditional_hyphen_width_changes_the_chosen_break_and_stays_out_of_justification() {
+    let book = book();
+    let source = "a ab\u{ad}cdef";
+    let width = (plain(&book, "a ab").width + plain(&book, "a ab-").width) / 2.0;
+    for breaker in [LineBreaker::Greedy, LineBreaker::LeastBadness] {
+        let mut req = TextRequest::plain(source);
+        req.width = Some(width);
+        req.breaker = breaker;
+        req.justify = true;
+        let layout = lay(&book, &req);
+        let text: Vec<String> = layout
+            .lines
+            .iter()
+            .map(|line| {
+                layout.glyphs[line.glyphs.0..line.glyphs.1]
+                    .iter()
+                    .map(|g| g.ch)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(text, ["a", "ab-", "cdef"]);
+        assert!((layout.lines[1].width - plain(&book, "ab-").width).abs() < EPS);
+    }
+}
+
+#[test]
+fn invisible_breaks_preserve_ligatures_and_rich_marker_style() {
+    let book = book();
+    let mut req = TextRequest::plain("office");
+    req.ligatures = true;
+    let unmarked = lay(&book, &req);
+    for width in [None, Some(100.0)] {
+        let mut marked = TextRequest::plain("of\u{ad}fice");
+        marked.ligatures = true;
+        marked.width = width;
+        let actual = lay(&book, &marked);
+        assert_eq!(actual.width, unmarked.width);
+        assert_eq!(
+            actual.glyphs.iter().map(|g| g.gid).collect::<Vec<_>>(),
+            unmarked.glyphs.iter().map(|g| g.gid).collect::<Vec<_>>()
+        );
+    }
+    let source = "re<span foreground=\"#ff0000\">&#173;</span>mark";
+    let start = source.find("&#173;").unwrap();
+    let mut markup = TextRequest::markup(source);
+    markup.width = Some(plain(&book, "re-").width + 0.01);
+    markup.ligatures = true;
+    let result = lay(&book, &markup);
+    let selected = result.select((start, start + "&#173;".len()));
+    assert_eq!(selected, [2]);
+    assert_eq!(result.glyphs[2].fill, Some(Srgb::from_rgb8(255, 0, 0)));
+    assert_eq!(result.glyphs[2].ch, '-');
+    let literal = plain(&book, "re-");
+    assert_eq!(
+        glyph_quadpath(&book, &result.glyphs[2]).unwrap().points(),
+        glyph_quadpath(&book, &literal.glyphs[2]).unwrap().points()
+    );
+}

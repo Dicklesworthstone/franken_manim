@@ -248,8 +248,8 @@ pub fn layout_text_with_break_spacing(
     };
     crate::maps::apply_maps(&mut chars, req.text, &req.maps);
     crate::maps::apply_overrides(&mut chars, req.overrides);
-    let text = ParagraphItems {
-        shaped: crate::shape::shape(book, &chars, req.ligatures)?,
+    let mut text = ParagraphItems {
+        shaped: crate::shape::shape_for_layout(book, &chars, req.ligatures, req.width.is_some())?,
         // Use the decoded character with its original byte span. An escaped
         // markup space must behave the same as the literal Unicode scalar.
         fixed_spaces: if req.width.is_some() {
@@ -262,7 +262,62 @@ pub fn layout_text_with_break_spacing(
             Default::default()
         },
     };
-    let lines = break_lines(&text, req);
+    let mut lines = break_lines(&text, req);
+    if req.ligatures
+        && text
+            .shaped
+            .iter()
+            .any(|item| matches!(item, ShapedItem::Opportunity { .. }))
+    {
+        // Line breaking looks at both sides of each possible split. Shape
+        // the chosen lines as continuous runs so unused controls do not
+        // disconnect an ffi ligature or split its original source range.
+        let clean = ParagraphItems {
+            shaped: crate::shape::shape(book, &chars, true)?,
+            fixed_spaces: text.fixed_spaces.clone(),
+        };
+        let unwrapped = break_lines(
+            &clean,
+            &TextRequest {
+                width: None,
+                ..req.clone()
+            },
+        );
+        if unwrapped
+            .iter()
+            .all(|line| line.natural_width <= req.width.unwrap_or(f64::INFINITY))
+        {
+            text = clean;
+            lines = break_lines(&text, req);
+        } else {
+            let original = std::mem::take(&mut text.shaped);
+            for line in &mut lines {
+                let end = line.items.1 + usize::from(line.hyphen.is_some());
+                let slice = &original[line.items.0..end];
+                let start = text.shaped.len();
+                if let (Some(first), Some(last)) = (slice.first(), slice.last()) {
+                    let (lo, hi) = (item_span(first).0, item_span(last).1);
+                    let from = chars.partition_point(|c| c.span.0 < lo);
+                    let to = chars.partition_point(|c| c.span.1 <= hi);
+                    let saved = line
+                        .hyphen
+                        .map(|_| std::mem::replace(&mut chars[to - 1].ch, '-'));
+                    let shaped = crate::shape::shape(book, &chars[from..to], true)?;
+                    if let Some(ch) = saved {
+                        chars[to - 1].ch = ch;
+                    }
+                    text.shaped.extend(shaped);
+                }
+                *line = line_spec(
+                    &text,
+                    start,
+                    text.shaped.len(),
+                    line.hard_break,
+                    line.indent,
+                );
+            }
+        }
+    }
     if !break_spacing.is_empty()
         && (lines.iter().filter(|line| line.hard_break).count() != break_spacing.len() + 1
             || !break_spacing.iter().all(|space| space.is_finite()))
@@ -274,6 +329,16 @@ pub fn layout_text_with_break_spacing(
     place(book, &text, &lines, req, break_spacing)
 }
 
+fn item_span(item: &ShapedItem) -> (usize, usize) {
+    match item {
+        ShapedItem::Glyph(g) => g.span,
+        ShapedItem::Newline { span }
+        | ShapedItem::Space { span, .. }
+        | ShapedItem::Tab { span, .. }
+        | ShapedItem::Opportunity { span, .. } => *span,
+    }
+}
+
 struct ParagraphItems {
     shaped: Vec<ShapedItem>,
     fixed_spaces: Vec<usize>,
@@ -281,13 +346,18 @@ struct ParagraphItems {
 
 impl ParagraphItems {
     fn breakable(&self, item: &ShapedItem) -> bool {
-        matches!(item, ShapedItem::Tab { .. }) || matches!(item, ShapedItem::Space { span, .. } if self.fixed_spaces.binary_search(&span.0).is_err())
+        matches!(
+            item,
+            ShapedItem::Tab { .. } | ShapedItem::Opportunity { .. }
+        ) || matches!(item, ShapedItem::Space { span, .. } if self.fixed_spaces.binary_search(&span.0).is_err())
     }
 }
 
 /// A line as item-index ranges plus which break ended it.
 struct LineSpec {
     items: (usize, usize),
+    /// Shaped discretionary hyphen appended when the selected break uses it.
+    hyphen: Option<usize>,
     natural_width: f64,
     indent: f64,
     space_count: usize,
@@ -304,6 +374,7 @@ fn advance(x: f64, item: &ShapedItem) -> f64 {
         ShapedItem::Tab { interval, .. } if *interval > 0.0 => {
             ((x / interval).floor() + 1.0) * interval
         }
+        ShapedItem::Opportunity { join_kern, .. } => x + join_kern,
         ShapedItem::Tab { .. } | ShapedItem::Newline { .. } => x,
     }
 }
@@ -351,7 +422,9 @@ fn break_paragraph(
     let breaks = match req.breaker {
         LineBreaker::Greedy => greedy_breaks(items, &words, measure, first_x),
         LineBreaker::LeastBadness => {
-            let has_tabs = items[start..end].iter().any(|item| matches!(item, ShapedItem::Tab { .. }));
+            let has_tabs = items[start..end]
+                .iter()
+                .any(|item| matches!(item, ShapedItem::Tab { .. }));
             least_badness_breaks(items, &words, measure, first_x, has_tabs)
         }
     };
@@ -389,6 +462,8 @@ fn line_spec(
             space_count = 0;
             has_word = false;
             stretch_from = start + offset + 1;
+        } else if matches!(item, ShapedItem::Opportunity { .. }) {
+            continue;
         } else if !text.breakable(item) {
             has_word = true;
         } else if has_word {
@@ -397,8 +472,13 @@ fn line_spec(
             stretch_from = start + offset + 1;
         }
     }
+    let hyphen = (!hard_break && break_hyphen(items, end).is_some()).then_some(end);
+    if hyphen.is_some() {
+        width += hyphen_width(items, end);
+    }
     LineSpec {
         items: (start, end),
+        hyphen,
         natural_width: width,
         indent,
         space_count,
@@ -449,6 +529,19 @@ fn append_word(items: &[ShapedItem], words: &[(usize, usize, f64)], w: usize, x:
     advance_gap(&items[words[w - 1].1..words[w].0], x) + words[w].2
 }
 
+/// A hyphen immediately between parts of a word is conditional. A mark next
+/// to whitespace, a second control, or the end of a paragraph has no ink.
+fn break_hyphen(items: &[ShapedItem], end: usize) -> Option<&crate::shape::ShapedGlyph> {
+    match items.get(end..)?.get(..2)? {
+        [ShapedItem::Opportunity { hyphen, .. }, ShapedItem::Glyph(_)] => hyphen.as_ref(),
+        _ => None,
+    }
+}
+
+fn hyphen_width(items: &[ShapedItem], end: usize) -> f64 {
+    break_hyphen(items, end).map_or(0.0, |g| g.kern + g.advance)
+}
+
 /// Greedy: last word index of each line.
 fn greedy_breaks(
     items: &[ShapedItem],
@@ -457,17 +550,27 @@ fn greedy_breaks(
     indent: f64,
 ) -> Vec<usize> {
     let mut breaks = Vec::new();
-    let mut line_width = indent + words[0].2;
-    for w in 1..words.len() {
-        let candidate = append_word(items, words, w, line_width);
-        if candidate > measure && line_width > 0.0 {
-            breaks.push(w - 1);
-            line_width = words[w].2;
-        } else {
-            line_width = candidate;
+    let mut first = 0;
+    while first < words.len() {
+        let mut best = first;
+        let mut width = words[first].2 + if first == 0 { indent } else { 0.0 };
+        for last in first..words.len() {
+            if last != first {
+                width = append_word(items, words, last, width);
+                if width > measure {
+                    break;
+                }
+            }
+            // An unbreakable overwide first segment still makes progress.
+            // Check the displayed hyphen only for this candidate endpoint:
+            // moving on to another segment removes it again.
+            if last + 1 == words.len() || width + hyphen_width(items, words[last].1) <= measure {
+                best = last;
+            }
         }
+        breaks.push(best);
+        first = best + 1;
     }
-    breaks.push(words.len() - 1);
     breaks
 }
 
@@ -504,7 +607,15 @@ fn least_badness_breaks(
                         break;
                     }
                 }
-                let cost = best[first].0 + line_cost(measure, width, last + 1 == n);
+                let endpoint = if last + 1 == n {
+                    width
+                } else {
+                    width + hyphen_width(items, words[last].1)
+                };
+                if last > first && endpoint > measure {
+                    continue;
+                }
+                let cost = best[first].0 + line_cost(measure, endpoint, last + 1 == n);
                 // Preserve the latest predecessor on a tie.
                 if cost <= best[last + 1].0 {
                     best[last + 1] = (cost, first);
@@ -523,7 +634,10 @@ fn least_badness_breaks(
                     let gap = &items[words[i - 1].1..words[i].0];
                     width += advance_gap(gap, 0.0);
                 }
-                let line_width = if i == 1 { width + indent } else { width };
+                let mut line_width = if i == 1 { width + indent } else { width };
+                if j < n {
+                    line_width += hyphen_width(items, words[j - 1].1);
+                }
                 if line_width > measure && i < j {
                     break;
                 }
@@ -607,24 +721,35 @@ fn place(
         let glyph_start = layout.glyphs.len();
         let mut underline: Option<DecoRun> = None;
         let mut strike: Option<DecoRun> = None;
-        for (offset, item) in items[spec.items.0..spec.items.1].iter().enumerate() {
+        let end = spec.items.1 + usize::from(spec.hyphen.is_some());
+        for (offset, item) in items[spec.items.0..end].iter().enumerate() {
             match item {
                 ShapedItem::Newline { .. } => {}
                 ShapedItem::Tab { .. } | ShapedItem::Space { .. } => {
                     flush_deco(&mut layout, &mut underline, x, false);
                     flush_deco(&mut layout, &mut strike, x, true);
                     if let ShapedItem::Space { width, .. } = item {
-                        let stretch = if spec.items.0 + offset >= spec.stretch_from && text.breakable(item) {
-                            space_stretch
-                        } else {
-                            0.0
-                        };
+                        let stretch =
+                            if spec.items.0 + offset >= spec.stretch_from && text.breakable(item) {
+                                space_stretch
+                            } else {
+                                0.0
+                            };
                         x += width + stretch;
                     } else {
                         x = origin + advance(x - origin, item);
                     }
                 }
-                ShapedItem::Glyph(g) => {
+                ShapedItem::Opportunity { join_kern, .. }
+                    if spec.hyphen != Some(spec.items.0 + offset) =>
+                {
+                    x += join_kern;
+                }
+                ShapedItem::Opportunity { hyphen: None, .. } => {}
+                ShapedItem::Opportunity {
+                    hyphen: Some(g), ..
+                }
+                | ShapedItem::Glyph(g) => {
                     x += g.kern;
                     let y = baseline + g.baseline_shift;
                     layout.glyphs.push(PlacedTextGlyph {

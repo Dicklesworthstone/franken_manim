@@ -169,3 +169,18 @@ fail instead of emitting blank text or success-shaped placeholders.
 installed native bridge, including original spans, fonts, inherited styles,
 real pixel comparisons and one/four-thread replay. They do not establish full
 cross-platform font parity or whole-project certification.
+
+### Discretionary word wrapping
+
+Mark a possible break inside a word with a soft hyphen (U+00AD) or a
+zero-width space (U+200B). Both the greedy and least-badness breakers
+measure the visible hyphen when choosing a line ending. A zero-width
+space adds a break opportunity without painting a separator. These
+markers add no interword space during justification.
+
+```python
+label = Text("electro\u00admagnetism", line_width=6)
+```
+
+The displayed hyphen inherits the marker's style and original source range.
+Unused markers leave no selectable glyph of their own.
