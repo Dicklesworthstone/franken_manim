@@ -90,13 +90,10 @@ def _follow_graph(graph):
     graph.refresh_edges()
 
 
-def _discrete(method):
-    def refuse(self, *args, **kwargs):
-        raise m._CapabilityError(
-            'network topology edits are discrete; edit between animations or '
-            'in a scene updater, and use animate_layout() for vertex motion'
-        )
-    method._override_animate = refuse
+def _topology_edit(method):
+    def animate(graph, *args, **kwargs):
+        return NetworkTopologyAnimation._from_edit(graph, method.__name__, args, kwargs)
+    method._override_animate = animate
     return method
 
 
@@ -249,7 +246,7 @@ class NetworkGraph(m.VGroup):
         """Return detached world-coordinate positions from the live vertices."""
         return {name: np.array(dot.get_center(), copy=True) for name, dot in self.vertices.items()}
 
-    @_discrete
+    @_topology_edit
     def set_graph(self, vertices=(), edges=(), *, positions=None):
         """Replace connectivity while preserving all surviving visual objects.
 
@@ -335,13 +332,13 @@ class NetworkGraph(m.VGroup):
             _EDITING.discard(marker)
         return self
 
-    @_discrete
+    @_topology_edit
     def add_edges(self, *edges, positions=None):
         """Add edges and infer any new endpoints, retaining existing members."""
         added = _bounded(edges, _MAX_EDGES, 'network edges')
         return self.set_graph(self._node_names, itertools.chain(self._edge_pairs, added), positions=positions)
 
-    @_discrete
+    @_topology_edit
     def remove_vertices(self, *vertices):
         """Remove the named vertices, their labels and every incident edge."""
         removed = set(_bounded(vertices, _MAX_NODES, 'network vertices'))
@@ -350,7 +347,7 @@ class NetworkGraph(m.VGroup):
         return self.set_graph([name for name in self._node_names if name not in removed],
                               [pair for pair in self._edge_pairs if not removed.intersection(pair)])
 
-    @_discrete
+    @_topology_edit
     def remove_edges(self, *edges):
         """Remove undirected edges in either orientation without dropping vertices."""
         _, pairs = _inputs((), edges)
@@ -402,6 +399,11 @@ class NetworkGraph(m.VGroup):
         _check_animation_binding(self, binding)
         return NetworkLayoutAnimation(self, dict(zip(names, positions)), **animation_config)
 
+    def animate_graph(self, vertices=(), edges=(), *, positions=None, **animation_config):
+        """Animate a replacement graph, matching vertices by name and edges by endpoints."""
+        return NetworkTopologyAnimation(self, vertices, edges, positions=positions,
+                                        **animation_config)
+
     def animate_traversal(self, root, *, order='breadth_first', **animation_config):
         """Highlight reachable vertices in the native BFS or DFS visit order."""
         return TraverseGraph(self, root, order=order, **animation_config)
@@ -409,6 +411,163 @@ class NetworkGraph(m.VGroup):
     def animate_flow(self, steps, **animation_config):
         """Pulse along directed ``(source, destination, weight)`` edge visits."""
         return FlowAlongEdges(self, steps, **animation_config)
+
+
+
+def _network_visuals(graph):
+    visuals = {('vertex', name): dot for name, dot in graph.vertices.items()}
+    visuals.update({('edge', *sorted(pair)): edge for pair, edge in graph.edges.items()})
+    visuals.update({('label', name): label for name, label in graph.labels.items()})
+    return visuals
+
+
+def _exclusive_family(visuals, selected):
+    """Change shared annotations only when every graph owner is changing."""
+    shared = {id(member) for key, root in visuals.items() if key not in selected
+              for member in root.get_family()}
+    seen = set(shared)
+    for key, root in visuals.items():
+        if key in selected:
+            for member in root.get_family():
+                if id(member) not in seen:
+                    seen.add(id(member))
+                    yield member
+
+
+class NetworkTopologyAnimation(m.Transform):
+    """Crossfade added/removed graph elements, moving persistent vertices on Transform paths."""
+
+    def __init__(self, graph, vertices=(), edges=(), *, positions=None, **kwargs):
+        self._prepare_edit(graph, 'set_graph', (vertices, edges), {'positions': positions})
+        super().__init__(graph, None, **kwargs)
+
+    @classmethod
+    def _from_edit(cls, graph, method, args, kwargs):
+        obj = object.__new__(cls)
+        obj._prepare_edit(graph, method, args, kwargs)
+        m.Transform.__init__(obj, graph, None)
+        return obj
+
+    def _prepare_edit(self, graph, method, args, kwargs):
+        self._binding = _animation_binding(graph)
+        trial = graph.copy()
+        kwargs = dict(kwargs)
+        supplied = kwargs.get('positions')
+        if supplied is not None:
+            if not isinstance(supplied, Mapping):
+                raise TypeError('positions must map vertex names to coordinates')
+            if len(supplied) > _MAX_NODES:
+                raise ValueError('network positions exceed the vertex budget')
+            supplied = kwargs['positions'] = {name: _point(point) for name, point in supplied.items()}
+        # Validate through the same discrete operation, consume one-shot inputs once,
+        # and keep only the resulting topology and explicitly requested coordinates.
+        getattr(trial, method)(*args, **kwargs)
+        _check_animation_binding(graph, self._binding)
+        self._destination = (trial.node_names, trial.edge_pairs)
+        self._positions = {} if supplied is None else supplied
+        self._original = None
+
+    def begin(self):
+        if self._original is not None:
+            self.abort()
+        graph = self.mobject
+        _check_animation_binding(graph, self._binding)
+        _check_editable(graph)
+        nodes, edges = self._destination
+        old_visuals = _network_visuals(graph)
+        old_edge_keys = {frozenset(pair) for pair in graph.edge_pairs}
+        new_nodes = tuple(name for name in nodes if ('vertex', name) not in old_visuals)
+        new_edges = tuple(pair for pair in edges if frozenset(pair) not in old_edge_keys)
+        # Keep the original handles and draw order throughout interpolation.
+        groups = (graph._edge_group, graph._vertex_group, graph._label_group)
+        self._original = (graph.node_names, graph.edge_pairs, graph._label_names,
+                          tuple((group, tuple(group.submobjects)) for group in groups),
+                          tuple((member, member.data.copy()) for member in graph.get_family()))
+        self._retired = ()
+        try:
+            graph.set_graph((*graph.node_names, *new_nodes), (*graph.edge_pairs, *new_edges),
+                            positions={name: self._positions[name] for name in new_nodes
+                                       if name in self._positions})
+            target = graph.copy()
+            target.set_vertex_positions(self._positions)
+            current, destination = _network_visuals(graph), _network_visuals(target)
+            node_set = set(nodes)
+            kept = {('vertex', name) for name in nodes}
+            kept.update(('label', name) for name in graph._label_names if name in node_set)
+            kept.update(('edge', *sorted(pair)) for pair in edges)
+            added, removed = current.keys() - old_visuals.keys(), current.keys() - kept
+            self._retired = {id(member) for member in _exclusive_family(current, removed)}
+            for member in _exclusive_family(current, added):
+                member.set_opacity(0, recurse=False)
+            for member in _exclusive_family(destination, removed):
+                member.set_opacity(0, recurse=False)
+            self.target_mobject = target
+            return super().begin()
+        except BaseException as error:
+            self._recover(error)
+            raise
+
+    def interpolate_mobject(self, alpha):
+        self._at_start = self._at_end = True
+        try:
+            super().interpolate_mobject(alpha)
+            self.mobject.refresh_edges()
+        except BaseException as error:
+            self._recover(error)
+            raise
+
+    def interpolate_submobject(self, submobject, start, target, alpha):
+        self._at_start &= alpha <= 0
+        self._at_end &= alpha >= 1
+        return super().interpolate_submobject(submobject, start, target, alpha)
+
+    def finish(self):
+        if self._original is None:
+            return
+        try:
+            super().finish()
+            if self._at_end:
+                self.mobject.set_graph(*self._destination)
+                # A removed handle remains a normal independently usable visual.
+                for member, data in self._original[-1]:
+                    if id(member) in self._retired:
+                        member.set_data(data)
+            elif self._at_start:
+                self._restore_source()
+            # A partial endpoint keeps the visible union and its live connectors.
+            self._original = None
+        except BaseException as error:
+            self._recover(error)
+            raise
+
+    def clean_up_from_scene(self, scene):
+        if self.replace_mobject_with_target_in_scene:
+            self.target_mobject = self.mobject.copy()
+        return super().clean_up_from_scene(scene)
+
+    def _restore_source(self):
+        nodes, edges, labels, groups, records = self._original
+        graph = self.mobject
+        for group, members in groups:
+            group.set_submobjects(list(members))
+        graph._node_names, graph._edge_pairs, graph._label_names = nodes, edges, labels
+        for member, data in records:
+            member.set_data(data)
+
+    def abort(self):
+        if self._original is None:
+            return
+        try:
+            super().abort()
+        finally:
+            self._restore_source()
+            self._original = None
+
+    def _recover(self, error):
+        try:
+            self.abort()
+        except BaseException as cleanup:
+            BaseException.add_note(error, 'network animation rollback also failed: ' + type(cleanup).__name__)
 
 
 class NetworkLayoutAnimation(m.Transform):

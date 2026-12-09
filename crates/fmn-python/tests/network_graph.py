@@ -380,12 +380,112 @@ class NetworkSceneTests(unittest.TestCase):
         animation=graph.animate_layout('circular');animation.begin()
         with self.assertRaises(RuntimeError):graph.add_edges(('a','new'))
         animation.finish();graph.add_edges(('a','new'));self.connected(graph)
-        for call in (lambda:graph.animate.set_graph(['a']),
-                     lambda:graph.animate.add_edges(('a','other')),
-                     lambda:graph.animate.remove_vertices('a'),
-                     lambda:graph.animate.remove_edges(('a','b'))):
-            with self.assertRaises(m._CapabilityError):call()
         self.assertIn('new',graph.vertices)
+
+    def test_topology_animation_moves_and_crossfades_live_subgraphs(self):
+        graph = self.graph(labels=True)
+        a, b, c = (graph.vertices[name] for name in 'abc')
+        ab, bc = graph.get_edge('a', 'b'), graph.get_edge('b', 'c')
+        label_b = graph.labels['b']
+        mark = m.Dot(c.get_center(), radius=.025, color=m.YELLOW)
+        c.add(mark)
+        original = c.data.copy()
+        target = np.array([2., 1., 0.])
+        animation = graph.animate_graph(['d', 'b', 'a'], [('b', 'a'), ('a', 'd')],
+                                        positions={'b':target, 'd':(-2, -1)}, rate_func=m.linear)
+        start = b.get_center().copy()
+        animation.begin()
+        d = graph.vertices['d']
+        self.assertAlmostEqual(d.get_fill_opacity(), 0)
+        animation.interpolate(.5)
+        self.assertAlmostEqual(d.get_fill_opacity(), .5, places=5)
+        self.assertAlmostEqual(c.get_fill_opacity(), .5, places=5)
+        np.testing.assert_allclose(b.get_center(), (start + target) / 2, atol=2e-6)
+        self.connected(graph)
+        animation.finish()
+        self.assertEqual(graph.node_names, ('d','b','a'))
+        self.assertEqual(graph.edge_pairs, (('b','a'), ('a','d')))
+        self.assertIs(graph.vertices['a'], a)
+        self.assertIs(graph.vertices['b'], b)
+        self.assertIs(graph.vertices['d'], d)
+        self.assertIs(graph.labels['b'], label_b)
+        self.assertIs(graph.get_edge('a','b'), ab)
+        self.assertNotIn(bc, graph._edge_group.submobjects)
+        self.assertIs(c.submobjects[-1], mark)
+        np.testing.assert_array_equal(c.data, original)
+        np.testing.assert_allclose(b.get_center(), target, atol=2e-6)
+        self.connected(graph)
+
+    def test_topology_builder_return_abort_partial_and_stale_inputs(self):
+        graph = self.graph()
+        held = graph.vertices['c']
+        original = held.data.copy()
+        remove = graph.animate(rate_func=m.there_and_back).remove_vertices('c').build()
+        remove.begin(); remove.interpolate(.5); remove.finish()
+        self.assertIs(graph.vertices['c'], held)
+        np.testing.assert_array_equal(held.data, original)
+        add = graph.animate(rate_func=m.linear).add_edges(('a','d'),positions={'d':(2,1)}).build()
+        add.begin(); add.interpolate(.5); add.abort()
+        self.assertEqual(graph.node_names, ('a','b','c'))
+        self.assertIs(graph.vertices['c'], held)
+        add.begin(); add.finish()
+        self.assertIn(('a','d'), graph.edges)
+        partial = graph.animate_graph(['a'], [], final_alpha_value=.5, rate_func=m.linear)
+        partial.begin(); partial.finish()
+        self.assertAlmostEqual(held.get_fill_opacity(), .5, places=5)
+        self.connected(graph)
+        stale = graph.animate.remove_edges(('a','b')).build()
+        graph.remove_edges(('a','b'))
+        with self.assertRaisesRegex(RuntimeError, 'topology changed'):
+            stale.begin()
+
+    def test_failed_path_releases_union_and_preserves_shared_annotations(self):
+        graph = self.graph()
+        a, c = (graph.vertices[name] for name in ('a','c'))
+        annotation = m.Dot(radius=.03, color=m.YELLOW)
+        a.add(annotation); c.add(annotation)
+        before = tuple((member, member.data.copy()) for member in graph.get_family())
+        def fail(start, end, alpha):
+            if .1 < alpha < .9:
+                raise ValueError('custom graph path failed')
+            return (1-alpha) * start + alpha * end
+        edit = graph.animate_graph(['a','d'], [('a','d')], positions={'d':(2,1)},
+                                   path_func=fail, rate_func=m.linear)
+        edit.begin()
+        with self.assertRaisesRegex(ValueError, 'custom graph path failed'):
+            edit.interpolate(.5)
+        self.assertEqual(graph.node_names, ('a','b','c'))
+        self.assertIs(a.submobjects[-1], c.submobjects[-1])
+        for member, records in before:
+            np.testing.assert_array_equal(member.data, records)
+        next_edit = graph.animate.remove_vertices('c').build()
+        next_edit.begin(); next_edit.interpolate(.5)
+        self.assertAlmostEqual(annotation.get_fill_opacity(), 1)
+        next_edit.finish()
+        self.assertIs(a.submobjects[-1], annotation)
+        self.assertAlmostEqual(annotation.get_fill_opacity(), 1)
+
+    def test_scene_play_topology_edits_publish_matching_native_frames(self):
+        outputs = []
+        for team in (1, 4):
+            class Rewire(m.Scene):
+                def construct(self):
+                    self.graph = NetworkGraph(['a','b'], [('a','b')], layout={'a':(-1,0),'b':(1,0)},
+                                              layout_scale=1, labels=True)
+                    self.add(self.graph)
+                    self.play(self.graph.animate(run_time=1, rate_func=m.linear).set_graph(
+                        ['a','c'], [('a','c')], positions={'a':(-.4,.6),'c':(1.2,-.8)}))
+            scene = Rewire()
+            with tempfile.TemporaryDirectory() as folder:
+                output = Path(folder) / 'frames'
+                result = scene.render(output, format='png_sequence', resolution=(128,72), fps=8, threads=team)
+                self.assertEqual(scene.graph.node_names, ('a','c'))
+                self.connected(scene.graph)
+                frames = [path.read_bytes() for path in sorted(output.glob('*.png'))]
+                self.assertEqual((result.frame_count,len(frames)), (8,8))
+                self.assertGreater(len(set(frames)),3)
+                outputs.append(frames)
+        self.assertEqual(outputs[0],outputs[1])
 
     def test_updater_can_publish_connectivity_without_resetting_scene_clock(self):
         graph=self.graph();scene=m.Scene();scene.add(graph)

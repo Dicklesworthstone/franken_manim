@@ -130,9 +130,26 @@ External references to removed visuals remain ordinary usable mobjects.
 All input validation and new visual construction precede publication. Invalid
 requests leave the existing graph intact. Reentrant topology edits and edits to
 an actively animated graph family refuse; edits from a graph/scene updater while
-another object drives the clock are supported. These are discrete changes, not
-a topology-morph algorithm: `.animate.set_graph(...)` and the incremental edit
-methods explicitly refuse rather than silently misalign graph catalogs.
+another object drives the clock are supported. To animate the same edit, use the ordinary animation builder:
+
+```python
+scene.play(graph.animate(run_time=1).add_edges(("c", "d"), positions={"d": (2, 1)}))
+scene.play(graph.animate.remove_vertices("b"))
+scene.play(graph.animate_graph(
+    ["c", "a", "d"], [("c", "a"), ("a", "d")],
+    positions={"a": (0, 1), "c": (-2, 0)}, path_arc=PI / 4,
+))
+```
+
+The animation matches vertices and labels by name and edges by their undirected
+endpoints. New elements fade in, removed elements fade out, and surviving
+vertices move along the chosen transform path. Edges follow their endpoints
+and labels follow their vertices throughout. The union of both graphs is
+selectable during interpolation. A complete forward play installs the requested
+graph and its order. Returning to the start or aborting restores the original
+objects and geometry. A partial endpoint retains the visible union, including
+its intermediate opacities. Prepare a new animation after changing connectivity.
+The union shares the normal graph admission limits.
 
 The constructor's style dictionaries and label policy govern newly added
 objects. Styles and annotations on surviving members are preserved. Copying and
@@ -161,8 +178,8 @@ layouts and malformed shell partitions fail explicitly rather than silently
 omitting graph content.
 
 No second graph database, force solver, renderer or RNG is implemented in
-Python. This delivery does not add directed or parallel edges, animated topology
-correspondence, weighted spring forces, general graph-algorithm execution or a
+Python. This delivery does not add directed or parallel edges, weighted spring forces,
+general graph-algorithm execution or a
 certified-layout claim.
 `demo/python/network_layouts.py` is a runnable no-assets scene. The native layout
 and full scene acceptance suites include independent geometry and Y4M witnesses.
