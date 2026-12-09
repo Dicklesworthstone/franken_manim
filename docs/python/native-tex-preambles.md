@@ -141,11 +141,15 @@ report offsets relative to that expression. Preamble failures are explicitly
 labelled `additional_preamble`. Selection uses containment: select `\half{x}`
 to include whole-call generated ink, or `x` for its literal argument. The bare
 command name `\half` alone does not contain the full expansion-site span.
-Primitive commands differ. Ink that a built-in command draws itself (the rule
-of `\frac`/`\over`, the radical of `\sqrt`, accents, and over/under lines and
-braces) belongs to the command token. So `tex[R"\over"]` selects the fraction
-bar and `tex[R"\sqrt"]` the radical sign, never argument glyphs, as in the
-Reference (fmn-tex `KEYWORD_INK_COMMANDS`).
+Built-in construction commands own the ink they draw. Selecting `\binom` or
+`\choose` selects both parentheses, `\boxed` selects its four frame rules,
+and `\cancel` selects the strike. Selecting `\xrightarrow` selects the arrow
+shaft and head as one drawn path. The labels, numerator, denominator and other
+arguments keep their own spans. A nested fraction has its own bar, including
+inside a matrix cell, a `\left`/`\right` group, or the degree of a radical.
+For example, `Tex(r"\sqrt[a\over b]{x}")[r"\sqrt"]` selects the radical sign
+and its overbar. The same expression's `r"\over"` selects the degree's fraction
+bar. Color maps and matching animations use these selections in emission order.
 
 A single-use numeric macro argument can become a live readout without removing
 generated ink around it. When one argument is expanded into multiple displayed

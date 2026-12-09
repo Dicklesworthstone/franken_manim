@@ -270,6 +270,66 @@ fn a_command_keyword_selects_the_ink_it_draws() {
 }
 
 #[test]
+fn selecting_a_construction_preserves_its_arguments_and_dvi_piece_order() {
+    let engine = engine();
+    for (source, keyword, owned) in [
+        (r"\binom{n}{k}", r"\binom", vec![0, 3]),
+        (r"\tbinom{n}{k}", r"\tbinom", vec![0, 3]),
+        (r"\dbinom{n}{k}", r"\dbinom", vec![0, 3]),
+        (r"{n\choose k}", r"\choose", vec![0, 3]),
+        (r"\genfrac{[}{]}{1pt}{}{n}{k}", r"\genfrac", vec![0, 2, 4]),
+        (r"\boxed{n+k}", r"\boxed", vec![0, 1, 5, 6]),
+        (r"\cancel{n+k}", r"\cancel", vec![0]),
+        (r"\bcancel{n+k}", r"\bcancel", vec![0]),
+        (r"\xcancel{n+k}", r"\xcancel", vec![0]),
+        (r"\xrightarrow[k]{n}", r"\xrightarrow", vec![1]),
+        (r"\xmapsto[k]{n}", r"\xmapsto", vec![1]),
+    ] {
+        let t = engine.typeset(Mode::Math(Style::Display), source).unwrap();
+        assert_eq!(t.occurrences(keyword), [owned.clone()], "{source}");
+        for argument in ["n", "k"] {
+            let selected: Vec<_> = t.occurrences(argument).into_iter().flatten().collect();
+            assert_eq!(selected.len(), 1, "{source}: {argument}");
+            assert!(!owned.contains(&selected[0]), "{source}: {argument}");
+        }
+        let cached = Typeset::from_bytes(&t.to_bytes().unwrap()).unwrap();
+        assert_eq!(cached.occurrences(keyword), [owned], "{source}");
+    }
+}
+
+#[test]
+fn fraction_operators_only_own_ink_in_their_math_list() {
+    let engine = engine();
+    let math = |source: &str| engine.typeset(Mode::Math(Style::Display), source).unwrap();
+    let nested = math(r"{\left(a\over b\right)\over c}");
+    assert_eq!(nested.occurrences(r"\over"), [vec![2], vec![5]]);
+    let chosen = math(r"{\left(a\over b\right)\choose c}");
+    assert_eq!(chosen.occurrences(r"\over"), [vec![3]]);
+    assert_eq!(chosen.occurrences(r"\choose"), [vec![0, 7]]);
+    // The default physics pack makes ordinary punctuation an argument.
+    // Its inner fraction still has its own native span and DVI position.
+    let sine = math(r"{\sin(a\over b)\over c}");
+    assert_eq!(sine.occurrences(r"\over"), [vec![5], vec![8]]);
+    let exponential = math(r"{\exp(a\over b)\choose c}");
+    assert_eq!(exponential.occurrences(r"\over"), [vec![6]]);
+    assert_eq!(exponential.occurrences(r"\choose"), [vec![0, 10]]);
+    let inside = math(r"{a\over\left(b\choose c\right)}");
+    assert_eq!(kinds(&inside, r"\over"), ["rule"]);
+    assert_eq!(kinds(&inside, r"\choose"), ["glyph", "glyph"]);
+    let matrix = math(r"\begin{bmatrix}a\over b\end{bmatrix}");
+    assert_eq!(matrix.occurrences(r"\over"), [vec![2]]);
+    let root = math("\\sqrt % literal ] and \\choose\n [a\\over b]{x}");
+    assert_eq!(root.occurrences(r"\over"), [vec![1]]);
+    assert_eq!(root.occurrences(r"\sqrt"), [vec![3, 4]]);
+    assert!(kinds(&root, r"\choose").is_empty());
+    let arrow = math(r"\xrightarrow[a\over b]{x}");
+    assert_eq!(kinds(&arrow, r"\xrightarrow"), ["path"]);
+    assert_eq!(kinds(&arrow, r"\over"), ["rule"]);
+    // An ordinary '[' opens no math group and may belong to the numerator.
+    assert_eq!(kinds(&math(r"[a\over b]"), r"\over"), ["rule"]);
+}
+
+#[test]
 fn textext_mode_typesets_the_mainland_contract() {
     let e = engine();
     let t = e

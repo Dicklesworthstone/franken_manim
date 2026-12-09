@@ -239,6 +239,17 @@ pub const KEYWORD_INK_COMMANDS: &[&str] = &[
     "dfrac",
     "tfrac",
     "cfrac",
+    "genfrac",
+    "binom",
+    "dbinom",
+    "tbinom",
+    "choose",
+    "boxed",
+    "cancel",
+    "bcancel",
+    "xcancel",
+    "xrightarrow",
+    "xmapsto",
     "sqrt",
     "over",
     "overline",
@@ -261,54 +272,138 @@ pub const KEYWORD_INK_COMMANDS: &[&str] = &[
     "overleftarrow",
 ];
 
-/// The keyword token that owns a primitive drawn by one of
-/// [`KEYWORD_INK_COMMANDS`], if its span is that command's whole construct:
-/// a top-level infix `\over` (whose group span can begin with another
-/// command, as in `{\sqrt{x} \over 2}`), else a prefix command at the span's
-/// start.
-fn keyword_ink_span(source: &str, span: Span) -> Option<Span> {
-    let text = source.get(span.start..span.end)?;
-    let token_at = |offset: usize| -> Option<&str> {
-        let name = text.get(offset + 1..)?;
-        let len = name.bytes().take_while(u8::is_ascii_alphabetic).count();
-        (text.as_bytes().get(offset) == Some(&b'\\') && len > 0).then(|| &name[..len])
-    };
-    if let Some(infix) = infix_over(text, &token_at) {
-        let start = span.start + infix;
-        return Some(Span::new(start, start + "\\over".len()));
-    }
-    let name = token_at(0)?;
-    (name != "over" && KEYWORD_INK_COMMANDS.contains(&name) && text.len() > 1 + name.len())
-        .then(|| Span::new(span.start, span.start + 1 + name.len()))
+/// A fraction keyword belongs to its innermost native construct. Some
+/// preambles turn punctuation into argument delimiters (for example,
+/// `\sin(...)` in the physics pack). The layout records those argument
+/// boundaries even though the original characters have no TeX braces.
+struct FractionKeyword {
+    token: Span,
+    owner_bytes: usize,
 }
 
-/// The byte offset of a `\over` at brace depth 0 in `text`.
-fn infix_over<'a>(text: &'a str, token_at: &dyn Fn(usize) -> Option<&'a str>) -> Option<usize> {
-    let mut depth = 0_i32;
+fn fraction_keywords(source: &str, layout: &Layout) -> Result<Vec<FractionKeyword>, TypesetError> {
+    let mut keywords = Vec::new();
+    for (start, _) in source.match_indices('\\') {
+        let name = control_word(&source[start + 1..]);
+        if matches!(name, "over" | "choose") {
+            keywords
+                .try_reserve(1)
+                .map_err(|error| TypesetError::AllocationFailed {
+                    context: "fraction keywords",
+                    requested: keywords.len() + 1,
+                    error,
+                })?;
+            keywords.push(FractionKeyword {
+                token: Span::new(start, start + 1 + name.len()),
+                owner_bytes: usize::MAX,
+            });
+        }
+    }
+    if keywords.is_empty() {
+        return Ok(keywords);
+    }
+    let spans = layout
+        .glyphs
+        .iter()
+        .map(|g| g.span)
+        .chain(layout.rules.iter().map(|r| r.span))
+        .chain(layout.paths.iter().map(|p| p.span));
+    for span in spans {
+        let first = keywords.partition_point(|k| k.token.start < span.start);
+        for keyword in keywords[first..]
+            .iter_mut()
+            .take_while(|k| k.token.end <= span.end)
+        {
+            keyword.owner_bytes = keyword.owner_bytes.min(span.len());
+        }
+    }
+    Ok(keywords)
+}
+
+/// The keyword token that owns a construct's own ink. An infix fraction
+/// can start with another command, as in `{\sqrt{x} \over 2}`.
+fn keyword_ink_span(source: &str, span: Span, keywords: &[FractionKeyword]) -> Option<Span> {
+    let text = source.get(span.start..span.end)?;
+    let first = keywords.partition_point(|k| k.token.start < span.start);
+    let past = keywords.partition_point(|k| k.token.end <= span.end);
+    if let Some(within) = keywords.get(first..past)
+        && !within.is_empty()
+        && let Some(infix) = infix_fraction(text, |offset| {
+            within
+                .binary_search_by_key(&(span.start + offset), |k| k.token.start)
+                .is_ok_and(|index| within[index].owner_bytes == span.len())
+        })
+    {
+        return Some(Span::new(span.start + infix.start, span.start + infix.end));
+    }
+    let name = control_word(text.strip_prefix('\\')?);
+    (!matches!(name, "over" | "choose")
+        && KEYWORD_INK_COMMANDS.contains(&name)
+        && text.len() > 1 + name.len())
+    .then(|| Span::new(span.start, span.start + 1 + name.len()))
+}
+
+fn control_word(after_slash: &str) -> &str {
+    let len = after_slash
+        .bytes()
+        .take_while(u8::is_ascii_alphabetic)
+        .count();
+    &after_slash[..len]
+}
+
+/// Locate a fraction separator in this math list. Grouped arguments,
+/// \left/\right pairs, environment cells, and the optional math argument
+/// of a radical or labelled arrow each have their own fraction list.
+/// A literal opening bracket in mathematics does not start one.
+fn infix_fraction(text: &str, owns: impl Fn(usize) -> bool) -> Option<Span> {
+    let mut closers = Vec::new();
+    let mut optional_argument = false;
     let mut index = 0;
     let bytes = text.as_bytes();
     while index < bytes.len() {
         match bytes[index] {
             b'%' => {
-                // The native lexer discards the entire comment, including
-                // braces and control words that would otherwise claim ink.
-                index += bytes[index..].iter().position(|&b| b == b'\n')?;
+                index += bytes[index..].iter().position(|&b| b == b'\n')? + 1;
+                continue;
             }
-            b'{' => depth += 1,
-            b'}' => depth -= 1,
+            b if b.is_ascii_whitespace() => {
+                index += 1;
+                continue;
+            }
             b'\\' => {
-                if let Some(name) = token_at(index) {
-                    if depth == 0 && name == "over" {
-                        return Some(index);
+                let name = control_word(&text[index + 1..]);
+                match name {
+                    "over" | "choose" if closers.is_empty() && owns(index) => {
+                        return Some(Span::new(index, index + 1 + name.len()));
                     }
-                    index += name.len();
-                } else {
-                    // A control symbol (\{, \\, \,): skip its character.
-                    index += 1;
+                    "left" => closers.push(b'r'),
+                    "begin" => closers.push(b'e'),
+                    "right" if closers.last() == Some(&b'r') => {
+                        closers.pop();
+                    }
+                    "end" if closers.last() == Some(&b'e') => {
+                        closers.pop();
+                    }
+                    _ => {}
                 }
+                optional_argument = matches!(name, "sqrt" | "xrightarrow" | "xmapsto");
+                // A control symbol consumes the character after its backslash,
+                // including escaped braces, percent signs and backslashes.
+                index += 1 + if name.is_empty() {
+                    text[index + 1..].chars().next().map_or(0, char::len_utf8)
+                } else {
+                    name.len()
+                };
+                continue;
+            }
+            b'{' => closers.push(b'}'),
+            b'[' if optional_argument => closers.push(b']'),
+            closer @ (b'}' | b']') if closers.last() == Some(&closer) => {
+                closers.pop();
             }
             _ => {}
         }
+        optional_argument = false;
         index += 1;
     }
     None
@@ -397,6 +492,7 @@ impl Typeset {
     /// aggregated, or [`TypesetError::AllocationFailed`] if the canonical
     /// submobject table cannot be reserved.
     pub fn new(source: String, mut layout: Layout) -> Result<Self, TypesetError> {
+        let keywords = fraction_keywords(&source, &layout)?;
         let spans = layout
             .glyphs
             .iter_mut()
@@ -404,7 +500,7 @@ impl Typeset {
             .chain(layout.rules.iter_mut().map(|rule| &mut rule.span))
             .chain(layout.paths.iter_mut().map(|path| &mut path.span));
         for span in spans {
-            if let Some(keyword) = keyword_ink_span(&source, *span) {
+            if let Some(keyword) = keyword_ink_span(&source, *span, &keywords) {
                 *span = keyword;
             }
         }
