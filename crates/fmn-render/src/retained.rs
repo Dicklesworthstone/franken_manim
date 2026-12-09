@@ -1353,16 +1353,10 @@ fn camera_world_resource(
 ) -> Result<Option<Arc<CameraWorldResource>>, RetainedFrameRendererError> {
     let geometry = match entry.render_primitive() {
         RenderPrimitive::Vector => return Ok(None),
-        RenderPrimitive::SurfaceGrid { resolution } => {
-            CameraWorldGeometry::Mesh(surface_mesh(stage, mob, Some(resolution))?)
-        }
-        RenderPrimitive::CameraSortedSurfaceGrid { resolution } => CameraWorldGeometry::Mesh(
-            surface_mesh(stage, mob, Some(resolution))?.always_sort_to_camera(),
-        ),
-        RenderPrimitive::CameraSortedTriangleMesh => {
-            CameraWorldGeometry::Mesh(surface_mesh(stage, mob, None)?.always_sort_to_camera())
-        }
-        RenderPrimitive::TriangleMesh => CameraWorldGeometry::Mesh(surface_mesh(stage, mob, None)?),
+        RenderPrimitive::SurfaceGrid { .. }
+        | RenderPrimitive::CameraSortedSurfaceGrid { .. }
+        | RenderPrimitive::CameraSortedTriangleMesh
+        | RenderPrimitive::TriangleMesh => CameraWorldGeometry::Mesh(surface_mesh(stage, mob)?),
         RenderPrimitive::DotCloud => CameraWorldGeometry::Dots(dot_draws(stage, mob)?),
         RenderPrimitive::ImageQuad => {
             let image =
@@ -1500,11 +1494,7 @@ fn normalized_or_zero(value: Vec3) -> Vec3 {
     }
 }
 
-fn surface_mesh(
-    stage: &Stage,
-    mob: Mob,
-    resolution: Option<(usize, usize)>,
-) -> Result<SurfaceMesh, RetainedFrameRendererError> {
+pub(crate) fn surface_mesh(stage: &Stage, mob: Mob) -> Result<SurfaceMesh, RetainedFrameRendererError> {
     let entry = stage
         .get(mob)
         .ok_or(RetainedFrameRendererError::InvalidPrimitive {
@@ -1592,7 +1582,7 @@ fn surface_mesh(
         };
         vertices.push(vertex);
     }
-    let mut mesh = match resolution {
+    let mut mesh = match entry.render_primitive().surface_resolution() {
         Some((nu, nv)) => {
             if nu.checked_mul(nv) != Some(records) {
                 return Err(RetainedFrameRendererError::InvalidPrimitive {
@@ -1646,7 +1636,11 @@ fn surface_mesh(
             low[axis] * 0.5 + high[axis] * 0.5
         }));
     }
-    Ok(mesh)
+    Ok(if camera_sorted {
+        mesh.always_sort_to_camera()
+    } else {
+        mesh
+    })
 }
 
 fn image_mesh(stage: &Stage, mob: Mob) -> Result<SurfaceMesh, RetainedFrameRendererError> {
@@ -1975,7 +1969,7 @@ mod tests {
         let mut stage = Stage::new();
         let mob = stage.add(masked);
         stage.add_to_scene(mob).unwrap();
-        let mesh = surface_mesh(&stage, mob, Some((2, 2))).unwrap();
+        let mesh = surface_mesh(&stage, mob).unwrap();
         assert_eq!(mesh.indices(), &[1, 2, 3]);
         let mut reference = Stage::new();
         let expected = reference.add(expected);

@@ -15,6 +15,7 @@ mod clipped;
 mod curves;
 mod dots;
 mod images;
+mod surfaces;
 
 /// Geometry admitted to a vector document, counting repeated placements.
 #[derive(Clone, Copy, Debug)]
@@ -39,6 +40,8 @@ pub enum SvgProjectionError {
     Unsupported(&'static str),
     /// A shape/point count exceeded the caller's vector budget.
     GeometryLimit,
+    /// Native surface topology or geometry could not be prepared.
+    Surface(crate::RetainedFrameRendererError),
     /// A detached record or path operation failed.
     Stage(StageError),
     /// The camera could not clip a native vector path.
@@ -55,6 +58,7 @@ impl fmt::Display for SvgProjectionError {
             }
             Self::GeometryLimit => f.write_str("SVG export: vector geometry budget exceeded"),
             Self::Camera(error) => write!(f, "SVG export: {error}"),
+            Self::Surface(error) => write!(f, "SVG export: {error}"),
             Self::Stage(error) => write!(f, "SVG export: {error}"),
             Self::Allocation(error) => write!(f, "SVG export: {error}"),
         }
@@ -64,6 +68,7 @@ impl fmt::Display for SvgProjectionError {
 impl std::error::Error for SvgProjectionError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
+            Self::Surface(error) => Some(error),
             Self::Stage(error) => Some(error),
             Self::Camera(error) => Some(error),
             Self::Allocation(error) => Some(error),
@@ -147,8 +152,12 @@ impl GeometryBudget {
 /// planes, lighting, depth testing, dot glow and varying paint/width require
 /// raster output. Native sRGB image quads retain their resource, UVs and
 /// uniform opacity under affine camera projection; genuinely projective
-/// images and image clipping require raster output. Every failure leaves the
-/// input Stage unchanged.
+/// images and image clipping require raster output.
+///
+/// Unlit flat-painted triangle meshes and UV grids become translucent or
+/// opaque vector faces in the captured camera’s painter order. Clipping uses
+/// the same world and camera planes as the raster renderer. Textured surfaces,
+/// depth tests and interpolated vertex colors require raster output.
 pub fn project_svg_stage(
     stage: &Stage,
     camera: &Camera,
@@ -176,14 +185,15 @@ pub fn project_svg_stage(
             .get(source)
             .ok_or(StageError::StaleHandle)?
             .render_primitive();
-        if matches!(
-            primitive,
-            RenderPrimitive::DotCloud | RenderPrimitive::ImageQuad
-        ) {
-            let family = if primitive == RenderPrimitive::ImageQuad {
-                images::project(stage, source, camera, &mut budget, &mut projected)?
-            } else {
-                dots::project(stage, source, camera, &mut budget, &mut projected)?
+        if primitive != RenderPrimitive::Vector {
+            let family = match primitive {
+                RenderPrimitive::ImageQuad => {
+                    images::project(stage, source, camera, &mut budget, &mut projected)?
+                }
+                RenderPrimitive::DotCloud => {
+                    dots::project(stage, source, camera, &mut budget, &mut projected)?
+                }
+                _ => surfaces::project(stage, source, camera, &mut budget, &mut projected)?,
             };
             roots.try_reserve(family.roots.len())?;
             roots.extend_from_slice(&family.roots);
@@ -261,14 +271,6 @@ fn admitted_sequence(stage: &Stage, limits: SvgLimits) -> Result<Vec<Mob>, SvgPr
             if points > limits.max_points {
                 return Err(SvgProjectionError::GeometryLimit);
             }
-            if !matches!(
-                entry.render_primitive(),
-                RenderPrimitive::Vector | RenderPrimitive::DotCloud | RenderPrimitive::ImageQuad
-            ) {
-                return Err(unsupported(
-                    "only quadratic vector families, hard dots and affine image quads are supported",
-                ));
-            }
             let uniforms = entry.uniforms();
             if uniforms.depth_test || uniforms.shading != [0.0; 3] {
                 return Err(unsupported("depth tests and lighting require Lumen"));
@@ -286,7 +288,7 @@ fn admitted_sequence(stage: &Stage, limits: SvgLimits) -> Result<Vec<Mob>, SvgPr
                     return Err(unsupported("clipped image quads require Lumen"));
                 }
                 images::validate(entry)?;
-            } else {
+            } else if entry.render_primitive() == RenderPrimitive::Vector {
                 for (name, width) in [("fill_rgba", 4), ("stroke_rgba", 4), ("stroke_width", 1)] {
                     let values = entry
                         .buffer

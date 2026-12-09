@@ -3905,6 +3905,25 @@ fn compile_surface<'a>(
     compile_surface_on(camera, projection, draw, budget, 1)
 }
 
+/// Final screen-space triangles in painter order, using the same placement,
+/// clipping and face sorting as the camera renderer. Only geometry is built.
+pub(crate) fn surface_triangles_for_svg(
+    camera: &Camera,
+    draw: SurfaceDraw<'_>,
+    max_triangles: usize,
+) -> Result<ProjectedRows<RasterTriangle>, ThreeDError> {
+    let limits = ThreeDPreparationLimits::default();
+    let mut budget = PreparationBudget::new(ThreeDPreparationLimits {
+        max_raster_triangles: limits.max_raster_triangles.min(max_triangles as u64),
+        ..limits
+    });
+    let result = compile_surface(camera, &camera.projection(), draw, &mut budget)?;
+    let ProjectedPrimitive::Triangles { triangles, .. } = result.primitive else {
+        unreachable!("surface compilation produces only triangles")
+    };
+    Ok(triangles)
+}
+
 /// [`compile_surface`], its faces compiled on up to `threads` threads when
 /// it has at least [`PARALLEL_SURFACE_FACES`] ([`compile_faces_round`]):
 /// every row, every charge and any error are the one-thread compile's.
