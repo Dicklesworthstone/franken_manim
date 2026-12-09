@@ -22,6 +22,9 @@
 //! the decoded pixels into Marionette's durable, content-addressed image
 //! resource. Lumen interns repeated resources and consumes these same UVs.
 
+mod gif_playback;
+pub use gif_playback::GifPlayback;
+
 use fmn_codec::png::ColorIntent;
 use fmn_codec::{JpegError, JpegLimits, PngError, PngLimits, decode_jpeg, decode_png};
 use fmn_core::constants::{DL, DR, UL, UR};
@@ -41,7 +44,7 @@ pub enum ImageError {
     PairedResource,
     /// The PNG decoder refused the input.
     Png(PngError),
-    /// The GIF decoder refused the first raster.
+    /// The GIF decoder refused the input.
     Gif(fmn_codec::GifDecodeError),
     /// The JPEG decoder refused the input.
     Jpeg(JpegError),
@@ -187,12 +190,16 @@ impl ImageMobject {
         if resource.dark_image().is_some() {
             return Err(ImageError::PairedResource);
         }
-        Ok(Self {
+        Ok(Self::from_single_resource(resource))
+    }
+
+    fn from_single_resource(resource: ImageResource) -> Self {
+        Self {
             resource,
             height: DEFAULT_IMAGE_HEIGHT,
             opacity: 1.0,
             z_index: 0,
-        })
+        }
     }
 
     /// The scene-space height (`height=`; default 4.0).

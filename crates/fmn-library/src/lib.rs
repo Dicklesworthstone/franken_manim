@@ -166,7 +166,7 @@ pub use graphs::{
     DEFAULT_MAX_SAMPLES, FunctionGraph, GraphError, ImplicitFunction, ParametricCurve,
     SamplingBudget, SamplingError,
 };
-pub use image::{DEFAULT_IMAGE_HEIGHT, ImageError, ImageMobject};
+pub use image::{DEFAULT_IMAGE_HEIGHT, GifPlayback, ImageError, ImageMobject};
 pub use line::{Arrow, DashedLine, Elbow, Line, StrokeArrow, tangent_line, vector};
 #[cfg(feature = "atlas-providers")]
 pub use markdown::{LaidBlock, Markdown, MarkdownMobject, heading_factor};

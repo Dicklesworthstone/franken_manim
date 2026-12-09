@@ -76,6 +76,17 @@ class GifPlaybackTests(unittest.TestCase):
             np.testing.assert_array_equal(clip.mobject.get_pixel_array(), pixels(color))
         clip.finish()
 
+    def test_encoded_centiseconds_do_not_add_a_rounded_up_capture(self):
+        class OriginalDuration(m.Scene):
+            def construct(self):
+                self.play(GifPlayback(GIF))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "sequence"
+            receipt = OriginalDuration().render(output, format="png_sequence", fps=100,
+                                                resolution=(24,16), threads=1)
+            self.assertEqual(receipt.frame_count, 16)
+            self.assertEqual(len(list(output.glob("*.png"))), 16)
+
     def test_scene_records_distinct_frames(self):
         class MovingPicture(m.Scene):
             def construct(self):

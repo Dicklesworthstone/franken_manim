@@ -64,8 +64,15 @@ def install_raster_animation(native):
             if image is None:
                 image = Image(self._gif_frames[0], height=4.0 if height is None else height)
                 image.image_path = self._gif_path
-            if kwargs.get("run_time_frames") is None:
-                kwargs.setdefault("run_time", self._gif_ends[-1] * self.cycles / 100.0)
+            if kwargs.get("run_time_frames") is None and "run_time" not in kwargs:
+                ticks = self._gif_ends[-1] * self.cycles
+                seconds = ticks / 100.0
+                # Choreo schedules the exact ceiling of binary seconds. An
+                # upward-rounded decimal duration must not add a capture.
+                numerator, denominator = seconds.as_integer_ratio()
+                if numerator * 100 > ticks * denominator:
+                    seconds = math.nextafter(seconds, 0.0)
+                kwargs["run_time"] = seconds
             kwargs.setdefault("rate_func", g["_linear_rate"])
             super().__init__(image, **kwargs)
 

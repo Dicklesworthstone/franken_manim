@@ -70,7 +70,7 @@ pub use fmn_library::{
     ControlMobject, ControlPanel, ControlPanelMobject, CoordinateFrame, CoordinateFrameError,
     CoordinateSystem, Cube, CubicBezier, Cylinder, DashedLine, DecimalMatrix, DecimalNumber,
     DecimalValue, Disk3D, Dodecahedron, Dot, DotCloud, Elbow, Ellipse, EnableDisableButton,
-    FlowAlongEdges, FunctionGraph, GraphAnimationError, GraphFlowConfig, GraphLayout,
+    FlowAlongEdges, FunctionGraph, GifPlayback, GraphAnimationError, GraphFlowConfig, GraphLayout,
     GraphTraversal, GraphTraversalConfig, ImageMobject, ImplicitFunction, Integer, IntegerMatrix,
     LayerKind, LayerSpec, LayoutTransition, Line, Line3D, LineAlign, LinearNumberSlider,
     LiveCoordinateSystem, Markdown, MarkdownMobject, MarkupText, Matrix, MatrixMobject,

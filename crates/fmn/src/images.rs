@@ -4,7 +4,20 @@
 //! [`PreparedImage::mobject`] to a [`crate::Stage`]. PNG, JPEG and GIF use the native
 //! codecs. BMP, WebP and TIFF require an explicitly supplied
 //! [`FfmpegCapability`]; enabling a Cargo feature alone never authorizes a
-//! process here. Animated inputs select their first frame.
+//! process here. This loader selects the first frame of animated inputs.
+//! Use [`fmn_library::GifPlayback`] to play a complete GIF on the scene clock.
+//!
+//! ```
+//! use fmn::prelude::*;
+//!
+//! fn play_gif(stage: &mut Stage<'_>, encoded: &[u8]) -> fmn::Result<()> {
+//!     let clip = GifPlayback::from_bytes(encoded)?.with_cycles(2)?;
+//!     let image = stage.add(clip.first_image().with_height(3.0))?;
+//!     let animation = clip.play_on(stage.arena(), image)?;
+//!     stage.play(animation)?;
+//!     Ok(())
+//! }
+//! ```
 //!
 //! A receipt identifies the exact input bytes and immutable decoded pixels.
 //! It is not a complete scene input-closure manifest, and is not automatically
