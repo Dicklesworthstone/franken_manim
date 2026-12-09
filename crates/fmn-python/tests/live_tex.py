@@ -1,6 +1,8 @@
 """Live numeric TeX acceptance through real native mobjects and rendering."""
 from __future__ import annotations
 
+import copy
+import pickle
 import unittest
 
 import manimlib as m
@@ -109,6 +111,256 @@ class LiveTexAcceptance(unittest.TestCase):
         decimals[0].set_value(8.25)
         self.assertEqual(decimals[1].get_value(), 1)
         self.assertIsInstance(tex.make_number_changeable("2.00"), m.DecimalNumber)
+        self.assert_map(tex)
+
+
+    def test_symbolic_slots_accept_independent_real_and_complex_initial_values(self):
+        scene = m.Scene()
+        tex = m.Tex("x+z+x", color=m.RED)
+        scene.add(tex)
+        roots = list(scene.mobjects)
+        first_x = list(tex.get_part_by_tex("x"))
+        real = tex.make_value_changeable("x", 1.25, index=-1)
+        complex_value = tex.make_value_changeable("z", np.complex128(2 - 3j))
+        self.assertEqual(tex.string, r"x+\decimalmob+\decimalmob")
+        self.assertEqual(list(tex.get_part_by_tex("x")), first_x)
+        self.assertEqual(list(scene.mobjects), roots)
+        self.assertEqual(real.get_value(), 1.25)
+        self.assertEqual(real.get_tex(), "1.25")
+        self.assertEqual(complex_value.get_value(), 2 - 3j)
+        self.assertEqual(complex_value.get_tex(), "2.00–3.00i")
+        self.assertEqual((real.get_color(), complex_value.get_color()), (m.RED, m.RED))
+        scene.play(m.ChangeDecimalToValue(real, 8.5),
+                   m.ChangeDecimalToValue(complex_value, -4j), run_time=2 / 30)
+        self.assertEqual(real.get_value(), 8.5)
+        self.assertEqual(complex_value.get_value(), -4j)
+        self.assertIs(tex.get_part_by_tex(r"\decimalmob", 0)[0], complex_value)
+        self.assertIs(tex.get_part_by_tex(r"\decimalmob", 1)[0], real)
+        self.assert_map(tex)
+
+    def test_explicit_value_formatting_does_not_parse_the_selector(self):
+        tex = m.Tex("3.000+x")
+        complex_value = tex.make_value_changeable("3.000", 1 + 2j)
+        self.assertEqual(complex_value.get_tex(), "1.00+2.00i")
+        exact = 9_007_199_254_740_993
+        integer = tex.make_value_changeable("x", exact, num_decimal_places=0,
+                                           group_with_commas=False)
+        self.assertIsInstance(integer.get_value(), int)
+        self.assertEqual(integer.get_value(), exact)
+        self.assertEqual(integer.get_tex(), "9007199254740993")
+        self.assert_map(tex)
+
+    def test_all_symbolic_slots_are_independent_in_source_order(self):
+        for use_plural in (False, True):
+            with self.subTest(use_plural=use_plural):
+                tex = m.Tex("z+x+z")
+                untouched = list(tex.get_part_by_tex("x"))
+                if use_plural:
+                    numbers = tex.make_values_changeable("z", 1 + 2j, num_decimal_places=1)
+                else:
+                    numbers = tex.make_value_changeable("z", 1 + 2j, replace_all=True,
+                                                       num_decimal_places=1)
+                self.assertIsInstance(numbers, m.VGroup)
+                self.assertEqual(len(numbers), 2)
+                self.assertIsNot(numbers[0], numbers[1])
+                self.assertEqual([number.get_tex() for number in numbers], ["1.0+2.0i"] * 2)
+                self.assertIs(tex.get_part_by_tex(r"\decimalmob", 0)[0], numbers[0])
+                self.assertIs(tex.get_part_by_tex(r"\decimalmob", 1)[0], numbers[1])
+                self.assertEqual(list(tex.get_part_by_tex("x")), untouched)
+                numbers[0].set_value(7j)
+                self.assertEqual(numbers[1].get_value(), 1 + 2j)
+                self.assert_map(tex)
+
+    def test_explicit_selector_validation_and_absence_never_change_source(self):
+        tex = m.Tex("x+y")
+        before = metadata(tex), identities(tex)
+        for selector, index, error in ((None, 0, TypeError), (1, 0, TypeError),
+                                      ("", 0, ValueError), ("absent", 0, IndexError),
+                                      ("x", 1, IndexError), ("x", -2, IndexError),
+                                      ("x", .5, TypeError)):
+            with self.subTest(selector=selector, index=index), self.assertRaises(error):
+                tex.make_value_changeable(selector, 1 + 2j, index=index)
+            self.assertEqual((metadata(tex), identities(tex)), before)
+        for numbers in (tex.make_values_changeable("absent", 1 + 2j),
+                        tex.make_value_changeable("absent", 1 + 2j, replace_all=True)):
+            self.assertIsInstance(numbers, m.VGroup)
+            self.assertEqual(len(numbers), 0)
+        self.assertEqual((metadata(tex), identities(tex)), before)
+
+    def test_invalid_explicit_initial_values_leave_all_native_ink_untouched(self):
+        tex = m.Tex("z+z", color=m.BLUE)
+        before = metadata(tex), identities(tex)
+        points = [member.get_points().copy() for member in tex.get_family()]
+        for value in (float("nan"), float("inf"), -float("inf"),
+                      complex(float("nan"), 1), complex(1, float("inf")),
+                      np.complex128(complex(0, float("nan"))), "not a number", object()):
+            with self.subTest(value=value), self.assertRaises((TypeError, ValueError)):
+                tex.make_values_changeable("z", value)
+            self.assertEqual((metadata(tex), identities(tex)), before)
+            self.assertEqual(len(tex.get_family()), len(points))
+            for member, original in zip(tex.get_family(), points):
+                np.testing.assert_array_equal(member.get_points(), original)
+
+    def test_later_value_preparation_failure_keeps_all_occurrences_unbound(self):
+        class FailsSecondConversion:
+            calls = 0
+
+            def __float__(self):
+                self.calls += 1
+                return 1.25 if self.calls == 1 else float("nan")
+
+        tex = m.Tex("z+z")
+        before = metadata(tex), identities(tex)
+        value = FailsSecondConversion()
+        with self.assertRaisesRegex(ValueError, "finite"):
+            tex.make_values_changeable("z", value)
+        self.assertEqual(value.calls, 2)
+        self.assertEqual((metadata(tex), identities(tex)), before)
+        self.assertEqual(len(tex.get_parts_by_tex("z")), 2)
+
+    def test_symbolic_utf8_and_cross_parent_source_spans_remain_selectable(self):
+        tex = m.TexText("é $z$ τέλος $w$")
+        first = tex.make_value_changeable("é", 2.5)
+        last = tex.make_value_changeable("w", -3j)
+        self.assertEqual((first.get_value(), last.get_value()), (2.5, -3j))
+        self.assertTrue(len(tex.get_part_by_tex("τέλος")))
+        self.assertTrue(len(tex.get_part_by_tex("z")))
+        self.assert_map(tex)
+
+        grouped = group_at(JoinedTex("a=z", "w", "+x"), 3)
+        parents = list(grouped.submobjects)
+        readout = grouped.make_value_changeable("zw", 4 + 5j)
+        self.assertEqual(grouped.tex_strings, [r"a=\decimalmob", "", "+x"])
+        self.assertEqual(list(grouped.submobjects), parents)
+        self.assertEqual(identities(grouped).count(readout), 1)
+        grouped.make_value_changeable("x", 7.5)
+        self.assert_map(grouped)
+
+    def test_symbolic_splice_failure_runs_authored_parent_rollback(self):
+        tex = group_at(JoinedTex("a=z", "w+x"), 3)
+        parents = list(tex.submobjects)
+        before = metadata(tex), identities(tex)
+        old_children = [list(parent.submobjects) for parent in parents]
+        native_set = parents[1].set_submobjects
+        sentinel = RuntimeError("authored symbolic splice failed after native mutation")
+        calls = []
+
+        def failing_once(children):
+            result = native_set(children)
+            calls.append(tuple(children))
+            if len(calls) == 1:
+                raise sentinel
+            return result
+
+        parents[1].set_submobjects = failing_once
+        self.addCleanup(parents[1].__dict__.pop, "set_submobjects", None)
+        with self.assertRaises(RuntimeError) as caught:
+            tex.make_value_changeable("zw", 1 + 2j)
+        self.assertIs(caught.exception, sentinel)
+        self.assertEqual((metadata(tex), identities(tex)), before)
+        self.assertEqual([list(parent.submobjects) for parent in parents], old_children)
+        self.assertEqual(len(calls), 2)
+        self.assertIsInstance(tex.make_value_changeable("zw", 1 + 2j), m.DecimalNumber)
+        self.assert_map(tex)
+
+    def test_symbolic_live_slots_survive_copy_deepcopy_and_pickle(self):
+        for duplicate in (lambda obj: obj.copy(), copy.deepcopy,
+                          lambda obj: pickle.loads(pickle.dumps(obj))):
+            with self.subTest(duplicate=duplicate.__name__):
+                tex = m.Tex("z+w", color=m.GREEN)
+                original = tex.make_value_changeable("z", 1 + 2j, num_decimal_places=1)
+                clone = duplicate(tex)
+                copied = clone.get_part_by_tex(r"\decimalmob")[0]
+                self.assertIsInstance(copied, m.DecimalNumber)
+                self.assertIsNot(copied, original)
+                self.assertEqual(copied.get_value(), 1 + 2j)
+                copied.set_value(-4j)
+                self.assertEqual(copied.get_tex(), "–4.0i")
+                self.assertEqual(original.get_value(), 1 + 2j)
+                self.assertEqual(copied.get_color(), m.GREEN)
+                following = clone.make_value_changeable("w", 5.5)
+                self.assertIsInstance(following, m.DecimalNumber)
+                self.assertTrue(len(tex.get_part_by_tex("w")))
+                self.assert_map(tex)
+                self.assert_map(clone)
+
+
+    def test_partial_primitive_source_selections_refuse_before_value_conversion(self):
+        class MustNotConvert:
+            calls = 0
+
+            def __float__(self):
+                self.calls += 1
+                raise AssertionError("source ownership must be checked before numeric construction")
+
+        for source, selector, preamble in (
+            (r"x\alpha", r"x\al", ""),
+            (r"\alpha+x", "pha+x", ""),
+            (r"x\al+x\alpha", r"x\al", r"\newcommand{\al}{a}"),
+            (r"pha+x+\alpha+x", "pha+x", ""),
+        ):
+            with self.subTest(source=source, selector=selector):
+                tex = m.Tex(source, additional_preamble=preamble)
+                before = metadata(tex), identities(tex)
+                points = [member.get_points().copy() for member in tex.get_family()]
+                value = MustNotConvert()
+                with self.assertRaisesRegex(ValueError, "indivisible"):
+                    tex.make_values_changeable(selector, value)
+                self.assertEqual(value.calls, 0)
+                self.assertEqual((metadata(tex), identities(tex)), before)
+                self.assertEqual(len(tex.get_family()), len(points))
+                for member, original in zip(tex.get_family(), points):
+                    np.testing.assert_array_equal(member.get_points(), original)
+
+    def test_matched_source_without_complete_ink_is_not_silently_skipped(self):
+        tex = m.Tex(r"x+\xi")
+        before = metadata(tex), identities(tex)
+        # The first literal x owns a whole glyph; the x in \xi owns only
+        # part of that command. All-occurrence binding must refuse the pair.
+        with self.assertRaisesRegex(ValueError, "no complete native ink"):
+            tex.make_values_changeable("x", 1 + 2j)
+        with self.assertRaisesRegex(ValueError, "no complete native ink"):
+            tex.make_value_changeable("x", 1 + 2j, index=-1)
+        self.assertEqual((metadata(tex), identities(tex)), before)
+        self.assertEqual(len(tex.make_values_changeable("absent", 1 + 2j)), 0)
+        number = tex.make_value_changeable("x", 1 + 2j, index=0)
+        self.assertEqual(number.get_value(), 1 + 2j)
+        self.assertEqual(tex.string, r"\decimalmob+\xi")
+        self.assert_map(tex)
+
+    def test_macro_enclosing_ink_keeps_its_identity_around_multiple_live_arguments(self):
+        source = r"\half{x+x}"
+        tex = m.Tex(source, additional_preamble=r"\newcommand{\half}[1]{\frac{#1}{2}}")
+        enclosing = [
+            (tex._string_submobject(index), tex._string_submobject(index).get_points().copy())
+            for index, (start, end) in enumerate(tex._string_sub_spans)
+            if start == 0 and end == len(source.encode("utf-8"))
+        ]
+        self.assertTrue(enclosing, "native macro-generated decoration must own the whole call site")
+        numbers = tex.make_values_changeable("x", 1 + 2j)
+        self.assertEqual(len(numbers), 2)
+        self.assertEqual(tex.string, r"\half{\decimalmob+\decimalmob}")
+        current = identities(tex)
+        for member, original in enclosing:
+            self.assertIn(member, current)
+            np.testing.assert_array_equal(member.get_points(), original)
+            self.assertEqual(tuple(tex._string_sub_spans[current.index(member)]),
+                             (0, len(tex.string.encode("utf-8"))))
+        numbers[0].set_value(-3j)
+        self.assertEqual(numbers[1].get_value(), 1 + 2j)
+        self.assert_map(tex)
+
+    def test_invalid_explicit_format_configuration_preserves_every_occurrence(self):
+        tex = m.Tex("z+z", color=m.BLUE)
+        before = metadata(tex), identities(tex)
+        for config in ({"num_decimal_places": -1}, {"num_decimal_places": 4097},
+                       {"font_size": 0}, {"font_size": float("nan")},
+                       {"definitely_unknown": True}):
+            with self.subTest(config=config), self.assertRaises((TypeError, ValueError, OverflowError)):
+                tex.make_values_changeable("z", 1 + 2j, **config)
+            self.assertEqual((metadata(tex), identities(tex)), before)
+        numbers = tex.make_values_changeable("z", 1 + 2j, num_decimal_places=1)
+        self.assertEqual([number.get_tex() for number in numbers], ["1.0+2.0i"] * 2)
         self.assert_map(tex)
 
     def test_native_utf8_spans_remain_selectable_after_replacement(self):

@@ -36,9 +36,10 @@ class ComplexReadouts(m.Scene):
     default_camera_config = dict(resolution=(192, 108), fps=8)
 
     def construct(self):
-        self.formula = m.Tex("z = 1.00", color=m.RED).scale(2.5).shift(1.7 * m.UP)
-        self.readout = self.formula.make_number_changeable("1.00")
-        self.readout.set_value(1 + 2j)
+        self.formula = m.Tex("z = a+b", color=m.RED).scale(2.5).shift(1.7 * m.UP)
+        self.readout = self.formula.make_value_changeable("a+b", 1 + 2j)
+        assert self.readout.get_value() == 1 + 2j
+        assert self.formula.string == r"z = \decimalmob"
         self.matrix = CoefficientMatrix(
             [[1 + 2j, -3j], [4 + 0j, 5 - 6j]],
             decimal_config=dict(color=m.BLUE,

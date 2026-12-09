@@ -36,6 +36,20 @@ class Authored(m.Scene):
         self.wait(0)  # a real zero-frame segment
 
 
+class LiveSymbolicValues(m.Scene):
+    def construct(self):
+        self.formula = m.Tex("z = a+b", color=m.RED).scale(3)
+        self.readout = self.formula.make_value_changeable("a+b", 1 + 2j)
+        self.add(self.formula)
+        self.wait(1 / 8)
+        self.play(m.ChangeDecimalToValue(self.readout, -2j),
+                  run_time=1 / 2, rate_func=m.linear)
+        self.wait(1 / 8)
+        assert self.readout.get_value() == -2j
+        assert self.formula.get_part_by_tex(r"\decimalmob")[0] is self.readout
+
+
+
 with tempfile.TemporaryDirectory(prefix="fmn-python-fmtl-") as temporary:
     root = Path(temporary)
     for fps in (24, 30, 60):
@@ -199,3 +213,27 @@ with tempfile.TemporaryDirectory(prefix="fmn-python-fmtl-") as temporary:
     else:
         raise AssertionError("publication race overwrote another writer")
     assert raced.read_bytes() == b"concurrent winner"
+
+
+    # A symbolic slot starts as a complex readout directly, then crosses to an
+    # imaginary value. Recording/replay must preserve the same native frames
+    # as ordinary Python playback, including the first bound value.
+    direct = root / "live-values-direct"
+    render_scene(LiveSymbolicValues, direct, format="png_sequence",
+                 resolution=(96, 54), fps=8, threads=1)
+    expected = [_test_png_pixels(str(path)) for path in sorted(direct.glob("*.png"))]
+    assert len(expected) == 6
+    assert len(set(bytes(frame) for frame in expected[:5])) == 5
+    for storage in ("recorded", "compact"):
+        scene = LiveSymbolicValues()
+        destination = root / f"live-values-{storage}.fmtl"
+        receipt = export_bundle(scene, destination, storage=storage,
+                                resolution=(96, 54), fps=8)
+        data = destination.read_bytes()
+        assert receipt.frame_count == 6 and receipt.segment_count == 3
+        assert receipt.digest == hashlib.sha256(data).hexdigest()
+        indices = list(range(receipt.frame_count))
+        for threads in (1, 4):
+            assert _test_bundle_frames(data, indices, 96, 54, threads) == expected
+            assert _test_bundle_frames(data, indices[::-1], 96, 54, threads) == expected[::-1]
+        assert scene.readout.get_value() == -2j, "replay mutated the authored live value"

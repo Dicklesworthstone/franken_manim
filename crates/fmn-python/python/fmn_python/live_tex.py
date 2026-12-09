@@ -6,7 +6,8 @@ copying and animation. No expression is re-typeset or re-rendered to find it.
 """
 from __future__ import annotations
 
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
+import math
 import operator
 from typing import Any
 
@@ -100,6 +101,38 @@ def _resolve(tex, paths):
     return nodes, children
 
 
+def _validate_source_ownership(spans, ranges, selections):
+    """Admit complete ink while retaining macro-generated enclosing decoration.
+
+    Ranges are ordered, disjoint UTF-8 byte intervals, as checked by _rewrite.
+    Native spans may enclose several selected arguments; such ink keeps its
+    handle. A span crossing only one boundary cannot be partly overwritten.
+    """
+    starts = [start for start, _ in ranges]
+    ends = [end for _, end in ranges]
+    owned = [[] for _ in ranges]
+    for ordinal, (low, high) in enumerate(spans):
+        first = bisect_right(ends, low)
+        after = bisect_left(starts, high)
+        if first >= after:
+            continue
+        start, end = ranges[first]
+        if first + 1 == after and start <= low and high <= end:
+            owned[first].append(ordinal)
+        elif low <= start and ranges[after - 1][1] <= high:
+            # The macro's rule/decoration can own its entire call site even
+            # when a selected argument occupies only a portion of that site.
+            continue
+        else:
+            raise ValueError(
+                "numeric TeX selection crosses an indivisible native source span"
+            )
+    if any(not ordinals for ordinals in owned):
+        raise ValueError("numeric TeX selection contains no complete native ink")
+    if any(tuple(ordinals) != selected for ordinals, selected in zip(owned, selections)):
+        raise ValueError("numeric TeX selection disagrees with native source ownership")
+
+
 def _note(error, cleanup):
     try:
         error.add_note("live TeX rollback also failed: " + type(cleanup).__name__)
@@ -114,16 +147,25 @@ def install_live_tex(native: Any) -> None:
         return
     Tex, Decimal, VGroup, VMobject = (g[name] for name in ("Tex", "DecimalNumber", "VGroup", "VMobject"))
 
-    def make_number_changeable(self, value, index=0, replace_all=False, **config):
-        substring = str(value)
+    def replace_values(self, substring, value, index, replace_all, config, *, explicit):
+        if explicit:
+            if not isinstance(substring, str):
+                raise TypeError("live TeX selector must be a string")
+            if not substring:
+                raise ValueError("live TeX selector must not be empty")
         index = operator.index(index)
         occurrences = [
             (span, tuple(ordinals))
             for span, ordinals in zip(self.find_spans_by_selector(substring),
                                       self._selected_string_ordinals(substring))
-            if ordinals
+            if explicit or ordinals
         ]
-        if not occurrences or index >= len(occurrences):
+        if explicit and replace_all:
+            if not occurrences:
+                return VGroup()
+        elif not occurrences or index >= len(occurrences):
+            if explicit:
+                raise IndexError("live TeX selector occurrence is out of range")
             return VMobject()
         selected = occurrences if replace_all else [occurrences[index]]
         selected = sorted(selected, key=lambda entry: entry[0])
@@ -140,6 +182,10 @@ def install_live_tex(native: Any) -> None:
         if any(len(span) != 2 or span[0] not in boundaries or span[1] not in boundaries
                or span[0] > span[1] for span in spans):
             raise ValueError("Tex source spans must be valid UTF-8 byte intervals")
+        _validate_source_ownership(
+            spans, [(row[0], row[1]) for row in mapped],
+            [ordinals for _, ordinals in selected],
+        )
         for _, ordinals in selected:
             selected_spans = [spans[ordinal] for ordinal in ordinals]
             if len(set(selected_spans)) != len(selected_spans):
@@ -156,7 +202,7 @@ def install_live_tex(native: Any) -> None:
         if paths == ((),) and edits != [(0, len(source))]:
             raise ValueError("a whole-entry Tex span requires a whole-source numeric replacement")
 
-        if "num_decimal_places" not in config:
+        if not explicit and "num_decimal_places" not in config:
             config["num_decimal_places"] = len(substring.split(".", 1)[1]) if "." in substring else 0
         # Build every replacement and its detached placement/style before
         # changing a live parent. A later formatting error cannot splice half
@@ -164,7 +210,16 @@ def install_live_tex(native: Any) -> None:
         replacements, by_first, removed, actions = [], {}, set(), {}
         for row, (_, ordinals) in zip(mapped, selected):
             first = ordinals[0]
-            decimal = Decimal(float(value), **config)
+            decimal = Decimal(value if explicit else float(value), **config)
+            if explicit:
+                # DecimalNumber owns normalization (including exact integers
+                # and NumPy complex scalars). Standalone real readouts permit
+                # inf/nan display tokens; a new live formula binding, like its
+                # native counterpart, must start with a finite numeric value.
+                initial = decimal.get_value()
+                if (not isinstance(initial, int)
+                        and not (math.isfinite(initial.real) and math.isfinite(initial.imag))):
+                    raise ValueError("live TeX values must have finite real and imaginary components")
             part = VGroup(*(nodes[paths[ordinal]].copy() for ordinal in ordinals))
             decimal.replace(part)
             # A temporary VGroup's default color is not the selected glyph's
@@ -258,8 +313,36 @@ def install_live_tex(native: Any) -> None:
             raise
         return result
 
-    make_number_changeable.__name__ = "make_number_changeable"
-    make_number_changeable.__qualname__ = Tex.__qualname__ + ".make_number_changeable"
-    make_number_changeable.__module__ = Tex.__module__
-    Tex.make_number_changeable = make_number_changeable
+    def make_number_changeable(self, value, index=0, replace_all=False, **config):
+        return replace_values(self, str(value), value, index, replace_all, config, explicit=False)
+
+    def make_value_changeable(self, selector, value, index=0, replace_all=False, **config):
+        """Replace selected source ink with an explicitly valued live readout.
+
+        ``selector`` is literal source text, independent of the initial real or
+        complex ``value``. DecimalNumber owns formatting and its default
+        precision; the selected ink supplies paint, width, and center. The returned
+        DecimalNumber is the installed child, ready for value animations.
+
+        Negative indices select from the end. A missing single occurrence
+        raises IndexError. ``replace_all=True`` returns independent readouts in
+        a VGroup (empty when no occurrence matches). A matched occurrence with
+        no complete native ink or one crossing an indivisible source primitive
+        raises ValueError. Every replacement is prepared before the first live
+        splice, so a refused edit is atomic.
+        """
+        return replace_values(self, selector, value, index, replace_all, config, explicit=True)
+
+    def make_values_changeable(self, selector, value, **config):
+        """Replace all literal occurrences with independent live readouts.
+
+        This is the all-occurrence form of make_value_changeable. It returns
+        a VGroup in source order, including an empty group for no match.
+        """
+        return replace_values(self, selector, value, 0, True, config, explicit=True)
+
+    for method in (make_number_changeable, make_value_changeable, make_values_changeable):
+        method.__qualname__ = Tex.__qualname__ + "." + method.__name__
+        method.__module__ = Tex.__module__
+        setattr(Tex, method.__name__, method)
     g["_FMN_LIVE_TEX_INSTALLED"] = True

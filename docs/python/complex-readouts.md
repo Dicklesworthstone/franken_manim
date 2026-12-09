@@ -41,9 +41,9 @@ layout budgets therefore do not publish a new value alongside old glyphs. The
 not 4,096 characters independently for each component. Authored Python override
 side effects are not rolled back.
 
-This extends the portal, not the Rust scalar type: Rust's `DecimalNumber` still
-accepts `f64`; Rust callers compose scalar readouts for complex values. The native
-real-number builder remains unchanged.
+Native Rust callers pass either an `f64` or an explicit `(real, imaginary)`
+pair to `DecimalNumber::new`. Both front doors use the same native glyph
+machinery; Python also retains its authored formatter and glyph hooks.
 
 Acceptance coverage: `crates/fmn-python/tests/decimal_authoring.py`.
 
@@ -69,11 +69,52 @@ class ComplexCells(Scene):
         self.play(ChangeDecimalToValue(matrix.get_entries()[0], -2j))
 ```
 
-A readout returned by `Tex.make_number_changeable` supports the same complex
-updates and remains addressable through its live TeX span. Numeric animations
-keep matrix entries, row/column aliases, brackets and top-level scene roots
-intact. Matrix layout is established at construction; changing a cell does not
-automatically reflow other cells or resize brackets.
+Bind authored source ink directly to a real or complex value with
+`Tex.make_value_changeable(selector, value, **config)`. The selector is literal
+source text, independent of the numeric value; it can name a symbol, a numeric
+literal, or a complete expression.
+
+```python
+class LiveEquation(Scene):
+    def construct(self):
+        formula = Tex("z = a+b", color=RED).scale(2)
+        value = formula.make_value_changeable("a+b", 1 + 2j)
+        self.add(formula)
+        self.play(ChangeDecimalToValue(value, -3j))
+```
+
+The returned `DecimalNumber` is the actual installed child. It retains the first
+selected primitive's paint and is fitted to the selection's width and center.
+It stays addressable as `formula.get_part_by_tex(r"\decimalmob")[0]` while its
+value changes. Formatting comes from `DecimalNumber`: the selector's spelling
+does not infer precision. Pass `num_decimal_places=` explicitly when needed.
+
+`index=` selects one source occurrence, including negative indices.
+`make_values_changeable(selector, value, **config)`, or
+`make_value_changeable(..., replace_all=True)`, returns a `VGroup` of independent
+readouts in source order. A missing single occurrence raises `IndexError`; a
+missing all-occurrence selection returns an empty group. A matched occurrence
+must own complete native ink. Cutting through a TeX command or selecting bytes
+inside a command name is refused rather than leaving the source map inconsistent.
+Overlapping selections or one macro argument expanded into multiple independent
+positions are also refused.
+
+Every initial value must be finite. All replacements are prepared before the
+first live family splice, so a refused value, format, or source selection leaves
+the formula's metadata and geometry unchanged. Existing `make_number_changeable`
+continues to parse a real literal and infer its precision; its returned readout
+also supports later complex updates.
+
+Numeric animations keep matrix entries, row/column aliases, brackets and
+top-level scene roots intact. Binding fits the existing selection and does not
+re-typeset or reflow the surrounding equation. Matrix layout is established at
+construction; changing a cell does not automatically reflow other cells or
+resize brackets.
+
+The Python fitting and rebuild path currently uses width, center and a fixed
+edge. It does not retain arbitrary rotation or shear when binding or rebuilding
+numeric glyphs. Apply such transforms after the last value update when a static
+transformed readout is needed.
 
 The native PNG integration test is
 `crates/fmn-python/tests/complex_readouts_render.py`. It checks visible changes
