@@ -70,9 +70,18 @@ projection. Clipped fills close along the cut. Strokes follow the surviving
 parts of the original curves, so the SVG has no artificial stroke across a
 cut. World-space user clip planes also work on fill-only paths.
 
-The route refuses surface primitives, radial dot glow (including
-`GlowDot`/`GlowDots`), lighting, depth tests, per-vertex vector paint and
-variable-width strokes. Projective image maps, edited UV domains, per-vertex
+Flat-painted triangle meshes and surface grids export as editable vector faces.
+They retain the captured camera's projection, face order, opacity, clip planes,
+and missing grid samples. A depth-tested face exports only where it passes
+earlier depth writes, including at crossings and behind translucent faces.
+A painter-only layer can appear between two depth-tested meshes. Disjoint
+visible regions of a face share one compound path so its internal cuts do
+not leave translucent seams. The exporter bounds the clipping work and uses
+a 0.05-pixel tolerance for the raster depth buffer’s rounding at crossings.
+
+Textured surfaces, interpolated vertex colors, lighting, depth-tested vector
+paths and dots, radial dot glow (including `GlowDot`/`GlowDots`), varying
+vector paint, and variable-width strokes require raster output. Projective image maps, edited UV domains, per-vertex
 image opacity, image clip planes, light/dark texture pairs, and non-sRGB image
 resources also refuse publication. User clip planes on strokes or dots and depth-clipped
 dot discs require the PNG renderer. Curves exceeding

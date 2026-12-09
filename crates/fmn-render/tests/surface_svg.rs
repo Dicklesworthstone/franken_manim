@@ -158,3 +158,160 @@ fn validity_holes_discard_grid_triangles_and_varying_visible_paint_is_refused() 
     );
     assert_eq!(stage.snapshot_bytes().unwrap(), before);
 }
+
+fn append_face(stage: &mut Stage, points: [[f32; 3]; 3], color: [f32; 4], depth: bool) -> Mob {
+    let (source, original) = make_surface(
+        &points.map(|p| (p, color)),
+        RenderPrimitive::TriangleMesh,
+        None,
+    );
+    let mesh = source.copy_entry_into(original, stage).unwrap();
+    stage.uniforms_mut(mesh).unwrap().depth_test = depth;
+    stage.add_to_scene(mesh).unwrap();
+    mesh
+}
+
+#[test]
+fn earlier_depth_writes_clip_crossing_translucent_faces_on_the_native_camera() {
+    use fmn_render::{
+        EngineIdentity, FrameConfig, RetainedFrameRenderer, RetainedFrameRendererConfig, ScreenMap,
+        Tiling, Viewport,
+    };
+    let mut stage = Stage::new();
+    let xy = [[-3., -2.], [3., -2.], [0., 3.]];
+    append_face(&mut stage, xy.map(|[x, y]| [x, y, 0.]), RED, true);
+    // Painter-only layers may be interleaved with depth writers.
+    append_face(
+        &mut stage,
+        xy.map(|[x, y]| [x, y, 0.]),
+        [0., 1., 0., 0.25],
+        false,
+    );
+    append_face(&mut stage, xy.map(|[x, y]| [x, y, x / 2.]), BLUE, true);
+    let camera = camera();
+    let paths = project_svg_stage(&stage, &camera, SvgLimits::default()).unwrap();
+    let config = RetainedFrameRendererConfig {
+        frame: FrameConfig::new(
+            Viewport {
+                width: 320,
+                height: 180,
+            },
+            ScreenMap {
+                origin: [160., 90.],
+                scale: 1.,
+                y_up: true,
+            },
+            camera.background(),
+        ),
+        tiling: Tiling {
+            macro_tile: 16,
+            fine_tile: 8,
+        },
+        engine: EngineIdentity::certified(),
+        threads: 1,
+    };
+    let mut renderer = RetainedFrameRenderer::new(config).unwrap();
+    renderer.render_with_camera(&stage, &camera).unwrap();
+    let reference = renderer.frame().plane(0).to_vec();
+    renderer.render(&paths, 0).unwrap();
+    let output = renderer.frame().plane(0);
+    // These interior samples cover both sides of the depth crossing. The
+    // native z buffer provides the independent visibility and blending oracle.
+    for y in 87..101 {
+        for x in (137..155).chain(165..183) {
+            let offset = (320 * y + x) * 8;
+            assert_eq!(
+                &reference[offset..offset + 8],
+                &output[offset..offset + 8],
+                "{x},{y}"
+            );
+        }
+    }
+    let at = |x: usize| (92 * 320 + x) * 8;
+    assert_ne!(
+        &reference[at(147)..at(147) + 8],
+        &reference[at(173)..at(173) + 8]
+    );
+}
+
+#[test]
+fn transparent_depth_writer_blocks_farther_faces_and_repeated_placements() {
+    let mut stage = Stage::new();
+    let xy = [[-2., -1.], [2., -1.], [0., 2.]];
+    append_face(
+        &mut stage,
+        xy.map(|[x, y]| [x, y, 1.]),
+        [1., 1., 1., 0.],
+        true,
+    );
+    let hidden = append_face(&mut stage, xy.map(|[x, y]| [x, y, -1.]), BLUE, true);
+    let red = append_face(&mut stage, xy.map(|[x, y]| [x, y, 2.]), RED, true);
+    stage.add_many_to_scene(&[hidden, red, red]).unwrap();
+    let paths = project_svg_stage(&stage, &camera(), SvgLimits::default()).unwrap();
+    // The second draw of the red triangle ties the earlier writer.
+    assert_eq!(palette(&paths), [RED]);
+}
+
+#[test]
+fn depth_occlusion_creates_a_partial_face_with_a_hole() {
+    let mut stage = Stage::new();
+    append_face(
+        &mut stage,
+        [[-0.3, -0.3, 1.], [0.3, -0.3, 1.], [0., 0.3, 1.]],
+        RED,
+        true,
+    );
+    append_face(
+        &mut stage,
+        [[-3., -2., 0.], [3., -2., 0.], [0., 3., 0.]],
+        BLUE,
+        true,
+    );
+    let camera = camera();
+    let polygon_area = |path: &[[f64; 3]]| {
+        let path = fmn_geom::QuadPath::from_points(path.to_vec()).unwrap();
+        path.subpaths()
+            .iter()
+            .map(|ring| {
+                let anchors: Vec<_> = ring.iter().step_by(2).collect();
+                anchors
+                    .windows(2)
+                    .map(|p| p[0][0] * p[1][1] - p[0][1] * p[1][0])
+                    .sum::<f64>()
+                    .abs()
+                    * 0.5
+            })
+            .sum::<f64>()
+    };
+    let output = project_svg_stage(&stage, &camera, SvgLimits::default()).unwrap();
+    assert_eq!(output.roots().len(), 2);
+    let outside =
+        fmn_geom::QuadPath::from_points(output.get_points(output.roots()[1]).unwrap()).unwrap();
+    assert!(outside.subpaths().len() > 1);
+    let visible: f64 = output
+        .roots()
+        .iter()
+        .map(|m| polygon_area(&output.get_points(*m).unwrap()))
+        .sum();
+    let mut outer = Stage::new();
+    append_face(
+        &mut outer,
+        [[-3., -2., 0.], [3., -2., 0.], [0., 3., 0.]],
+        BLUE,
+        false,
+    );
+    let uncut = project_svg_stage(&outer, &camera, SvgLimits::default()).unwrap();
+    let full = polygon_area(&uncut.get_points(uncut.roots()[0]).unwrap());
+    assert!((visible - full).abs() < 0.01, "{visible} vs {full}");
+    assert!(matches!(
+        project_svg_stage(
+            &stage,
+            &camera,
+            SvgLimits {
+                max_shapes: 2,
+                max_points: 14
+            }
+        ),
+        Err(SvgProjectionError::GeometryLimit)
+    ));
+}

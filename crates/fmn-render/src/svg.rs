@@ -13,6 +13,7 @@ use crate::Camera;
 
 mod clipped;
 mod curves;
+mod depth;
 mod dots;
 mod images;
 mod surfaces;
@@ -125,7 +126,7 @@ impl GeometryBudget {
 ///
 /// The returned Stage is a detached publication view. Its flat root sequence
 /// preserves Marionette's current painter order, including shared children
-/// placed under several roots. Each source identity is projected once. Bare
+/// placed under several roots. Depth-tested faces are resolved in draw order on every placement. Bare
 /// groups, points and camera trackers have no paint program and are omitted,
 /// exactly as they are by the renderer. Resolved order replaces z-index keys;
 /// the returned Stage is not an editable copy of the author's scene graph.
@@ -157,7 +158,10 @@ impl GeometryBudget {
 /// Unlit flat-painted triangle meshes and UV grids become translucent or
 /// opaque vector faces in the captured camera’s painter order. Clipping uses
 /// the same world and camera planes as the raster renderer. Textured surfaces,
-/// depth tests and interpolated vertex colors require raster output.
+/// lighting and interpolated vertex colors require raster output. Depth-tested
+/// flat faces remain editable polygons. Later faces are clipped against earlier
+/// depth writes before blending. Ambiguous near-parallel depth planes with more
+/// than 0.05 px of depth-rounding uncertainty require raster output.
 pub fn project_svg_stage(
     stage: &Stage,
     camera: &Camera,
@@ -165,6 +169,7 @@ pub fn project_svg_stage(
 ) -> Result<Stage, SvgProjectionError> {
     let sequence = admitted_sequence(stage, limits)?;
     let mut projected = Stage::new();
+    let mut depth = depth::DepthBuffer::new(camera.pixel_shape());
     let mut mapped = HashMap::<Mob, ProjectedFamily>::new();
     mapped.try_reserve(sequence.len())?;
     let mut roots = Vec::new();
@@ -193,11 +198,25 @@ pub fn project_svg_stage(
                 RenderPrimitive::DotCloud => {
                     dots::project(stage, source, camera, &mut budget, &mut projected)?
                 }
-                _ => surfaces::project(stage, source, camera, &mut budget, &mut projected)?,
+                _ => surfaces::project(
+                    stage,
+                    source,
+                    camera,
+                    &mut budget,
+                    &mut projected,
+                    &mut depth,
+                )?,
             };
             roots.try_reserve(family.roots.len())?;
             roots.extend_from_slice(&family.roots);
-            mapped.insert(source, family);
+            if !stage
+                .get(source)
+                .ok_or(StageError::StaleHandle)?
+                .uniforms()
+                .depth_test
+            {
+                mapped.insert(source, family);
+            }
             continue;
         }
         let points = stage
@@ -272,7 +291,9 @@ fn admitted_sequence(stage: &Stage, limits: SvgLimits) -> Result<Vec<Mob>, SvgPr
                 return Err(SvgProjectionError::GeometryLimit);
             }
             let uniforms = entry.uniforms();
-            if uniforms.depth_test || uniforms.shading != [0.0; 3] {
+            let primitive = entry.render_primitive();
+            let surface = primitive.is_triangle_mesh() || primitive.surface_resolution().is_some();
+            if (uniforms.depth_test && !surface) || uniforms.shading != [0.0; 3] {
                 return Err(unsupported("depth tests and lighting require Lumen"));
             }
             if !uniforms.clip_planes.iter().flatten().all(|v| v.is_finite()) {
