@@ -42,6 +42,7 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
   const $ = id => document.getElementById(id);
   const canvas = $('canvas'), ctx = canvas.getContext('2d');
   const status = $('status'), scrub = $('scrub'), play = $('play'), labels = $('labels'), restartButton = $('restartWorker');
+  const segmentButton = $('playSegment');
   const resolution = $('resolution'), viewportLabel = $('viewportLabel');
   const inspectorElement = $('sceneInspector');
   const inspector = inspectorElement ? mountSceneInspector(document, inspectorElement, stop) : null;
@@ -49,6 +50,7 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
   let resizeObserver = null, resizeRaf = 0, densityQuery = null;
   let session = null, clock = null, raf = 0, loading = false, disposed = false;
   let loadEpoch = 0, playEpoch = 0, restartEpoch = 0, recovering = false, seeking = null, lastRequested = -1;
+  let segmentEnds = null, shownFrame = 0, playingEnd = null, heldEnd = null;
   const on = (element, type, fn) => element.addEventListener(type, fn, {signal: lifetime.signal});
   function message(text, error = false) {
     status.classList.toggle('err', error); status.textContent = text;
@@ -57,6 +59,12 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
     const available = Boolean(!disposed && !loading && !recovering && session?.current && !session.current.renderer.error);
     inspector?.update(session?.current?.renderer, Number(scrub.value), available && seeking === null);
     play.disabled = !available || seeking !== null;
+    if (segmentButton) {
+      const finished = heldEnd !== null && heldEnd === session?.current?.metadata.frameCount;
+      segmentButton.disabled = !available || seeking !== null || !segmentEnds || finished ||
+        clock?.playing || clock?.starting || playingEnd !== null || (heldEnd !== null && shownFrame !== heldEnd - 1);
+      segmentButton.textContent = finished ? 'Presentation finished' : heldEnd === null ? 'Play segment' : 'Continue';
+    }
     if (resolution) resolution.disabled = disposed;
     scrub.disabled = !available;
     restartButton.disabled = Boolean(disposed || loading || !session?.current);
@@ -64,17 +72,20 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
     for (const button of labels.children) button.disabled = !available || button.dataset.unresolved === 'true';
   }
   function stop() {
-    ++playEpoch;
+    ++playEpoch; playingEnd = null;
     if (recovering) {
       ++restartEpoch; recovering = false; session?.cancelRestart();
       message('Picture worker restart cancelled; playback remains paused.');
     }
     try { clock?.pause(); } catch (error) { message(`Playback stopped: ${error}`, true); }
+    // Cancelling a still-pending hold picture leaves the visible frame selected.
+    // A subsequent gesture can play from it instead of waiting on a stale render.
+    if (heldEnd !== null && shownFrame !== heldEnd - 1) heldEnd = null;
     session?.invalidate(); seeking = null; lastRequested = -1;
     window.cancelAnimationFrame(raf); raf = 0; play.textContent = 'Play'; controls();
     queueViewport();
   }
-  function draw({index, width, height, rgba}) {
+  function draw({index, segmentEnds: ends = null, width, height, rgba}) {
     if (disposed || loading || !session.current) return;
     const image = new ImageData(new Uint8ClampedArray(rgba.buffer, rgba.byteOffset, rgba.byteLength), width, height);
     // Keep the previous picture until a complete validated replacement arrives.
@@ -85,12 +96,13 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
     if (viewportLabel) viewportLabel.textContent = `${width} × ${height}`;
     $('frameLabel').textContent = `${index} / ${session.current.metadata.frameCount - 1}`;
     scrub.value = String(index);
+    shownFrame = index; segmentEnds = ends;
     if (seeking === index) seeking = null;
     controls();
   }
   function seek(index) {
     if (loading || recovering || !session?.current || session.current.renderer.error) return;
-    stop();
+    stop(); heldEnd = null;
     try {
       clock.seek(index); seeking = index; lastRequested = index; controls();
       session.render(index);
@@ -101,9 +113,19 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
     if (disposed || loading || recovering || !clock?.playing || !session?.current) return;
     try {
       const index = clock.frameAt(now);
+      if (!clock.playing && playingEnd !== null) {
+        // A suspended audio device can stop before its planned boundary.
+        const horizon = playingEnd === session.current.metadata.frameCount ?
+          clock.durationSeconds : playingEnd / session.current.metadata.fps;
+        if (index === playingEnd - 1 &&
+            (!session.current.audio || clock.positionSeconds >= horizon)) heldEnd = playingEnd;
+        playingEnd = null;
+        // Wait for the final worker picture before another gesture can advance.
+        if (index !== shownFrame) seeking = index;
+      }
       if (index !== lastRequested) { lastRequested = index; session.render(index); }
       if (clock.playing) raf = window.requestAnimationFrame(tick);
-      else play.textContent = 'Play'; // Let the final requested picture arrive.
+      else { play.textContent = 'Play'; controls(); } // Let the final requested picture arrive.
     } catch (error) { stop(); message(`Playback stopped: ${error}`, true); }
   }
   async function load(readBytes, name) {
@@ -113,6 +135,7 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
     try {
       if (!await session.load(readBytes) || epoch !== loadEpoch || disposed) return false;
       const {metadata, audio} = session.current;
+      segmentEnds = null; heldEnd = null;
       clock = audio ?? new FramePlaybackClock(metadata.fps, metadata.frameCount);
       scrub.max = String(metadata.frameCount - 1); labels.replaceChildren();
       for (const {name: label, index} of metadata.labels) {
@@ -212,21 +235,32 @@ export function mountTimelinePlayer({document = globalThis.document, window = gl
     }
     on(scrub, 'input', () => seek(Number(scrub.value)));
     on(restartButton, 'click', () => { void restart(); });
-    on(play, 'click', async () => {
+    async function start(segment) {
       if (loading || recovering || seeking !== null || !clock || !session.current || session.current.renderer.error) return;
-      if (clock.playing || clock.starting) { stop(); return; }
+      if (clock.playing || clock.starting) { if (!segment) stop(); return; }
+      if (segment && (!segmentEnds || segmentButton.disabled)) return;
       const active = clock, current = session.current, epoch = ++playEpoch;
+      const end = segment ? (heldEnd === null ? segmentEnds[0] : segmentEnds[1]) : null;
       try {
-        if (!current.audio) active.seek(current.renderer.frame);
-        play.textContent = 'Starting…';
-        const started = await active.play(window.performance.now());
-        if (disposed || clock !== active || current !== session.current || epoch !== playEpoch || started === false || !active.playing) return;
-        play.textContent = 'Pause'; raf = window.requestAnimationFrame(tick);
+        if (segment) {
+          // A held picture is the last sample of its segment. Continue starts
+          // at the next authored frame, even for consecutive one-frame segments.
+          active.seek(heldEnd ?? shownFrame);
+        } else if (!current.audio) active.seek(current.renderer.frame);
+        playingEnd = end;
+        play.textContent = 'Starting…'; controls();
+        const started = await active.play(window.performance.now(), end);
+        if (disposed || clock !== active || current !== session.current || epoch !== playEpoch) return;
+        if (started === false || !active.playing) { stop(); return; }
+        heldEnd = null;
+        play.textContent = 'Pause'; controls(); raf = window.requestAnimationFrame(tick);
       } catch (error) {
         if (disposed || clock !== active || epoch !== playEpoch) return;
         stop(); message(`Playback refused: ${error}`, true);
       }
-    });
+    }
+    on(play, 'click', () => { void start(false); });
+    if (segmentButton) on(segmentButton, 'click', () => { void start(true); });
     on($('bundleFile'), 'change', () => {
       const file = $('bundleFile').files?.[0]; $('bundleFile').value = '';
       if (file) void load(signal => readBundleFile(file, signal), file.name);

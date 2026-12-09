@@ -75,6 +75,7 @@ class PictureConnection {
   #audioMode = 'eager';
   #pixels = null;
   #bufferFrame = 0;
+  #bufferSegmentEnds = null;
   #bufferWidth = 0;
   #bufferHeight = 0;
   #targetFrame = 0;
@@ -170,6 +171,14 @@ class PictureConnection {
       }
       clearTimeout(this.#timer); this.#timer = null;
       this.#active = null; this.#pixels = value.pixels; this.#bufferFrame = value.frame;
+      const ends = value.segmentEnds;
+      if (ends != null && (!Array.isArray(ends) || ends.length !== 2 ||
+          !Number.isInteger(ends[0]) || ends[0] <= value.frame || ends[0] > this.metadata.frameCount ||
+          (ends[0] === this.metadata.frameCount ? ends[1] !== null :
+            !Number.isInteger(ends[1]) || ends[1] <= ends[0] || ends[1] > this.metadata.frameCount))) {
+        throw new Error('Invalid recorded segment boundaries.');
+      }
+      this.#bufferSegmentEnds = ends == null ? null : Object.freeze(ends);
       this.#bufferWidth = value.width; this.#bufferHeight = value.height;
       if (active.kind === 'load' || active.kind === 'restore') {
         this.frame = value.frame;
@@ -188,7 +197,7 @@ class PictureConnection {
         this.#bufferWidth !== this.#width || this.#bufferHeight !== this.#height) return;
     this.#presenting = true;
     try {
-      this.#onFrame({index: this.frame, width: this.#width,
+      this.#onFrame({index: this.frame, segmentEnds: this.#bufferSegmentEnds, width: this.#width,
         height: this.#height, rgba: new Uint8Array(this.#pixels)});
     } finally { this.#presenting = false; }
     this.#drain();

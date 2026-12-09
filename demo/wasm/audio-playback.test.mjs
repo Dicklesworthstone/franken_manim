@@ -203,3 +203,22 @@ test('asynchronous surround preview uses signed f64 sums before clipping', async
   assert.deepEqual([...raw[4]], [-1, 0]);
   playback.dispose();
 });
+
+test('segment playback schedules a device stop even without another animation tick', async () => {
+  const f = fixture({frames: 80, rate: 8, fps: 8, count: 32});
+  const scheduled = [];
+  const makeSource = f.context.createBufferSource;
+  f.context.createBufferSource = () => {
+    const node = makeSource(); node.stop = when => scheduled.push(when); return node;
+  };
+  const a = f.prepare();
+  a.seek(1); assert(await a.play(0, 4));
+  assert.deepEqual(scheduled, [10 + 3 / 8]);
+  f.context.currentTime = 30;
+  assert.equal(a.frameAt(), 3); assert.equal(a.positionSeconds, .5); assert.equal(a.playing, false);
+  a.seek(4); assert(await a.play(0, 32));
+  // The final picture owns the authored narration tail.
+  f.context.currentTime = 35; assert.equal(a.frameAt(), 31); assert.equal(a.playing, true);
+  f.context.currentTime = 40; assert.equal(a.frameAt(), 31); assert.equal(a.playing, false);
+  a.dispose();
+});

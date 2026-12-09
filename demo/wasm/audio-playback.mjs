@@ -116,12 +116,20 @@ export function prepareSoundtrack(player, createContext, maxBytes = MAX_AUDIO_BY
   }
 }
 
+// Interior holds end at the next picture's exact grid time. A recording's
+// final segment owns any remaining narration after the last picture.
+function playbackLimit(endFrame, frameCount, fps, duration) {
+  const end = endFrame === null ? frameCount : integer(endFrame, 'segment end frame', 1, frameCount);
+  return {time: end === frameCount ? duration : end / fps, frame: end - 1};
+}
+
 export class SoundtrackPlayback {
   #context;
   #buffer;
   #fps;
   #count;
   #duration;
+  #limit;
   #position = 0;
   #frame = 0;
   #anchor = 0;
@@ -139,6 +147,7 @@ export class SoundtrackPlayback {
     this.#context = context;
     this.#buffer = buffer;
     this.#duration = Math.max(frameCount / fps, audio.sampleFrames / audio.sampleRate);
+    this.#limit = playbackLimit(null, frameCount, fps, this.#duration);
     if (!Number.isFinite(this.#duration) || this.#duration <= 0) throw new RangeError('invalid audio presentation duration');
     this.audio = Object.freeze({ ...audio });
   }
@@ -155,10 +164,10 @@ export class SoundtrackPlayback {
   #sample() {
     if (!this.#playing) return;
     this.#lastTime = Math.max(this.#lastTime, time(this.#context.currentTime));
-    this.#position = Math.min(this.#duration, this.#anchorPosition + Math.max(0, this.#lastTime - this.#anchor));
+    this.#position = Math.min(this.#limit.time, this.#anchorPosition + Math.max(0, this.#lastTime - this.#anchor));
     // A seek owns its exact integer index. Converting index/fps back to an
     // index can round down (31/29*29 < 31); forward playback cannot rewind it.
-    this.#frame = Math.max(this.#frame, Math.min(this.#count - 1, Math.floor(this.#position * this.#fps)));
+    this.#frame = Math.max(this.#frame, Math.min(this.#limit.frame, Math.floor(this.#position * this.#fps)));
   }
   #stopSource() {
     const source = this.#source;
@@ -170,10 +179,15 @@ export class SoundtrackPlayback {
       try { source.disconnect(); } catch {} // dispose also closes the context.
     }
   }
-  async play() {
+  async play(_now, endFrame = null) {
     this.#check();
     if (this.#playing) return true;
     if (this.#starting) return false;
+    const limit = playbackLimit(endFrame, this.#count, this.#fps, this.#duration);
+    if (endFrame !== null && (this.#frame > limit.frame || this.#position >= limit.time)) {
+      throw new RangeError('Segment end must follow the selected position.');
+    }
+    this.#limit = limit;
     const generation = ++this.#generation;
     this.#starting = true;
     try {
@@ -186,13 +200,14 @@ export class SoundtrackPlayback {
       const now = time(this.#context.currentTime);
       if (this.#buffer && this.#position < this.#buffer.duration) {
         const source = this.#context.createBufferSource();
+        this.#source = source;
         try {
           source.buffer = this.#buffer;
           source.connect(this.#context.destination);
           source.start(now, this.#position);
-          this.#source = source;
+          if (limit.time < this.#buffer.duration) source.stop(now + (limit.time - this.#position));
         } catch (error) {
-          source.disconnect();
+          this.#stopSource();
           throw error;
         }
       }
@@ -226,7 +241,7 @@ export class SoundtrackPlayback {
   frameAt() {
     this.#check();
     this.#sample();
-    if (this.#position >= this.#duration) this.pause();
+    if (this.#position >= this.#limit.time) this.pause();
     return this.frame;
   }
   dispose() {
@@ -260,6 +275,7 @@ class WindowedSoundtrackPlayback {
   #weights;
   #deviceRate;
   #duration;
+  #limit;
   #slots = new Set();
   #queuedFrame = 0;
   #position = 0;
@@ -297,6 +313,7 @@ class WindowedSoundtrackPlayback {
     this.#windowFrames = Math.max(quantum,
       Math.floor(Math.min(ceiling, Math.max(1, Math.ceil(sampleRate / 2))) / quantum) * quantum);
     this.#duration = Math.max(frameCount / fps, sampleFrames / sampleRate);
+    this.#limit = playbackLimit(null, frameCount, fps, this.#duration);
     // Admission and the first native copy precede session replacement. A bad
     // device rate/allocation/bridge never destroys the previous movie.
     this.#primed = this.#asynchronous ? null : this.#copy(0);
@@ -360,7 +377,7 @@ class WindowedSoundtrackPlayback {
     return { start, end, readStart, buffer };
   }
   #updateFrame() {
-    this.#frame = Math.max(this.#frame, Math.min(this.#count - 1, Math.floor(this.#position * this.#fps)));
+    this.#frame = Math.max(this.#frame, Math.min(this.#limit.frame, Math.floor(this.#position * this.#fps)));
   }
   #sample() {
     if (!this.#playing) return;
@@ -370,7 +387,7 @@ class WindowedSoundtrackPlayback {
     // after an explicit seek beyond it.
     const available = this.#queuedFrame < this.audio.sampleFrames
       ? this.#anchorPosition + (this.#queuedFrame - this.#anchorFrame) / this.audio.sampleRate : this.#duration;
-    this.#position = Math.min(this.#duration, available,
+    this.#position = Math.min(this.#limit.time, available,
       this.#anchorPosition + Math.max(0, this.#lastTime - this.#anchor));
     this.#updateFrame();
   }
@@ -392,7 +409,10 @@ class WindowedSoundtrackPlayback {
     if (this.#primed && this.#primed.start !== this.#queuedFrame) this.#primed = null;
     const prepared = [];
     let cursor = this.#queuedFrame;
-    while (this.#slots.size + prepared.length < MAX_AUDIO_WINDOWS && cursor < this.audio.sampleFrames) {
+    if (reset) this.#phaseFrames = this.#position * this.audio.sampleRate - cursor;
+    const limitSample = this.#limit.time * this.audio.sampleRate;
+    while (this.#slots.size + prepared.length < MAX_AUDIO_WINDOWS &&
+           cursor < this.audio.sampleFrames && cursor + this.#phaseFrames < limitSample) {
       if (this.#asynchronous && !this.#primed) { this.#request(cursor); break; }
       const window = this.#primed ?? this.#copy(cursor);
       this.#primed = null;
@@ -405,8 +425,7 @@ class WindowedSoundtrackPlayback {
         (this.#queuedFrame - this.#anchorFrame) / this.audio.sampleRate)) {
       // Resume from the first unheard sample phase, not the advanced device
       // clock. Retain the phase explicitly instead of accumulating rounded cuts.
-      if (reset) this.#phaseFrames = this.#position * this.audio.sampleRate - this.#queuedFrame;
-      else {
+      if (!reset) {
         this.#stop();
         this.#position = this.#anchorPosition + (this.#queuedFrame - this.#anchorFrame) / this.audio.sampleRate;
       }
@@ -422,7 +441,8 @@ class WindowedSoundtrackPlayback {
       const duration = (window.end - window.start -
         (window.end === this.audio.sampleFrames ? this.#phaseFrames : 0)) / this.audio.sampleRate;
       const node = this.#context.createBufferSource();
-      const slot = { node, endTime: when + duration };
+      const clipEnd = this.#anchor + (this.#limit.time - this.#anchorPosition);
+      const slot = { node, endTime: Math.min(when + duration, clipEnd) };
       this.#slots.add(slot);
       node.onended = () => this.#release(slot, false);
       try {
@@ -432,7 +452,7 @@ class WindowedSoundtrackPlayback {
         node.start(when, offset);
         // Stop on the shared device clock, not start()'s source-duration grain:
         // browsers can round that grain one output sample short when resampling.
-        if (window.end < this.audio.sampleFrames) node.stop(slot.endTime);
+        if (window.end < this.audio.sampleFrames || clipEnd < when + duration) node.stop(slot.endTime);
         this.#queuedFrame = window.end;
       } catch (error) {
         this.#release(slot, true);
@@ -440,10 +460,15 @@ class WindowedSoundtrackPlayback {
       }
     }
   }
-  async play() {
+  async play(_now, endFrame = null) {
     this.#check();
     if (this.#playing) return true;
     if (this.#starting) return false;
+    const limit = playbackLimit(endFrame, this.#count, this.#fps, this.#duration);
+    if (endFrame !== null && (this.#frame > limit.frame || this.#position >= limit.time)) {
+      throw new RangeError('Segment end must follow the selected position.');
+    }
+    this.#limit = limit;
     const generation = ++this.#generation;
     this.#starting = true;
     try {
@@ -492,7 +517,7 @@ class WindowedSoundtrackPlayback {
     try {
       this.#sample();
       if (this.#playing) {
-        if (this.#position >= this.#duration || this.#context.state !== 'running') this.pause();
+        if (this.#position >= this.#limit.time || this.#context.state !== 'running') this.pause();
         else this.#fill();
       }
     } catch (error) {

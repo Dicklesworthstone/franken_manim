@@ -14,6 +14,7 @@ export class FramePlaybackClock {
   #count;
   #frame = 0;
   #playing = false;
+  #endFrame = null;
   #anchorFrame = 0;
   #anchorTime = 0;
   #lastTime = 0;
@@ -31,9 +32,13 @@ export class FramePlaybackClock {
   get playing() { return this.#playing; }
   get frame() { return this.#frame; }
 
-  play(now) {
+  play(now, endFrame = null) {
     timestamp(now);
     if (this.#playing) return;
+    if (endFrame !== null && (!Number.isInteger(endFrame) || endFrame <= this.#frame || endFrame > this.#count)) {
+      throw new RangeError('Invalid segment end frame.');
+    }
+    this.#endFrame = endFrame;
     this.#anchorFrame = this.#frame;
     this.#anchorTime = now;
     this.#lastTime = now;
@@ -61,8 +66,14 @@ export class FramePlaybackClock {
     // surface. Fractional milliseconds stay within one second before scaling.
     const seconds = Math.floor(elapsed / 1000);
     const remainderMs = elapsed % 1000;
-    const whole = Number((BigInt(seconds) * BigInt(this.#fps)) % BigInt(this.#count));
+    const wholeFrames = BigInt(seconds) * BigInt(this.#fps);
     const fraction = Math.floor(remainderMs * this.#fps / 1000);
+    if (this.#endFrame !== null && wholeFrames + BigInt(fraction) >= BigInt(this.#endFrame - this.#anchorFrame)) {
+      this.#playing = false;
+      this.#frame = this.#endFrame - 1;
+      return this.#frame;
+    }
+    const whole = Number(wholeFrames % BigInt(this.#count));
     this.#frame = (this.#anchorFrame + whole + fraction) % this.#count;
     return this.#frame;
   }

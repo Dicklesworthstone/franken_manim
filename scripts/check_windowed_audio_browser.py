@@ -17,7 +17,8 @@ BROWSER_CASES = r"""async (source) => {
     const moduleURL=URL.createObjectURL(new Blob([source], {type:'text/javascript'}));
     const {prepareSoundtrack} = await import(moduleURL);URL.revokeObjectURL(moduleURL);
     const results=[];
-    for (const [rate, device, seek, fps] of [[48000,48000,0,8],[48000,48000,3,8],[48000,48000,31,29],[44100,48000,0,29],[44100,48000,31,29],[48000,44100,31,29],[192000,48000,0,29],[384000,48000,0,29],[8000,48000,31,29]]) {
+    for (const [rate, device, seek, fps, end = null] of [[48000,48000,0,8],[48000,48000,3,8],[48000,48000,31,29],[44100,48000,0,29],[44100,48000,31,29],[48000,44100,31,29],[192000,48000,0,29],[384000,48000,0,29],[8000,48000,31,29],
+      [44100,48000,3,29,25],[48000,44100,31,29,52]]) {
       const frames=300123, channels=2, offset=seek/fps;
       const length=Math.ceil((frames/rate - offset + .2)*device);
       const actual=new OfflineAudioContext(channels,length,device);
@@ -32,10 +33,11 @@ BROWSER_CASES = r"""async (source) => {
         createBuffer(c,n,r){if(n>65536)throw new Error('unbounded playback allocation');maxBuffer=Math.max(maxBuffer,n);return actual.createBuffer(c,n,r);},
         createBufferSource(){nodes++;return actual.createBufferSource();}};
       const a=prepareSoundtrack({fps,frame_count:Math.ceil(frames/rate*fps),take_soundtrack:()=>pcm},()=>context);
-      a.seek(seek);await a.play();
+      a.seek(seek);await a.play(0,end);
       const full=reference.createBuffer(channels,frames,rate);
       for(let c=0;c<channels;c++)for(let i=0;i<frames;i++)full.getChannelData(c)[i]=sample(i,c);
       const src=reference.createBufferSource();src.buffer=full;src.connect(reference.destination);src.start(.06,offset);
+      if(end !== null) src.stop(.06 + (end - seek) / fps);
       const suspensions=[];
       for(let t=.125;t<length/device-.01;t+=.125){
         suspensions.push(actual.suspend(t).then(()=>{a.frameAt();return actual.resume();}));
@@ -47,7 +49,7 @@ BROWSER_CASES = r"""async (source) => {
         if(!Number.isFinite(diff))throw new Error('nonfinite browser audio output');
         if(diff>max){max=diff;at=i;}if(diff>1e-5)n++;sum+=diff*diff;
       }
-      a.dispose();results.push({rate,device,seek,fps,max,at,n,rms:Math.sqrt(sum/(length*channels)),freed,maxBuffer,nodes,samples:length*channels});
+      a.dispose();results.push({rate,device,seek,fps,end,max,at,n,rms:Math.sqrt(sum/(length*channels)),freed,maxBuffer,nodes,samples:length*channels});
     } return results;
   }"""
 
@@ -75,7 +77,7 @@ def main():
                 browser_version = browser.version
             finally:
                 browser.close()
-        if len(results) != 9:
+        if len(results) != 11:
             raise RuntimeError("missing browser test cases")
         failed = False
         digest = hashlib.sha256(source).hexdigest()

@@ -381,3 +381,19 @@ test('window size is a whole cycle of both clocks even for a high-rate source', 
   }
   assert(f.buffers.every(buffer => buffer.length <= 65536)); a.dispose();
 });
+
+test('windowed narration ends on a fractional segment boundary before late UI work can run', async () => {
+  const f = fixture(); const a = f.prepare();
+  a.seek(3); await a.play(0, 25);
+  assert(f.scheduled.length > 1);
+  const start = f.scheduled[0].when;
+  near(f.sources.at(-1).stopTime, start + 22 / 29);
+  const firstCount = f.scheduled.length;
+  f.context.currentTime = start + 8;
+  assert.equal(a.frameAt(), 24); assert.equal(a.playing, false);
+  near(a.positionSeconds, 25 / 29);
+  assert.equal(f.scheduled.length, firstCount);
+  a.seek(25); await a.play(0, 26);
+  near(f.sources.at(-1).stopTime, f.scheduled.at(-1).when + 1 / 29);
+  a.dispose();
+});

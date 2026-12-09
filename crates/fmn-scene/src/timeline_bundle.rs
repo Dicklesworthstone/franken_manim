@@ -558,6 +558,14 @@ impl TimelineBundle {
         Some(u32::try_from(start).ok()?..u32::try_from(end).ok()?)
     }
 
+    /// Exclusive end of the authored segment containing a displayable frame.
+    /// Zero-frame segments own no samples and introduce no extra holds.
+    #[must_use]
+    pub fn segment_end_at_frame(&self, frame: u32) -> Option<u32> {
+        let (ordinal, _) = self.plan.locate(i64::from(frame) + 1)?;
+        Some(self.segment_frame_range(ordinal)?.end)
+    }
+
     /// Storage/reconstruction kind of one segment.
     #[must_use]
     pub fn segment_kind(&self, index: usize) -> Option<BundleSegmentKind> {

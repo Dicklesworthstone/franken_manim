@@ -36,6 +36,7 @@ function native(options = {}) {
       out.set(samples[c].subarray(start, start + out.length));
     }};
   const player = {frame_count: frameCount, fps, duration_seconds: frameCount / fps,
+    segment_end_at_frame: options.endAt,
     recorded_resolution: options.recordedResolution, engine_version: 'fixture:exact', has_camera_track: true, has_soundtrack: sound,
     set_viewport(w,h) { this.width=w; this.height=h; }, labels() { return ['origin','tail']; },
     frame_of_label(name) { return name === 'origin' ? 0 : frameCount - 1; },
@@ -439,4 +440,21 @@ test('inspection follows the recorded frame without moving the picture and recov
   assert.equal(f.errors.length, 0);
   f.session.render(4); await flush(); assert.equal(renderer.frame, 4);
   f.session.dispose();
+});
+
+test('recorded segment ends follow the delivered picture on load, seek, resize and recovery', async () => {
+  const pictures = [];
+  const f = rig({endAt: frame => frame < 3 ? 3 : frame < 4 ? 4 : 12}, {
+    onFrame: ({index, segmentEnds}) => pictures.push([index, segmentEnds]),
+  });
+  assert(await f.load()); f.session.present();
+  assert.deepEqual(pictures.at(-1), [0, [3, 4]]);
+  f.session.render(3); await flush();
+  assert.deepEqual(pictures.at(-1), [3, [4, 12]]);
+  f.session.resize(8, 2); await flush();
+  assert.deepEqual(pictures.at(-1), [3, [4, 12]]);
+  assert(await f.session.restart(11)); f.session.present();
+  assert.deepEqual(pictures.at(-1), [11, [12, null]]);
+  const bad = rig({endAt: () => 2});
+  await assert.rejects(bad.load(), /segment boundaries/);
 });

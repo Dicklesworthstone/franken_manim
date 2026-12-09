@@ -49,8 +49,8 @@ function device() {
     }};
   return audio;
 }
-async function fixture(audio = null) {
-  const ids = ['canvas', 'status', 'scrub', 'play', 'labels', 'restartWorker', 'frameLabel', 'bundleFile', 'loadDemo'];
+async function fixture(audio = null, endsAt = null) {
+  const ids = ['canvas', 'status', 'scrub', 'play', 'labels', 'restartWorker', 'frameLabel', 'bundleFile', 'loadDemo', 'playSegment'];
   const elements = Object.fromEntries(ids.map(id => [id, new Element()]));
   const document = Object.assign(new EventTarget(), {hidden: false,
     getElementById: id => elements[id], createElement: () => new Element()});
@@ -83,7 +83,7 @@ async function fixture(audio = null) {
         render(frame) { this.renders.push(frame); this.current.renderer.frame = frame; this.present(); },
         present() {
           const frame = this.current.renderer.frame; this.presented.push(frame);
-          options.onFrame({index: frame, width: 4, height: 2, rgba: new Uint8Array(32)});
+          options.onFrame({index: frame, segmentEnds: endsAt?.(frame) ?? null, width: 4, height: 2, rgba: new Uint8Array(32)});
         },
         invalidate() { this.invalidations++; },
         crash() { this.current.renderer.error = new Error('worker stopped'); options.onError(this.current.renderer.error); },
@@ -206,4 +206,39 @@ test('restart is unavailable during source loading and failed loading restores r
   gate.reject(new Error('read failure')); assert.equal(await pending, false);
   assert.equal(f.elements.restartWorker.disabled, false); assert.equal(f.session.restartCalls.length, 0);
   assert(await f.owner.restart());
+});
+
+test('presenting holds the final worker picture before advancing, including one-frame segments', async () => {
+  const f = await fixture(null, frame => frame < 4 ? [4, 5] : frame === 4 ? [5, 32] : [32, null]);
+  const button = f.elements.playSegment;
+  function tick(now) {
+    const [id, render] = f.callbacks.entries().next().value;
+    f.callbacks.delete(id); render(now);
+  }
+  assert.equal(button.disabled, false);
+  button.click(); await flush();
+  const show = f.session.render.bind(f.session);
+  let pending;
+  f.session.render = frame => { pending = frame; };
+  tick(60000); // A suspended tab resumes several full loops later.
+  assert.equal(pending, 3); assert.equal(button.disabled, true);
+  button.click(); assert.equal(f.callbacks.size, 0);
+  f.session.render = show; show(pending);
+  assert.equal(button.textContent, 'Continue'); assert.equal(button.disabled, false);
+  button.click(); await flush();
+  tick(90000); assert.equal(f.elements.scrub.value, '4');
+  assert.equal(button.textContent, 'Continue');
+  button.click(); await flush();
+  tick(100000); assert.equal(f.elements.scrub.value, '31');
+  assert.equal(button.disabled, true); assert.equal(button.textContent, 'Presentation finished');
+  f.owner.seek(1); assert.equal(button.disabled, false);
+  button.click(); await flush(); tick(100000); assert.equal(f.elements.scrub.value, '3');
+  f.elements.play.click(); await flush(); tick(350);
+  assert.equal(f.elements.scrub.value, '5'); // Ordinary Play crosses the hold.
+});
+
+test('an earlier Wasm player keeps continuous playback when segment bounds are unavailable', async () => {
+  const f = await fixture();
+  assert.equal(f.elements.playSegment.disabled, true);
+  assert.equal(f.elements.play.disabled, false);
 });

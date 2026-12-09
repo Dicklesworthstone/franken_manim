@@ -55,6 +55,13 @@ label). Pure segments reconstruct each frame from begin/end snapshots
 through the contract's record-lerp law; stateful segments restore recorded
 per-frame snapshots.
 
+**Play segment** runs from the selected frame through the end of its authored
+play or wait. It holds the last picture until you choose **Continue**. The
+worker reads the boundaries from the recorded frame plan, including unlabeled
+segments. Narration pauses on the same frame grid and its final tail plays
+through the last picture. Use the slider to revisit a segment or **Play** for
+continuous playback.
+
 Export the bundle (deterministic; reruns rewrite identical bytes), then
 serve as above and open `player.html`:
 

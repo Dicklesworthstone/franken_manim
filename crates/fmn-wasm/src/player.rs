@@ -431,6 +431,12 @@ impl FmnPlayer {
         self.core.bundle.frame_of_label(name)
     }
 
+    /// Exclusive end frame of the authored segment containing this picture.
+    #[must_use]
+    pub fn segment_end_at_frame(&self, frame: u32) -> Option<u32> {
+        self.core.bundle.segment_end_at_frame(frame)
+    }
+
     /// The segment storage kind at `index`: 0 = pure-reconstructible,
     /// 1 = recorded snapshots, 2 = lossless compact recorded snapshots.
     /// Compact storage does not imply pure source animation.
@@ -903,6 +909,18 @@ mod tests {
                 "frame {index} digests differ between player and native engine"
             );
         }
+    }
+
+    #[test]
+    fn presenter_queries_the_authored_frame_boundaries() {
+        let player = FmnPlayer { core: loaded() };
+        for frame in [0, 29] {
+            assert_eq!(player.segment_end_at_frame(frame), Some(30));
+        }
+        for frame in [30, 44] {
+            assert_eq!(player.segment_end_at_frame(frame), Some(45));
+        }
+        assert_eq!(player.segment_end_at_frame(45), None);
     }
 
     #[test]

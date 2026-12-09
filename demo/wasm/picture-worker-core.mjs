@@ -1,6 +1,14 @@
 import {WORKER_PROTOCOL, MAX_BUNDLE_BYTES, MAX_PCM_BYTES, COPY_FRAMES,
   INSPECT_PAGE_SIZE, inspectionParent, integer, viewport, audioInfo, metadata, pixels, recordingSource, sourceIdentity, sameSource, audioWindow} from './worker-protocol.mjs';
 
+// A constant-size lookahead lets a presenter continue from the held picture
+// without transferring every segment or guessing boundaries from labels.
+function segmentEnds(player, frame) {
+  if (typeof player.segment_end_at_frame !== 'function') return null;
+  const end = player.segment_end_at_frame(frame);
+  return [end, end === player.frame_count ? null : player.segment_end_at_frame(end)];
+}
+
 // Factory injection is for the host-side test seam. The shipping entry point
 // always instantiates the real FmnPlayer from the fixed local Wasm module.
 export class PictureWorkerRuntime {
@@ -82,7 +90,8 @@ export class PictureWorkerRuntime {
         this.#width = message.width; this.#height = message.height;
         this.#player = candidate; candidate = null;
         this.#post({protocol: WORKER_PROTOCOL, id: message.id, kind: 'ready',
-          metadata: info, source, audioMode, audioReused: restoring, frame: firstFrame, width: this.#width, height: this.#height,
+          metadata: info, source, audioMode, audioReused: restoring, frame: firstFrame,
+          segmentEnds: segmentEnds(this.#player, firstFrame), width: this.#width, height: this.#height,
           pixels: rgba.buffer, channels}, [rgba.buffer, ...channels]);
       } else if (message.kind === 'inspect' && this.#player) {
         const frame = integer(message.frame, 'inspection frame', 0, this.#player.frame_count - 1);
@@ -121,7 +130,7 @@ export class PictureWorkerRuntime {
         this.#player.render_into(frame, new Uint8Array(buffer));
         this.#player.seek_frame(frame);
         this.#post({protocol: WORKER_PROTOCOL, id: message.id, kind: 'frame',
-          frame, width: this.#width, height: this.#height, pixels: buffer}, [buffer]);
+          frame, segmentEnds: segmentEnds(this.#player, frame), width: this.#width, height: this.#height, pixels: buffer}, [buffer]);
       } else {
         throw new Error('Unsupported picture worker request.');
       }
