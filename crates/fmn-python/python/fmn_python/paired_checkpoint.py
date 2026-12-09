@@ -97,21 +97,16 @@ def restore_pair_receipt(data, *, destination=None, options=None):
 
 def pair_inventory(data, destination, options):
     """Verify both artifacts; one valid primary is never evidence of a pair."""
-    from .batch_checkpoint import _inventory, _MAX_FILES
+    from .batch_checkpoint import _MAX_FILES, _publication_inventory
 
     pair = restore_pair_receipt(data, destination=destination, options=options)
     inventories = {}
     count = 0
     for role, receipt in (("primary", pair.primary), ("still", pair.still)):
-        files = _inventory(receipt.destination)
+        files = _publication_inventory(receipt.destination, receipt.format, receipt.bytes,
+                                       receipt.digest, receipt.frame_count)
         count += len(files)
         if count > _MAX_FILES:
             raise ValueError("checkpoint pair inventory exceeds its combined file budget")
-        if receipt.format == "png_sequence":
-            if not receipt.destination.is_dir():
-                raise ValueError("checkpoint PNG sequence must be a directory")
-        elif (len(files) != 1 or files[0]["path"] != ""
-              or files[0]["bytes"] != receipt.bytes or files[0]["sha256"] != receipt.digest):
-            raise ValueError("checkpoint pair " + role + " is missing or modified: native receipt mismatch")
         inventories[role] = files
     return inventories

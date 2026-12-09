@@ -11,6 +11,8 @@ import types
 import unittest
 from unittest.mock import patch
 
+from png_sequence_fixture import write_png_sequence
+
 ROOT = pathlib.Path(__file__).resolve().parents[1] / "python" / "fmn_python"
 PACKAGE = "_fmn_batch_checkpoint_tests"
 package = types.ModuleType(PACKAGE)
@@ -58,10 +60,7 @@ class CheckpointTests(unittest.TestCase):
             raise self.failures[scene]
         content = (scene.__name__ + "-native-publication-protocol-fixture").encode()
         if format == "png_sequence":
-            destination.mkdir(parents=True)
-            for index in range(2):
-                (destination / f"{index:06}.png").write_bytes(content + bytes([index]))
-            digest, size = "0" * 64, 2 * (len(content) + 1)
+            size, digest = write_png_sequence(destination, [content + b"\0", content + b"\1"])
         else:
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_bytes(content)
@@ -185,10 +184,58 @@ class CheckpointTests(unittest.TestCase):
     def test_sequence_changed_frame_detection(self):
         self.run_batch(format="png_sequence")
         self.calls.clear()
-        (self.output / "third/frames/000000.png").write_bytes(b"changed")
+        (self.output / "third/frames/frame_000000.png").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "modified"):
             self.run_batch(format="png_sequence", resume=True)
         self.assertEqual(self.calls, [])
+
+    def test_sequence_damage_before_first_record_is_never_admitted(self):
+        def damage(scene, destination, **options):
+            receipt = self.fake_render(scene, destination, **options)
+            frame = destination / "frame_000001.png"
+            frame.write_bytes(b"x" * frame.stat().st_size)
+            return receipt
+
+        with patch.object(batch, "render_scene", damage):
+            with self.assertRaisesRegex(ValueError, "native receipt mismatch"):
+                self.run_batch(format="png_sequence")
+        self.assertEqual(self.calls, [First])
+        self.assertEqual(self.document()["artifacts"], {})
+        self.assertEqual(self.document()["outcomes"][0]["status"], "not_run")
+        self.assertTrue((self.output / "first/frames/frame_000001.png").exists())
+
+    def test_sequence_receipt_fields_must_describe_the_published_frames(self):
+        self.run_batch(format="png_sequence")
+        self.calls.clear()
+        original = self.journal.read_bytes()
+        for change in ({"digest": "f" * 64}, {"bytes": 1}, {"frame_count": 1},
+                       {"frame_count": True}, {"frame_count": 2.0}):
+            with self.subTest(change=change):
+                document = json.loads(original)
+                document["outcomes"][0]["result"].update(change)
+                self.journal.write_text(json.dumps(document))
+                before = self.journal.read_bytes()
+                with self.assertRaises(ValueError):
+                    self.run_batch(format="png_sequence", resume=True)
+                self.assertEqual(self.journal.read_bytes(), before)
+        self.assertEqual(self.calls, [])
+
+    def test_sequence_marker_and_empty_directories_are_verified_before_record(self):
+        for kind in ("missing marker", "invalid marker", "empty directory", "missing frame"):
+            with self.subTest(kind=kind):
+                destination = self.root / kind
+                size, digest = write_png_sequence(destination, [b"one", b"two"])
+                if kind == "missing marker":
+                    (destination / "FMN_COMPLETE").unlink()
+                elif kind == "invalid marker":
+                    (destination / "FMN_COMPLETE").write_bytes(b"unfinished")
+                elif kind == "empty directory":
+                    (destination / "foreign").mkdir()
+                else:
+                    (destination / "frame_000000.png").unlink()
+                with self.assertRaisesRegex(ValueError, "native receipt mismatch"):
+                    checkpoint_module._publication_inventory(
+                        destination, "png_sequence", size, digest, 2)
 
     def test_plan_options_and_input_key_must_match(self):
         self.run_batch()

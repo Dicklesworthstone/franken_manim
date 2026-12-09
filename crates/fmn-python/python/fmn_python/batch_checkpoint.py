@@ -112,7 +112,7 @@ def _open_regular(path: Path):
         raise
 
 
-def _regular_file(path: Path, *, max_bytes=None, cancellation=None) -> dict[str, Any]:
+def _regular_file(path: Path, *, max_bytes=None, cancellation=None, sequence_hash=None) -> dict[str, Any]:
     """Hash without admitting links, devices, or files changed during the read."""
     from .cancellation import _check_cancelled
 
@@ -121,10 +121,14 @@ def _regular_file(path: Path, *, max_bytes=None, cancellation=None) -> dict[str,
         before = os.fstat(stream.fileno())
         if max_bytes is not None and before.st_size > max_bytes:
             raise ValueError("checkpoint inputs exceed their 1 GiB combined byte budget")
+        if sequence_hash is not None:
+            sequence_hash.update(before.st_size.to_bytes(8, "little"))
         digest, size = hashlib.sha256(), 0
         while chunk := stream.read(1024 * 1024):
             _check_cancelled(cancellation)
             digest.update(chunk)
+            if sequence_hash is not None:
+                sequence_hash.update(chunk)
             size += len(chunk)
             if max_bytes is not None and size > max_bytes:
                 raise ValueError("checkpoint inputs grew past their 1 GiB combined byte budget")
@@ -280,6 +284,57 @@ def _scan_error(error):
     # os.walk otherwise silently skips unreadable directories. An incomplete
     # inventory cannot be evidence that a completed render remains intact.
     raise error
+
+
+def _publication_inventory(destination: Path, format: str, size, digest, frame_count=None):
+    """Verify the native receipt and return the journal's per-file inventory."""
+    mismatch = f"checkpoint artifact is missing or modified: native receipt mismatch at {destination}"
+    if type(size) is not int or size < 0:
+        raise ValueError(mismatch)
+    if format != "png_sequence":
+        files = _inventory(destination)
+        if (len(files) != 1 or files[0]["path"] != ""
+                or files[0]["bytes"] != size or files[0]["sha256"] != digest):
+            raise ValueError(mismatch)
+        return files
+
+    if type(frame_count) is not int or not 0 < frame_count < _MAX_FILES:
+        raise ValueError("checkpoint PNG sequence has an invalid frame count or exceeds its file budget")
+    before = destination.lstat()
+    if not stat.S_ISDIR(before.st_mode):
+        raise ValueError(f"checkpoint PNG sequence must be a directory: {destination}")
+    names = [f"frame_{index:06d}.png" for index in range(frame_count)]
+    expected = set(names)
+    expected.add("FMN_COMPLETE")
+    with os.scandir(destination) as entries:
+        for entry in entries:
+            if entry.name not in expected or not entry.is_file(follow_symlinks=False):
+                raise ValueError(mismatch)
+            expected.remove(entry.name)
+    if expected:
+        raise ValueError(mismatch)
+
+    marker = _regular_file(destination / "FMN_COMPLETE")
+    marker_bytes = b"fmn-atomic-directory-v1\n"
+    if marker != {"bytes": len(marker_bytes), "sha256": hashlib.sha256(marker_bytes).hexdigest()}:
+        raise ValueError(mismatch)
+    files = [{"path": "FMN_COMPLETE", **marker}]
+    # PngSink hashes the length-prefixed leaf name and raw encoded bytes in
+    # sequence order, followed by the count. The completion marker is separate.
+    tree = hashlib.sha256(b"fmn-png-sequence-tree/v1\0")
+    total = 0
+    for name in names:
+        leaf = name.encode("ascii")
+        tree.update(len(leaf).to_bytes(8, "little"))
+        tree.update(leaf)
+        frame = _regular_file(destination / name, sequence_hash=tree)
+        total += frame["bytes"]
+        files.append({"path": name, **frame})
+    tree.update(frame_count.to_bytes(8, "little"))
+    if (total != size or tree.hexdigest() != digest
+            or _signature(before) != _signature(destination.lstat())):
+        raise ValueError(mismatch)
+    return files
 
 
 def _inventory(destination: Path) -> list[dict[str, Any]]:
@@ -538,11 +593,10 @@ class BatchCheckpoint(_CheckpointFile):
                     if not isinstance(receipt, dict) or receipt.get("destination") != str(destination) or receipt.get("format") != options["format"] or receipt.get("certified") is not False:
                         raise ValueError("invalid checkpoint publication receipt")
                     size, digest = receipt.get("bytes"), receipt.get("digest")
-                actual = _inventory(destination)
-                if artifacts.get(name) != actual:
+                actual = _publication_inventory(destination, options["format"], size, digest,
+                                                receipt.get("frame_count"))
+                if _json(artifacts.get(name)) != _json(actual):
                     raise ValueError(f"checkpoint artifact is missing or modified: {destination}")
-                if options["format"] != "png_sequence" and (len(actual) != 1 or actual[0]["bytes"] != size or actual[0]["sha256"] != digest):
-                    raise ValueError("checkpoint artifact does not match its native receipt")
                 self.artifacts[name] = actual
                 self.completed[name] = row
 
@@ -574,10 +628,9 @@ class BatchCheckpoint(_CheckpointFile):
                     from .bundle_checkpoint import restore_bundle_receipt
                     receipt = restore_bundle_receipt(receipt.as_dict(), destination=outcome.destination,
                                                      options=self.plan["options"])
-                files = _inventory(outcome.destination)
-                if (bundle_mode or receipt.format != "png_sequence") and (len(files) != 1 or files[0]["bytes"] != receipt.bytes or files[0]["sha256"] != receipt.digest):
-                    raise ValueError("published artifact does not match its native receipt")
-                self.artifacts[outcome.name] = files
+                self.artifacts[outcome.name] = _publication_inventory(
+                    outcome.destination, self.plan["options"]["format"], receipt.bytes, receipt.digest,
+                    receipt.frame_count if self.plan["options"]["format"] == "png_sequence" else None)
         payload = _json({"schema": _SCHEMA, "version": _VERSION, "key": self.key,
                          "plan": self.plan, "outcomes": rows, "artifacts": self.artifacts})
         self._publish(payload)

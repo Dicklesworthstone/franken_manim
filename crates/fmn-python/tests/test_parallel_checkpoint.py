@@ -20,6 +20,8 @@ import types
 import unittest
 from unittest.mock import patch
 
+from png_sequence_fixture import write_png_sequence
+
 PYTHON = Path(__file__).resolve().parents[1] / "python"
 sys.path.insert(0, str(PYTHON))
 from fmn_python.batch_checkpoint import BatchCheckpoint
@@ -101,20 +103,17 @@ def publish_worker(job):
     data = ("artifact:" + job["name"]).encode("utf-8")
     if format == "png_sequence":
         destination = Path(job["directory"]) / job["name"] / "frames"
-        destination.mkdir(parents=True, exist_ok=False)
-        for index in range(2):
-            with (destination / f"{index:06d}.png").open("xb") as stream:
-                stream.write(data)
-        data *= 2
+        size, digest = write_png_sequence(destination, [data, data])
     else:
         destination.parent.mkdir(parents=True, exist_ok=True)
         with destination.open("xb") as stream:
             stream.write(data)
+        size, digest = len(data), hashlib.sha256(data).hexdigest()
     if mode == "publish_then_crash":
         os._exit(24)
     return {"name": job["name"], "destination": str(destination), "status": "succeeded", "error": None,
             "result": {"destination": str(destination), "format": format, "certified": False,
-                       "bytes": len(data), "digest": hashlib.sha256(data).hexdigest(),
+                       "bytes": size, "digest": digest,
                        "engine": "fixture-no-raster", "frame_count": 2 if format == "png_sequence" else 1,
                        "fps": job["options"]["fps"] or 30, "threads": job["options"]["threads"],
                        "resolution": job["options"]["resolution"] or [64, 48], "seed": 0}}

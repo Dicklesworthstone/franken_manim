@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 
 from .batch_checkpoint import (
-    _CheckpointFile, _MAX_FILES, _checkpoint_inputs, _constructor_values, _inventory, _json, _scene_identity,
+    _CheckpointFile, _MAX_FILES, _checkpoint_inputs, _constructor_values, _json, _publication_inventory, _scene_identity,
 )
 from .subdivision import RenderSegment, SubdividedRecordingSession
 
@@ -63,27 +63,8 @@ def _restore_segment(row, root, options):
 
 def _clip_inventory(segment):
     receipt = segment.render
-    files = _inventory(receipt.destination)
-    if receipt.format == "png_sequence":
-        # Native PNG sequences are flat directories. Do not let empty added
-        # directories disappear from a files-only inventory.
-        if not receipt.destination.is_dir():
-            raise ValueError("checkpoint PNG clip must be a directory")
-        with os.scandir(receipt.destination) as entries:
-            for entry in entries:
-                if not entry.is_file(follow_symlinks=False):
-                    raise ValueError("checkpoint PNG clips cannot contain subdirectories or links")
-        if receipt.frame_count >= _MAX_FILES:
-            raise ValueError("checkpoint PNG clip exceeds its file budget")
-        expected = {f"frame_{index:06d}.png" for index in range(receipt.frame_count)}
-        expected.add("FMN_COMPLETE")  # Native atomic-directory marker is not a frame.
-        if ({item["path"] for item in files} != expected
-                or sum(item["bytes"] for item in files if item["path"] != "FMN_COMPLETE") != receipt.bytes):
-            raise ValueError("checkpoint PNG clip inventory disagrees with its native receipt")
-    elif (len(files) != 1 or files[0]["path"] != ""
-          or files[0]["bytes"] != receipt.bytes or files[0]["sha256"] != receipt.digest):
-        raise ValueError("checkpoint clip artifact disagrees with its native receipt")
-    return files
+    return _publication_inventory(receipt.destination, receipt.format, receipt.bytes,
+                                  receipt.digest, receipt.frame_count)
 
 
 class ClipCheckpoint(_CheckpointFile):

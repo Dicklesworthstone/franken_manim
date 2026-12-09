@@ -16,6 +16,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from png_sequence_fixture import write_png_sequence
+
 from fmn_python.batch_checkpoint import BatchCheckpoint
 from fmn_python.batch_rendering import RenderJob, SceneRenderOutcome
 from fmn_python.paired_output import PairedRenderResult, companion_png_path
@@ -29,17 +31,13 @@ def publication(path, format, *, fps=8, seed=7):
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = b"NOT-MEDIA checkpoint fixture " + path.name.encode()
     if format == "png_sequence":
-        path.mkdir()
-        for index in range(2):
-            (path / f"frame_{index:06d}.png").write_bytes(payload)
-        (path / "FMN_COMPLETE").write_bytes(b"fixture marker")
-        size = 2 * len(payload)
+        size, digest = write_png_sequence(path, [payload, payload])
     else:
         with path.open("xb") as stream:
             stream.write(payload)
-        size = len(payload)
+        size, digest = len(payload), hashlib.sha256(payload).hexdigest()
     return RenderResult(path, format, (64, 36), fps, 1, "fixture-no-renderer", size,
-                        hashlib.sha256(payload).hexdigest(), None if format == "wav" else 1 if format == "png" else 2,
+                        digest, None if format == "wav" else 1 if format == "png" else 2,
                         12000 if format == "wav" else None, seed)
 
 

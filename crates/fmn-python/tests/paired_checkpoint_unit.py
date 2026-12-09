@@ -22,6 +22,8 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
+from png_sequence_fixture import write_png_sequence
+
 ROOT = Path(__file__).resolve().parents[1] / "python" / "fmn_python"
 PACKAGE = "_fmn_paired_checkpoint_test"
 
@@ -119,18 +121,14 @@ class PairedCheckpointTests(unittest.TestCase):
         content = ("fixture-" + format + "-" + str(path)).encode()
         path.parent.mkdir(parents=True, exist_ok=True)
         if format == "png_sequence":
-            path.mkdir()
-            for index in range(2):
-                with (path / f"{index:010d}.png").open("xb") as stream:
-                    stream.write(content)
-            size = len(content) * 2
+            size, digest = write_png_sequence(path, [content, content])
         else:
             with path.open("xb") as stream:
                 stream.write(content)
-            size = len(content)
+            size, digest = len(content), hashlib.sha256(content).hexdigest()
         return rendering.RenderResult(
             path, format, resolution, fps, options.get("threads") or 1,
-            "fixture-not-native", size, hashlib.sha256(content).hexdigest(),
+            "fixture-not-native", size, digest,
             None if format == "wav" else 1 if format == "png" else 2,
             0 if format == "wav" else None, 17,
             animation_range=options.get("animation_range"),
@@ -357,7 +355,7 @@ class PairedCheckpointTests(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_combined_file_budget_includes_the_png(self):
-        with patch.object(journal, "_MAX_FILES", 2):
+        with patch.object(journal, "_MAX_FILES", 3):
             with self.assertRaisesRegex(ValueError, "combined file budget"):
                 self.run_batch(format="png_sequence")
         self.assertEqual(self.saved()["outcomes"][0]["status"], "not_run")

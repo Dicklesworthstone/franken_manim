@@ -29,11 +29,9 @@ class CheckpointIoTests(unittest.TestCase):
         })
         self.assertEqual(checkpoint_module._read_document(path), {"checkpoint": 2})
 
-    def test_unreadable_sequence_subdirectory_cannot_be_ignored(self):
+    def test_unreadable_sequence_directory_cannot_be_ignored(self):
         self.fixture.run_batch(format="png_sequence")
-        blocked = self.fixture.output / "first/frames/unreadable"
-        blocked.mkdir()
-        (blocked / "extra.png").write_bytes(b"unknown frame")
+        blocked = self.fixture.output / "first/frames"
         original = checkpoint_module.os.scandir
         def deny(path):
             if pathlib.Path(path) == blocked:
