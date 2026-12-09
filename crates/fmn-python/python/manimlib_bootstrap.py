@@ -156,6 +156,17 @@ _ASPECT_RATIO, _FRAME_WIDTH, _FRAME_X_RADIUS, _FRAME_Y_RADIUS = _frame_metrics(
 _RATE_FUNC_NAMES = {}
 
 
+class _ArrayPointFunction:
+    """A stock point map with equivalent scalar and batched implementations."""
+
+    def __init__(self, point, rows):
+        self.point = point
+        self.rows = rows
+
+    def __call__(self, point):
+        return self.point(point)
+
+
 def _linear_rate(t):
     return t
 
@@ -1479,10 +1490,13 @@ class Mobject(_BridgeMobject):
     def apply_function(self, function, **kwargs):
         if len(kwargs) == 0:
             kwargs["about_point"] = _ORIGIN
-        self.apply_points_function(
-            lambda points: _np.array([function(point) for point in points]),
-            **kwargs,
-        )
+        if type(function) is _ArrayPointFunction:
+            self.apply_points_function(function.rows, **kwargs)
+        else:
+            self.apply_points_function(
+                lambda points: _np.array([function(point) for point in points]),
+                **kwargs,
+            )
         return self
 
     def apply_function_to_position(self, function):

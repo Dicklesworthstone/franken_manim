@@ -52,6 +52,36 @@ def wave_construction_envelope_and_hooks():
     close(line.get_end(), 2 * m.RIGHT)
 
 
+def wave_batches_stock_rows_and_keeps_replaced_maps_live():
+    points = np.column_stack([
+        np.linspace(-2.0, 2.0, 1025), np.zeros(1025), np.ones(1025),
+    ])
+    stock = m.Mobject().set_points(points)
+    custom = m.Mobject().set_points(points)
+    fast, slow = [m.ApplyWave(mob, amplitude=.6, rate_func=m.linear) for mob in (stock, custom)]
+    calls, original = [], slow.homotopy
+    def authored(x, y, z, t):
+        calls.append(t)
+        return original(x, y, z, t)
+    slow.homotopy = authored
+    fast.begin()
+    slow.begin()
+    for alpha in (.24, .79, .31, 0., 1.):
+        calls.clear()
+        fast.interpolate(alpha)
+        slow.interpolate(alpha)
+        np.testing.assert_array_equal(stock.get_points(), custom.get_points())
+        assert len(calls) == len(points)
+    # An authored apply_function may retain and reuse the public callable.
+    # Intervening changes to the animation's point map must still take effect.
+    held = fast.function_at_time_t(.5)
+    fast.homotopy = lambda x, y, z, t: np.array([x, y, z + t])
+    stock.apply_function(held)
+    np.testing.assert_array_equal(stock.get_points()[:, 2], np.full(len(points), 1.5))
+    fast.finish()
+    slow.finish()
+
+
 def wiggle_direct_and_pivots():
     line = m.Line(m.LEFT, m.RIGHT)
     before = line.get_points().copy()
@@ -257,7 +287,8 @@ def rendered_effects_are_not_noops_and_repeat_across_threads():
 
 
 for case in (
-    wave_and_aliases, wave_construction_envelope_and_hooks, wiggle_direct_and_pivots,
+    wave_and_aliases, wave_construction_envelope_and_hooks,
+    wave_batches_stock_rows_and_keeps_replaced_maps_live, wiggle_direct_and_pivots,
     gaussian_widths_and_style_restore, width_family_and_authored_taper,
     live_rate_without_speculative_sampling, grow_after_sequential_mutation,
     grow_partial_endpoint_and_removal, inside_out_after_sequential_mutation,

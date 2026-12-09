@@ -369,6 +369,11 @@ def _install_wave(g):
         return False
     Homotopy, Mobject, np = g["Homotopy"], g["Mobject"], g["_np"]
 
+    original_factory = Homotopy.function_at_time_t
+    array_map = g.get("_ArrayPointFunction")
+    stock_there_and_back = g.get("_there_and_back_rate")
+    stock_smooth = g.get("_smooth_rate")
+
     def wave_init(self, mobject, direction=g["_UP"], amplitude=0.2,
                   run_time=_DefaultRunTime(1.0), **kwargs):
         if not isinstance(mobject, Mobject):
@@ -400,11 +405,44 @@ def _install_wave(g):
                     raise ValueError("ApplyWave phase is outside the finite real domain") from error
             return point + g["there_and_back"](float(phase)) * vector
 
+        def map_rows(points, t):
+            if t == 0.0 or t == 1.0:
+                return points
+            with np.errstate(over="raise", invalid="raise", divide="raise"):
+                try:
+                    powers = np.exp(2.0 * ((points[:, 0] - left) / extent - 0.5))
+                    phases = np.power(t, powers).astype(float, copy=False)
+                except FloatingPointError as error:
+                    raise ValueError("ApplyWave phase is outside the finite real domain") from error
+            nudges = stock_smooth(np.where(phases < 0.5, 2 * phases, 2 * (1 - phases)))
+            return points + nudges[:, None] * vector
+
+        self._wave_original_map = homotopy
+        self._wave_rows = map_rows
         self.direction, self.amplitude = tuple(direction), amplitude
         timing = {} if isinstance(run_time, _DefaultRunTime) and kwargs.get("run_time_frames") is not None else {
             "run_time": float(run_time),
         }
         super(Wave, self).__init__(homotopy, mobject, **timing, **kwargs)
+
+    def function_at_time_t(self, t):
+        factory = super(Wave, self).function_at_time_t
+        scalar = factory(t)
+        if (array_map is None or stock_smooth is None or stock_there_and_back is None
+                or getattr(factory, "__func__", None) is not original_factory
+                or self.homotopy is not self._wave_original_map or not 0 <= t <= 1):
+            return scalar
+
+        def rows(points):
+            # User hooks may replace the map or its rate between creating
+            # the callable and applying it to a particular geometry field.
+            if (self.homotopy is not self._wave_original_map
+                    or g["there_and_back"] is not stock_there_and_back
+                    or g.get("_smooth_rate") is not stock_smooth):
+                return np.array([scalar(point) for point in points])
+            return self._wave_rows(points, t)
+
+        return array_map(scalar, rows)
 
     # Keep every qualified alias and already-existing subclass attached to
     # the original class object. Homotopy delegates all geometry writes to
@@ -412,4 +450,5 @@ def _install_wave(g):
     Wave.__bases__ = (Homotopy,)
     Wave._native_kind = None
     _method(Wave, "__init__", wave_init)
+    _method(Wave, "function_at_time_t", function_at_time_t)
     return True
