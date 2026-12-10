@@ -197,10 +197,12 @@ class _FreshNamespace(importlib.machinery.NamespaceLoader):
 
     def exec_module(self, module: ModuleType) -> None:
         module.__file__ = None
+        self.owner._remember_parent(module.__name__)
         if self.owner._reload_inputs is not None:
             self.owner._reload_inputs.remember_parent(module.__name__)
         self.owner._loaded[module.__name__] = module
         super().exec_module(module)
+        self.owner._published_parent(module.__name__, module)
 
 
 class _FreshSource(importlib.machinery.SourceFileLoader):
@@ -223,10 +225,12 @@ class _FreshSource(importlib.machinery.SourceFileLoader):
         return code
 
     def exec_module(self, module: ModuleType) -> None:
+        self.owner._remember_parent(module.__name__)
         if self.owner._reload_inputs is not None:
             self.owner._reload_inputs.remember_parent(module.__name__)
         self.owner._loaded[module.__name__] = module
         super().exec_module(module)
+        self.owner._published_parent(module.__name__, module)
 
 
 class _ProjectFinder(importlib.abc.MetaPathFinder):
@@ -356,6 +360,7 @@ class SceneSource:
         self._source_capture_error: str | None = None
         self._saved: dict[str, Any] = {}
         self._loaded: dict[str, ModuleType] = {}
+        self._parent_bindings: dict[tuple[int, str], tuple[ModuleType, str, Any, Any]] = {}
         self._paths: list[str] = []
         self._finder = _ProjectFinder(self)
         self._entered = False
@@ -452,6 +457,52 @@ class SceneSource:
         self._source_bytes[path] = source
         self._source_capture_bytes += len(source)
 
+    def _remember_parent(self, fullname):
+        """Remember child bindings on parents that outlive this source graph."""
+        parent_name, _, leaf = fullname.rpartition(".")
+        parent = sys.modules.get(parent_name)
+        if not isinstance(parent, ModuleType) or self._loaded.get(parent_name) is parent:
+            return None
+        key = (id(parent), leaf)
+        if key not in self._parent_bindings:
+            value = vars(parent).get(leaf, _MISSING)
+            self._parent_bindings[key] = (parent, leaf, value, value)
+        return key
+
+    def _published_parent(self, fullname, module):
+        # Importlib publishes a successfully executed child after exec_module
+        # returns. A failing loader must retain the preceding expected binding.
+        key = self._remember_parent(fullname)
+        if key is not None:
+            parent, leaf, previous, _ = self._parent_bindings[key]
+            self._parent_bindings[key] = (parent, leaf, previous, module)
+
+    def _detach_parents(self, modules):
+        for fullname, module in modules.items():
+            parent_name, _, leaf = fullname.rpartition(".")
+            parent = sys.modules.get(parent_name)
+            if (not isinstance(parent, ModuleType) or modules.get(parent_name) is parent
+                    or vars(parent).get(leaf, _MISSING) is not module):
+                continue
+            # `from parent import child` consults parent.child before trying
+            # sys.modules or any finder. Eviction alone cannot refresh it.
+            self._remember_parent(fullname)
+            if self._reload_inputs is not None:
+                self._reload_inputs.remember_parent(fullname)
+            vars(parent).pop(leaf)
+            self._published_parent(fullname, _MISSING)
+
+    def _restore_parents(self):
+        for parent, leaf, previous, published in reversed(tuple(self._parent_bindings.values())):
+            # Respect later authored replacements/deletions just as __exit__
+            # respects an explicit replacement in sys.modules.
+            if vars(parent).get(leaf, _MISSING) is published:
+                if previous is _MISSING:
+                    vars(parent).pop(leaf, None)
+                else:
+                    vars(parent)[leaf] = previous
+        self._parent_bindings.clear()
+
     def _check_collisions(self) -> None:
         # A pre-existing foreign package must not redirect relative imports to
         # another checkout. Refuse before executing either project's code.
@@ -492,6 +543,7 @@ class SceneSource:
                 # `from namespace import helper` can bypass sys.modules and
                 # keep using a previous generation's helper indefinitely.
                 self._saved[name] = module
+        self._detach_parents(self._saved)
         for name in self._saved:
             sys.modules.pop(name, None)
         # Keep the historical absolute sibling-import behavior as well as the
@@ -583,6 +635,7 @@ class SceneSource:
                 # destroying it. Normal imports above have just been removed.
                 if name not in sys.modules:
                     sys.modules[name] = module
+            self._restore_parents()
             for index in range(len(sys.meta_path) - 1, -1, -1):
                 if sys.meta_path[index] is self._finder:
                     del sys.meta_path[index]

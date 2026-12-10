@@ -50,6 +50,18 @@ class SceneLoading(unittest.TestCase):
         self.assertEqual(sys.path, self.initial_path)
         self.assertEqual(sys.meta_path, self.initial_finders)
 
+    def foreign_package(self):
+        temporary = tempfile.TemporaryDirectory(prefix="fmn-foreign-package-")
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        package = directory / "scene_foreign"
+        package.mkdir()
+        (package / "__init__.py").write_text(
+            f"__path__.append({str(self.root)!r})\n", encoding="utf-8",
+        )
+        with patch.object(sys, "path", [str(directory), *sys.path]):
+            return importlib.import_module("scene_foreign")
+
     def test_module_lives_for_entire_scene_execution(self):
         path = self.source("class Demo(Scene):\n    def identity(self):\n        import sys\n        return sys.modules[__name__].Demo is type(self)\n")
         with SceneSource(path, Scene) as loaded:
@@ -116,6 +128,66 @@ class SceneLoading(unittest.TestCase):
             self.assertIsNot(sys.modules["scene_helper"], old)
         self.assertIs(sys.modules["scene_helper"], old)
         self.assertEqual(old.VALUE, 11)
+
+    def test_foreign_parent_cached_child_is_refreshed_and_restored(self):
+        parent = self.foreign_package()
+        helper = self.write("helper.py", "VALUE = 11\n")
+        original = importlib.import_module("scene_foreign.helper")
+        timestamp = helper.stat().st_mtime_ns
+        helper.write_text("VALUE = 22\n", encoding="utf-8")
+        os.utime(helper, ns=(timestamp, timestamp))
+        path = self.source("from scene_foreign import helper\nVALUE = helper.VALUE\n")
+        with SceneSource(path, Scene) as source:
+            self.assertEqual(source.module.VALUE, 22)
+            self.assertIsNot(parent.helper, original)
+            self.assertIs(parent.helper, sys.modules["scene_foreign.helper"])
+            self.assertIs(source.module.helper, parent.helper)
+            self.assertIs(sys.modules["scene_foreign"], parent)
+        self.assertIs(parent.helper, original)
+        self.assertIs(sys.modules["scene_foreign.helper"], original)
+        self.assertEqual(original.VALUE, 11)
+        self.assert_restored()
+
+    def test_foreign_parent_does_not_leak_children_between_source_contexts(self):
+        parent = self.foreign_package()
+        helper = self.write("helper.py", "VALUE = 1\n")
+        path = self.source("from scene_foreign import helper\nVALUE = helper.VALUE\n")
+        for value in (1, 2):
+            helper.write_text(f"VALUE = {value}\n", encoding="utf-8")
+            with SceneSource(path, Scene) as source:
+                self.assertEqual(source.module.VALUE, value)
+                self.assertIs(parent.helper, source.module.helper)
+            self.assertNotIn("helper", vars(parent))
+            self.assertNotIn("scene_foreign.helper", sys.modules)
+        self.assert_restored()
+
+    def test_failed_child_import_restores_foreign_parent_cached_child(self):
+        parent = self.foreign_package()
+        helper = self.write("helper.py", "VALUE = 1\n")
+        original = importlib.import_module("scene_foreign.helper")
+        helper.write_text("raise RuntimeError('helper failed')\n", encoding="utf-8")
+        path = self.source("from scene_foreign import helper\n")
+        with self.assertRaisesRegex(RuntimeError, "helper failed"):
+            with SceneSource(path, Scene):
+                self.fail("failed helper entered")
+        self.assertIs(parent.helper, original)
+        self.assertIs(sys.modules["scene_foreign.helper"], original)
+        self.assert_restored()
+
+    def test_foreign_parent_explicit_rebinding_survives_source_exit(self):
+        parent = self.foreign_package()
+        self.write("helper.py", "VALUE = 1\n")
+        path = self.source("from scene_foreign import helper\n")
+        replacement = object()
+        with SceneSource(path, Scene):
+            parent.helper = replacement
+        self.assertIs(parent.helper, replacement)
+        self.assertNotIn("scene_foreign.helper", sys.modules)
+        del parent.helper
+        with SceneSource(path, Scene):
+            del parent.helper
+        self.assertNotIn("helper", vars(parent))
+        self.assert_restored()
 
     def test_foreign_helper_and_package_refuse_without_mutation(self):
         for name, file in (("scene_helper", "scene_helper.py"), ("lesson", "lesson/__init__.py")):

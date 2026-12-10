@@ -135,10 +135,12 @@ def reload_source(owner: SceneSource, *, if_changed: bool = False, _prepare=None
     if if_changed and not changed:
         return owner.module
     old_module, old_scenes = owner.module, owner.scenes
+    old_parent_bindings = dict(owner._parent_bindings)
     owner._reload_inputs = inputs
     owner._loaded = {}
     owner.source_digests = {}
     try:
+        owner._detach_parents(loaded)
         for name, module in loaded.items():
             if sys.modules.get(name) is module:
                 sys.modules.pop(name)
@@ -161,6 +163,7 @@ def reload_source(owner: SceneSource, *, if_changed: bool = False, _prepare=None
             if module is not _MISSING:
                 sys.modules[name] = module
         inputs.restore_parents()
+        owner._parent_bindings = old_parent_bindings
         owner._loaded = loaded
         owner.source_digests = old_digests
         owner.module, owner.scenes = old_module, old_scenes

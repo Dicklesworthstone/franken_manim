@@ -41,6 +41,18 @@ class SourceReloadTests(unittest.TestCase):
         path.write_bytes(source.encode() if isinstance(source, str) else source)
         return path
 
+    def foreign_package(self):
+        temporary = tempfile.TemporaryDirectory(prefix="fmn-reload-parent-")
+        self.addCleanup(temporary.cleanup)
+        directory = Path(temporary.name)
+        package = directory / "reload_external"
+        package.mkdir()
+        (package / "__init__.py").write_text(
+            f"__path__.append({str(self.root)!r})\n", encoding="utf-8",
+        )
+        with patch.object(sys, "path", [str(directory), *sys.path]):
+            return importlib.import_module("reload_external")
+
     def test_primary_reload_updates_discovery_without_replacing_old_instances(self):
         path = self.write("scene.py", "from fmn_reload_test_support import Scene\nclass Old(Scene):\n    VALUE=1\n")
         with SceneSource(path, self.Scene) as source:
@@ -111,6 +123,72 @@ class SourceReloadTests(unittest.TestCase):
             self.assertEqual(source.module.value(), 4)
             helper.write_text("VALUE=9\n")
             self.assertEqual(source.reload(if_changed=True).value(), 9)
+
+    def test_foreign_parent_from_import_tracks_every_reloaded_generation(self):
+        parent = self.foreign_package()
+        helper = self.write("helper.py", "VALUE=1\n")
+        path = self.write("scene.py", "from reload_external import helper\nVALUE=helper.VALUE\n")
+        with SceneSource(path, self.Scene) as source:
+            first = parent.helper
+            for value in (2, 3):
+                helper.write_text(f"VALUE={value}\n", encoding="utf-8")
+                module = source.reload(if_changed=True)
+                self.assertEqual(module.VALUE, value)
+                self.assertIs(parent.helper, module.helper)
+                self.assertIs(parent.helper, sys.modules["reload_external.helper"])
+                self.assertEqual(source.source_digests[helper], hashlib.sha256(helper.read_bytes()).hexdigest())
+                self.assertIs(source.reload(if_changed=True), module)
+            self.assertEqual(first.VALUE, 1)
+            self.assertIs(sys.modules["reload_external"], parent)
+        self.assertNotIn("helper", vars(parent))
+        self.assertNotIn("reload_external.helper", sys.modules)
+
+    def test_foreign_parent_from_import_rolls_back_and_recovers(self):
+        parent = self.foreign_package()
+        helper = self.write("helper.py", "VALUE=1\n")
+        text = "from reload_external import helper\nVALUE=helper.VALUE\n"
+        path = self.write("scene.py", text)
+        with SceneSource(path, self.Scene) as source:
+            previous, child = source.module, parent.helper
+            helper.write_text("VALUE=2\n", encoding="utf-8")
+            path.write_text(text + "raise RuntimeError('after import')\n", encoding="utf-8")
+            with self.assertRaisesRegex(RuntimeError, "after import"):
+                source.reload()
+            self.assertIs(source.module, previous)
+            self.assertIs(parent.helper, child)
+            self.assertIs(sys.modules["reload_external.helper"], child)
+            path.write_text(text, encoding="utf-8")
+            self.assertEqual(source.reload(if_changed=True).VALUE, 2)
+            self.assertIs(parent.helper, source.module.helper)
+        self.assertNotIn("helper", vars(parent))
+
+    def test_unused_child_is_detached_until_original_foreign_binding_is_restored(self):
+        parent = self.foreign_package()
+        self.write("helper.py", "VALUE=1\n")
+        original = importlib.import_module("reload_external.helper")
+        path = self.write("scene.py", "import reload_external.helper\n")
+        with SceneSource(path, self.Scene) as source:
+            path.write_text("VALUE=2\n", encoding="utf-8")
+            module = source.reload()
+            self.assertEqual(module.VALUE, 2)
+            self.assertNotIn("helper", vars(parent))
+            self.assertNotIn("reload_external.helper", sys.modules)
+            self.assertIs(source.reload(if_changed=True), module)
+        self.assertIs(parent.helper, original)
+        self.assertIs(sys.modules["reload_external.helper"], original)
+
+    def test_parent_rebinding_after_reload_is_not_overwritten_at_exit(self):
+        parent = self.foreign_package()
+        helper = self.write("helper.py", "VALUE=1\n")
+        original = importlib.import_module("reload_external.helper")
+        path = self.write("scene.py", "import reload_external.helper\n")
+        replacement = object()
+        with SceneSource(path, self.Scene) as source:
+            helper.write_text("VALUE=2\n", encoding="utf-8")
+            source.reload()
+            parent.helper = replacement
+        self.assertIs(parent.helper, replacement)
+        self.assertIs(sys.modules["reload_external.helper"], original)
 
     def test_primary_syntax_failure_preserves_modules_and_prior_source_capture(self):
         path = self.write("scene.py", "VALUE=4\n")
