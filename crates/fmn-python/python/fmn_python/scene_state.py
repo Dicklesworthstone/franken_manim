@@ -300,6 +300,17 @@ def install_scene_state(native: Any) -> None:
         # refusal must not leave restored geometry with newer authored data.
         prepared, uniforms = scene_attributes.prepare_projection(
             self._attributes, self._uniforms, np, self._attribute_members)
+        projections = [
+            (member, list(children), list(updaters), tuple(set(values) for values in locks))
+            for member, children, updaters, _extras, locks in self._python_projections
+        ]
+        partial_edges = []
+        if self._checkpoint is None:
+            for member, children, _updaters, _locks in projections:
+                current = tuple(member.submobjects)
+                if (len(current) != len(children)
+                        or any(a is not b for a, b in zip(current, children))):
+                    partial_edges.append((member, children))
         # The native document also contains the ignored frame's live records.
         # Preserve their current values across that restore, just as its
         # separate orientation/FOV and Python attributes remain untouched.
@@ -308,20 +319,32 @@ def install_scene_state(native: Any) -> None:
         if ignored_camera is not None and self._checkpoint is not None:
             ignored_geometry = (np.array(ignored_camera.data, copy=True),
                                 ignored_camera._core.center(), ignored_camera._core.shape())
+        # Ignored drawable overlays require become-based restoration. Reattach
+        # the captured proxies first: become aligns existing child slots and
+        # would otherwise restore records onto replacements while authored
+        # attributes still refer to the original children. Commit through the
+        # live lists so native and Python edges agree. Clear all changed edges
+        # before rebuilding, since an edit may have reversed an ancestry edge.
+        for member, _children in partial_edges:
+            member.submobjects.clear()
+        for member, children in partial_edges:
+            member.submobjects[:] = children
         original_restore(self, scene)
         if ignored_geometry is not None:
             records, center, shape = ignored_geometry
             ignored_camera.data[:] = records
             ignored_camera._core._adopt_geometry(center, shape)
-        if self._checkpoint is not None:
-            # Native restore has already restored all graph edges and records.
-            # Refresh ONLY Python projections, without become/alignment writes
-            # that would replace identities or invalidate restored view epochs.
-            for member, children, updaters, _extras, locks in self._python_projections:
+        for member, children, updaters, locks in projections:
+            if self._checkpoint is not None:
+                # Native restore already restored graph edges and records.
+                # Refresh only Python edges, preserving restored view epochs.
                 member.submobjects._replace_projection(children)
-                member.updaters[:] = updaters
-                for name, values in zip(("locked_data_keys", "const_data_keys", "locked_uniform_keys"), locks):
-                    setattr(member, name, set(values))
+            # become matches only the root's Python updater list, and neither
+            # restore path carries the Python lock sets in native records.
+            member.updaters[:] = updaters
+            for name, values in zip(("locked_data_keys", "const_data_keys", "locked_uniform_keys"), locks):
+                setattr(member, name, values)
+        if self._checkpoint is not None:
             # Arena rollback also rolls back handle allocation. A newer
             # helper copy may have occupied a restored descendant's handle;
             # root-only reseating would leave that helper in the native
