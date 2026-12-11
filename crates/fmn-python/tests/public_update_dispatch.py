@@ -221,6 +221,68 @@ class PublicUpdateTests(unittest.TestCase):
         events.clear(); root.update(.1)
         self.assertEqual(events, ['a', 'c'])
 
+    def test_plain_updater_family_edits_preserve_native_slot_snapshots(self):
+        # No update/native-hook overrides: the ordinary recursive shortcut
+        # used to rewalk the edited graph, skipping b and ticking c too soon.
+        a, b, c = m.Square(), m.Square(), m.Square()
+        root = m.Group(a, b)
+        scene = m.Scene().add(root, c).remove(c)
+        probes = [scene._record_field_probe(leaf, 'point', 0) for leaf in (a, b, c)]
+        root.add_updater(lambda obj, dt: obj.remove(b).add(c), call=False)
+        root.update(.25)
+        self.assertEqual([len(probe.values()) for probe in probes], [1, 1, 0])
+        root.update(.5)
+        self.assertEqual([len(probe.values()) for probe in probes], [2, 1, 1])
+
+    def test_plain_updater_edits_reach_the_same_boundary_during_play_and_wait(self):
+        for mode in ('wait', 'play', 'camera'):
+            with self.subTest(mode=mode):
+                a, b, c = m.Square(), m.Square(), m.Square()
+                root = m.Group(a, b)
+                animated = m.Square().shift(m.UP)
+                scene = m.Scene().add(root, animated, c).remove(c)
+                probes = [scene._record_field_probe(leaf, 'point', 0) for leaf in (a, b, c)]
+                visits, deltas = [], []
+
+                def replace(obj, dt):
+                    # The parent's host traversal already took this snapshot.
+                    # Record expected native visits across both frame and
+                    # zero-dt lifecycle passes without assuming their count.
+                    visits.extend(id(child) for child in obj.submobjects)
+                    deltas.append(dt)
+                    if dt > 0:
+                        obj.remove(b).add(c)
+
+                root.add_updater(replace, call=False)
+                self.assertTrue(scene._fmn_requires_public_scene_update())
+                self.assertEqual(visits, [])  # admission executed no callback
+                if mode == 'wait':
+                    scene.wait_frames(2)
+                else:
+                    target = scene.frame if mode == 'camera' else animated
+                    scene.play(target.animate.shift(m.RIGHT), run_time_frames=2,
+                               rate_func=m.linear)
+                self.assertEqual(sum(dt > 0 for dt in deltas), 2)
+                self.assertGreater(visits.count(id(b)), 0)
+                self.assertGreater(visits.count(id(c)), 0)
+                self.assertEqual([len(probe.values()) for probe in probes],
+                                 [visits.count(id(leaf)) for leaf in (a, b, c)])
+
+    def test_late_resume_does_not_add_native_descendants_to_a_pruned_pass(self):
+        leaf = m.Square()
+        branch = m.Square().add(leaf)
+        root = m.Group(branch)
+        scene = m.Scene().add(root)
+        leaf_probe = scene._record_field_probe(leaf, 'point', 0)
+        branch_probe = scene._record_field_probe(branch, 'point', 0)
+        branch.suspend_updating(recurse=False)
+        root.add_updater(lambda obj, dt: branch.resume_updating(
+            recurse=False, call_updater=False), call=False)
+        root.update(.25)
+        self.assertEqual((len(branch_probe.values()), len(leaf_probe.values())), (1, 0))
+        root.update(.5)
+        self.assertEqual((len(branch_probe.values()), len(leaf_probe.values())), (2, 1))
+
     def test_a_child_leaving_mid_pass_does_not_skip_its_sibling(self):
         # C-38: the Reference's live walk skips `b` when `a` removes itself.
         events = []
@@ -422,7 +484,9 @@ class PublicUpdateTests(unittest.TestCase):
     def test_admission_scan_matches_the_per_member_oracle(self):
         # fm-5wq.31: the scan decides each class once and checks only the
         # instance dictionaries per member. The oracle is the previous loop,
-        # which asked the movement helpers about every member.
+        # which asked the movement helpers about every member, now including
+        # the ordinary callbacks that also require one snapshot boundary.
+        from inspect import getattr_static
         scan = m.Scene._fmn_requires_public_scene_update
         cells = dict(zip(scan.__code__.co_freevars, (cell.cell_contents for cell in scan.__closure__)))
 
@@ -436,7 +500,7 @@ class PublicUpdateTests(unittest.TestCase):
             if any(implementation(type(scene), name, memo) is not method
                    for name, method in expected.items()):
                 return True
-            pending, seen = [scene.frame, *scene.mobjects], set()
+            pending, seen = list(scene.mobjects), set()
             while pending:
                 member = pending.pop()
                 if id(member) in seen:
@@ -444,6 +508,9 @@ class PublicUpdateTests(unittest.TestCase):
                 seen.add(id(member))
                 if not isinstance(member, cells["Mobject"]) or changed(
                         member, cells["object_protocols"], memo):
+                    return True
+                updaters = getattr_static(member, "updaters", None)
+                if type(updaters) not in (list, tuple) or len(updaters):
                     return True
                 expected = next(cells["child_descriptors"][cls] for cls in type(member).__mro__
                                 if cls in cells["child_descriptors"])
@@ -475,10 +542,21 @@ class PublicUpdateTests(unittest.TestCase):
             edit(scene, squares)
             return scene
 
+        def late_callback(scene, squares):
+            self.assertFalse(scene._fmn_requires_public_scene_update())
+            squares[40].add_updater(lambda obj, dt: None, call=False)
+
         edits = {
             "plain": lambda scene, squares: None,
             "ordinary instance attributes": lambda scene, squares: [
                 setattr(square, "label", index) for index, square in enumerate(squares)],
+            "deep ordinary callback": lambda scene, squares: squares[40].add_updater(
+                lambda obj, dt: None, call=False),
+            "empty same-class members before active list": lambda scene, squares:
+                squares[0].add_updater(lambda obj, dt: None, call=False),
+            "active list before empty same-class members": lambda scene, squares:
+                squares[-1].add_updater(lambda obj, dt: None, call=False),
+            "callback added after an earlier admission": late_callback,
             "authored class deep in a group": lambda scene, squares: squares[40].add(Authored()),
             "instance hook on one member": lambda scene, squares: setattr(
                 squares[50], "update", lambda dt=0: None),
@@ -510,6 +588,10 @@ class PublicUpdateTests(unittest.TestCase):
                 self.assertEqual(scene._fmn_requires_public_scene_update(), verdicts[name])
         self.assertIs(verdicts["plain"], False)
         self.assertIs(verdicts["ordinary instance attributes"], False)
+        self.assertIs(verdicts["deep ordinary callback"], True)
+        self.assertIs(verdicts["empty same-class members before active list"], True)
+        self.assertIs(verdicts["active list before empty same-class members"], True)
+        self.assertIs(verdicts["callback added after an earlier admission"], True)
         self.assertIs(verdicts["authored class deep in a group"], True)
         self.assertIs(verdicts["instance hook on one member"], True)
         self.assertIs(verdicts["shipped function first, a real hook later"], True)

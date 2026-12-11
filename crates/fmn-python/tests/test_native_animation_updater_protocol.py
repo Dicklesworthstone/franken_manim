@@ -8,8 +8,424 @@ import unittest
 from pathlib import Path
 
 from test_animation_updater_protocol import adapter, environment
+from fmn_python.updater_dispatch import install_updater_dispatch
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def public_dispatch_environment():
+    """Run the full shipping dispatcher with explicit native-slot storage.
+
+    A recursive native call snapshots each current child list, like Stage's
+    updater walk. It deliberately does not reuse the host's earlier traversal;
+    deciding when that shortcut is equivalent is the production adapter's job.
+    """
+    native = types.SimpleNamespace(native_calls=[], ticks=[])
+
+    class Mobject:
+        def __init__(self, name, *children, native_slot=False):
+            self.name = name
+            self.submobjects = list(children)
+            self.updaters = []
+            self.suspended = False
+            self.native_slot = native_slot
+            self.native_callback = None
+
+        def _is_bound(self):
+            return False
+
+        def _is_updating_suspended(self):
+            return self.suspended
+
+        def has_updaters(self):
+            return bool(self.updaters) or any(child.has_updaters() for child in self.submobjects)
+
+        def _has_native_updaters_in_family(self):
+            return self.native_slot or any(child._has_native_updaters_in_family()
+                                           for child in self.submobjects)
+
+        def add_updater(self, callback, call=True):
+            self.updaters.append(callback)
+            if call:
+                self.update(0.)
+            return self
+
+        def _dispatch_updater(self, callback, dt):
+            callback(self, dt)
+
+        def _update_native_mobject(self, dt, recurse):
+            native.native_calls.append((self.name, dt, recurse))
+
+            def visit(member, descend):
+                if member.suspended:
+                    return
+                if descend:
+                    for child in list(member.submobjects):
+                        visit(child, True)
+                if member.native_slot:
+                    if member.native_callback is not None:
+                        member.native_callback(member, dt)
+                    native.ticks.append((member.name, dt))
+
+            visit(self, recurse)
+
+    class Core:
+        @property
+        def time(self):
+            return self.__dict__.get('_time', 0.)
+
+        @time.setter
+        def time(self, value):
+            self._time = value
+
+    class Scene(Core):
+        def __init__(self, *roots):
+            self.mobjects = list(roots)
+            self.always_update_mobjects = False
+
+        def update_frame(self, dt=0., force_draw=False):
+            self.time += dt
+            self.update_mobjects(dt)
+
+        def add_sound(self, *args):
+            pass
+
+    def family(root):
+        yield root
+        for child in root.submobjects:
+            yield from family(child)
+
+    def public_update_scan(pending, helpers):
+        # Model _public_update_scan's native caching decisions, not just its
+        # result. In particular, an instance holding a named hook is checked
+        # individually; otherwise its class may reuse an earlier verdict.
+        (mobject, hook_names, child_protocols, instance_dict, plain,
+         member_changed, submobjects_kept, container_changed, generic) = helpers
+        pending, seen = list(pending), set()
+        visible, classes, kept, containers = {}, {}, {}, {}
+
+        def cached(table, kind, decide):
+            key = id(kind)
+            if key not in table:
+                table[key] = decide()
+            return table[key]
+
+        def own_dictionary(obj):
+            if not cached(visible, type(obj), lambda: plain(type(obj))):
+                return None
+            try:
+                return instance_dict(obj, '__dict__')
+            except AttributeError:
+                return None
+
+        while pending:
+            member = pending.pop()
+            if id(member) in seen:
+                continue
+            seen.add(id(member))
+            if not isinstance(member, mobject):
+                return True
+            own = own_dictionary(member)
+            if own is not None and not dict.keys(own).isdisjoint(hook_names):
+                changed = member_changed(member)
+            else:
+                changed = cached(classes, type(member), lambda: member_changed(member))
+            if changed or not cached(kept, type(member), lambda: submobjects_kept(type(member))):
+                return True
+            children = member.submobjects
+            methods = child_protocols.get(type(children))
+            if methods is None:
+                return True
+            own = own_dictionary(children)
+            if own is not None and not dict.keys(own).isdisjoint(methods):
+                changed = container_changed(children, methods)
+            else:
+                changed = cached(containers, type(children),
+                                 lambda: container_changed(children, methods))
+            if changed:
+                return True
+            pending.extend(children)
+        return False
+
+    native.Mobject, native.Scene, native._SceneCore = Mobject, Scene, Core
+    native._family_preorder = family
+    native._public_update_scan = public_update_scan
+    install_updater_dispatch(native)
+    return native
+
+
+class PublicNativeSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.native = public_dispatch_environment()
+        self.Mobject = self.native.Mobject
+
+    def dot(self, name):
+        return self.Mobject(name, native_slot=True)
+
+    def test_plain_callback_replacement_uses_the_host_child_snapshot(self):
+        a, b, c = [self.dot(name) for name in ('a', 'b', 'c')]
+        root = self.Mobject('root', a, b)
+        root.add_updater(lambda obj, dt: obj.submobjects.__setitem__(slice(None), [a, c]),
+                         call=False)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [('a', .25), ('b', .25)])
+        self.native.ticks.clear()
+        root.update(.5)
+        self.assertEqual(self.native.ticks, [('a', .5), ('c', .5)])
+        self.assertEqual(self.native.native_calls[-1], ('root', .5, True))
+
+    def test_same_length_reordering_does_not_reorder_native_slots(self):
+        a, b = self.dot('a'), self.dot('b')
+        root = self.Mobject('root', a, b)
+        root.add_updater(lambda obj, dt: obj.submobjects.reverse(), call=False)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [('a', .25), ('b', .25)])
+
+    def test_later_sibling_edit_cannot_replace_an_already_visited_subtree(self):
+        a, b, c = [self.dot(name) for name in ('a', 'b', 'c')]
+        earlier, later = self.Mobject('earlier', a), self.Mobject('later', b)
+        later.add_updater(lambda obj, dt: earlier.submobjects.__setitem__(slice(None), [c]),
+                          call=False)
+        root = self.Mobject('root', earlier, later)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [('a', .25), ('b', .25)])
+
+    def test_each_parent_takes_its_snapshot_when_its_own_pass_begins(self):
+        a, b, c = [self.dot(name) for name in ('a', 'b', 'c')]
+        earlier, later = self.Mobject('earlier', a), self.Mobject('later', b)
+        earlier.add_updater(lambda obj, dt: later.submobjects.__setitem__(slice(None), [c]),
+                            call=False)
+        root = self.Mobject('root', earlier, later)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [('a', .25), ('c', .25)])
+        self.assertEqual(self.native.native_calls, [('root', .25, True)])
+
+    def test_shared_descendants_keep_every_original_path_visit(self):
+        shared, newcomer = self.dot('shared'), self.dot('newcomer')
+        left, right = self.Mobject('left', shared), self.Mobject('right', shared)
+        left.add_updater(lambda obj, dt: obj.submobjects.__setitem__(slice(None), [newcomer]),
+                         call=False)
+        self.Mobject('root', left, right).update(.25)
+        self.assertEqual(self.native.ticks, [('shared', .25), ('shared', .25)])
+
+    def test_later_scene_root_edit_uses_the_earlier_root_snapshot(self):
+        a, b, c = [self.dot(name) for name in ('a', 'b', 'c')]
+        first, second = self.Mobject('first', a), self.Mobject('second', b)
+        second.add_updater(lambda obj, dt: first.submobjects.__setitem__(slice(None), [c]),
+                           call=False)
+        self.native.Scene(first, second).update_mobjects(.25)
+        self.assertEqual(self.native.ticks, [('a', .25), ('b', .25)])
+
+    def test_plain_callbacks_own_the_released_frame_and_zero_dt_pass(self):
+        for dt in (0., .25):
+            with self.subTest(dt=dt):
+                self.native.ticks.clear()
+                a, b, c = [self.dot(name) for name in ('a', 'b', 'c')]
+                root = self.Mobject('root', a, b)
+                callbacks = []
+
+                def replace(obj, dt):
+                    callbacks.append(dt)
+                    obj.submobjects = [a, c]
+
+                root.add_updater(replace, call=False)
+                scene = self.native.Scene(root)
+                self.assertTrue(scene._fmn_requires_public_scene_update())
+                self.assertEqual(callbacks, [])
+                # True tells the native frame cursor that both phases are
+                # complete, so it must not tick native slots a second time.
+                self.assertTrue(scene._fmn_dispatch_public_scene_update(dt))
+                self.assertEqual(callbacks, [dt])
+                self.assertEqual(self.native.ticks, [('a', dt), ('b', dt)])
+
+    def test_pending_python_family_also_requires_the_public_boundary(self):
+        child = self.dot('child')
+        callbacks = []
+        child.add_updater(lambda obj, dt: callbacks.append(dt), call=False)
+        root = self.Mobject('root', child)
+        self.assertTrue(self.native.Scene()._fmn_requires_public_scene_update([root]))
+        self.assertEqual(callbacks, [])
+        self.assertEqual(self.native.native_calls, [])
+
+    def test_native_only_scene_keeps_native_scheduler_ownership(self):
+        root = self.Mobject('root', self.dot('child'))
+        scene = self.native.Scene(root)
+        self.assertFalse(scene._fmn_requires_public_scene_update())
+        self.assertFalse(scene._fmn_dispatch_public_scene_update(.25))
+        self.assertEqual(self.native.native_calls, [])
+
+    def test_admission_does_not_cache_callback_presence_for_a_class(self):
+        for reverse in (False, True):
+            with self.subTest(reverse=reverse):
+                empty, active = self.dot('empty'), self.dot('active')
+                callback = lambda obj, dt: None
+                active.add_updater(callback, call=False)
+                children = [empty, active]
+                if reverse:
+                    children.reverse()
+                scene = self.native.Scene(self.Mobject('root', *children))
+                self.assertTrue(scene._fmn_requires_public_scene_update())
+                active.updaters.clear()
+                self.assertFalse(scene._fmn_requires_public_scene_update())
+                empty.add_updater(callback, call=False)
+                self.assertTrue(scene._fmn_requires_public_scene_update())
+
+    def test_admission_conservatively_handles_missing_updater_storage(self):
+        child = self.dot('child')
+        del child.updaters
+        scene = self.native.Scene(self.Mobject('root', child))
+        self.assertTrue(scene._fmn_requires_public_scene_update())
+        self.assertEqual(self.native.native_calls, [])
+
+    def test_admission_does_not_evaluate_opaque_updater_storage(self):
+        calls = []
+
+        class Opaque(list):
+            def __bool__(self):
+                calls.append('bool')
+                return True
+
+            def __len__(self):
+                calls.append('len')
+                return super().__len__()
+
+            def __iter__(self):
+                calls.append('iter')
+                return super().__iter__()
+
+        child = self.dot('child')
+        child.updaters = Opaque()
+        scene = self.native.Scene(self.Mobject('root', child))
+        self.assertTrue(scene._fmn_requires_public_scene_update())
+        self.assertEqual(calls, [])
+
+        class Property(self.Mobject):
+            @property
+            def updaters(self):
+                calls.append('getter')
+                return self._updaters
+
+            @updaters.setter
+            def updaters(self, value):
+                self._updaters = value
+
+        scene = self.native.Scene(Property('property'))
+        self.assertTrue(scene._fmn_requires_public_scene_update())
+        self.assertEqual(calls, [])
+
+    def test_snapshot_validation_does_not_repeat_authored_child_iteration(self):
+        calls = []
+
+        class Children(list):
+            def __iter__(self):
+                calls.append('iter')
+                return super().__iter__()
+
+        root = self.Mobject('root')
+        root.submobjects = Children([self.dot('child')])
+        root.add_updater(lambda obj, dt: None, call=False)
+        root.update(.25)
+        self.assertEqual(calls, ['iter'])
+        self.assertEqual(self.native.ticks, [('child', .25)])
+
+    def test_snapshot_validation_uses_identity_without_authored_equality(self):
+        class Comparable(self.Mobject):
+            def __eq__(self, other):
+                raise AssertionError('native snapshot validation must use identity')
+
+        old = Comparable('old', native_slot=True)
+        new = Comparable('new', native_slot=True)
+        root = self.Mobject('root', old)
+        root.add_updater(lambda obj, dt: setattr(obj, 'submobjects', [new]), call=False)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [('old', .25)])
+
+    def test_unchanged_family_keeps_one_recursive_native_call(self):
+        a, b = self.dot('a'), self.dot('b')
+        root = self.Mobject('root', self.Mobject('branch', a), b)
+        root.add_updater(lambda obj, dt: setattr(obj, 'value', dt), call=False)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [('a', .25), ('b', .25)])
+        self.assertEqual(self.native.native_calls, [('root', .25, True)])
+
+    def test_nonrecursive_pass_does_not_admit_children_after_a_callback(self):
+        a, b = self.dot('a'), self.dot('b')
+        root = self.dot('root')
+        root.submobjects.append(a)
+        root.add_updater(lambda obj, dt: obj.submobjects.append(b), call=False)
+        root.update(.25, recurse=False)
+        self.assertEqual(self.native.ticks, [('root', .25)])
+        self.assertEqual(self.native.native_calls, [('root', .25, False)])
+
+    def test_removed_child_still_obeys_its_original_ancestors_suspension(self):
+        a, b = self.dot('a'), self.dot('b')
+        root = self.Mobject('root', a)
+
+        def replace_and_suspend(obj, dt):
+            obj.submobjects[:] = [b]
+            obj.suspended = True
+
+        root.add_updater(replace_and_suspend, call=False)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [])
+        self.assertEqual(self.native.native_calls, [])
+
+    def test_late_resume_does_not_admit_a_pruned_descendant(self):
+        leaf = self.dot('leaf')
+        branch = self.Mobject('branch', leaf, native_slot=True)
+        branch.suspended = True
+        root = self.Mobject('root', branch)
+        root.add_updater(lambda obj, dt: setattr(branch, 'suspended', False), call=False)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [('branch', .25)])
+        root.update(.5)
+        self.assertEqual(self.native.ticks, [('branch', .25), ('leaf', .5), ('branch', .5)])
+
+    def test_earlier_native_slot_can_suspend_remaining_recorded_entries(self):
+        a, b, c = [self.dot(name) for name in ('a', 'b', 'c')]
+        root = self.Mobject('root', a, b)
+        root.add_updater(lambda obj, dt: setattr(obj, 'submobjects', [c]), call=False)
+        a.native_callback = lambda obj, dt: setattr(root, 'suspended', True)
+        root.update(.25)
+        self.assertEqual(self.native.ticks, [('a', .25)])
+        self.assertEqual(self.native.native_calls, [('a', .25, False)])
+
+    def test_host_failure_discards_the_recorded_native_pass(self):
+        a, b = self.dot('a'), self.dot('b')
+        root = self.Mobject('root', a)
+        error = RuntimeError('authored callback failed')
+
+        def replace_and_fail(obj, dt):
+            obj.submobjects[:] = [b]
+            raise error
+
+        root.add_updater(replace_and_fail, call=False)
+        with self.assertRaises(RuntimeError) as caught:
+            root.update(.25)
+        self.assertIs(caught.exception, error)
+        self.assertEqual(self.native.native_calls, [])
+        root.updaters.clear()
+        root.update(.5)
+        self.assertEqual(self.native.ticks, [('b', .5)])
+
+    def test_native_failure_never_replays_consumed_entries(self):
+        a, b, c = [self.dot(name) for name in ('a', 'b', 'c')]
+        root = self.Mobject('root', a, b)
+        root.add_updater(lambda obj, dt: obj.submobjects.__setitem__(slice(None), [c]),
+                         call=False)
+        error = RuntimeError('native slot failed')
+
+        def fail(obj, dt):
+            raise error
+
+        b.native_callback = fail
+        with self.assertRaises(RuntimeError) as caught:
+            root.update(.25)
+        self.assertIs(caught.exception, error)
+        self.assertEqual(self.native.ticks, [('a', .25)])
+        root.updaters.clear()
+        root.update(.5)
+        self.assertEqual(self.native.ticks, [('a', .25), ('c', .5)])
 
 
 def native_environment():

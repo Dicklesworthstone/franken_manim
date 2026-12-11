@@ -442,7 +442,8 @@ class ExactFramePersistentProtocolTests(unittest.TestCase):
                 pass
 
         child = Child()
-        driver = scope["ClockDriver"](self.scene, None, [child], [animation])
+        driver = scope["ClockDriver"](self.scene, None, [child], [animation],
+                                      {id(animation): True})
         driver._fmn_frame_timing = object()
         for frame in range(1, 44):
             dt = float(Fraction(1, 24))

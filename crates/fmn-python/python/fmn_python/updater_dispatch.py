@@ -4,8 +4,8 @@ Python owns virtual calls and updater-list snapshots. Native updater slots are
 run only after the host traversal returns, with no Stage borrow across Python.
 Invocation state never enters an object's copied/pickled attribute dictionary.
 Public scene updates share one host/native boundary across camera and roots.
-The native scheduler may opt into that same boundary when a public override
-requires it; unchanged scenes retain the existing native updater dispatch.
+The native scheduler uses that same boundary for Python callbacks and public
+overrides; native-only scenes retain the existing native updater dispatch.
 """
 from __future__ import annotations
 
@@ -71,6 +71,39 @@ def _static_is(obj, name, expected):
     return True
 
 
+def _stored_attribute(obj, name, memo):
+    """Read ordinary instance storage without invoking any authored code.
+
+    Descriptors and unusual dictionaries need the public path. Class answers
+    are valid only within a scan that runs no callbacks, and class identity
+    keys avoid an authored metaclass's hash or equality methods.
+    """
+    cls = type(obj)
+    key = (id(cls), name)
+    plain = memo.get(key, _MISSING)
+    if plain is _MISSING:
+        plain = True
+        for base in _class_mro(cls):
+            namespace = _class_dict(base)
+            if name in namespace:
+                plain = False
+                break
+            attr = namespace.get("__dict__", _MISSING)
+            if attr is not _MISSING and not (
+                    type(attr) is GetSetDescriptorType
+                    and attr.__name__ == "__dict__" and attr.__objclass__ is base):
+                plain = False
+                break
+        memo[key] = plain
+    if not plain:
+        return _MISSING
+    try:
+        own = object.__getattribute__(obj, "__dict__")
+    except AttributeError:
+        return _MISSING
+    return dict.get(own, name, _MISSING) if type(own) is dict else _MISSING
+
+
 def install_updater_dispatch(native):
     g = vars(native)
     if g.get("_FMN_UPDATER_DISPATCH_INSTALLED", False):
@@ -78,20 +111,36 @@ def install_updater_dispatch(native):
     Mobject = g["Mobject"]
     state = local()
     native_update = getattr_static(Mobject, "_update_native_mobject")
+    live_children = g.get("_LiveSubmobjects")
+
+    def stored_sequence(value):
+        # Bypass custom iteration/length hooks: inspection must not create
+        # another authored traversal or mutate a pass before native execution.
+        kind = type(value)
+        if kind is list or kind is live_children:
+            return list.__len__(value), list.__iter__(value)
+        if kind is tuple:
+            return tuple.__len__(value), tuple.__iter__(value)
+        return None
 
     class NativePass:
         def __init__(self):
             self.entries = []
             self.authored = False
             self.roots = []
+            self.families = []
 
     def python_family(self, dt, recurse):
-        if self._is_updating_suspended():
-            return
         frame = getattr(state, "frame", None)
         # A direct call to this private host-only helper must not accidentally
         # run native slots. Its children still use their public update hooks.
         jobs, ancestors = (NativePass(), ()) if frame is None or frame[0] is not self else frame[1:]
+        if self._is_updating_suspended():
+            # A later callback may resume this branch. A recursive native
+            # shortcut would then admit descendants whose host visit was
+            # pruned; retain the same recorded entries as the public path.
+            jobs.authored = True
+            return
         state.frame = None
         try:
             host_visit(self, dt, recurse, jobs, ancestors)
@@ -100,7 +149,9 @@ def install_updater_dispatch(native):
 
     def host_visit(self, dt, recurse, jobs, ancestors):
         if recurse:
-            for child in list(self.submobjects):
+            children = list(self.submobjects)
+            jobs.families.append((self, children))
+            for child in children:
                 delegate_update(child, dt, jobs, (self, ancestors))
         for updater in list(self.updaters):
             self._dispatch_updater(updater, dt)
@@ -118,12 +169,27 @@ def install_updater_dispatch(native):
         finally:
             state.delegate = previous
 
+    def families_unchanged(jobs):
+        memo = {}
+        for member, snapshot in jobs.families:
+            current = stored_sequence(_stored_attribute(member, "submobjects", memo))
+            if current is None or current[0] != len(snapshot):
+                return False
+            if any(before is not after for before, after in zip(snapshot, current[1])):
+                return False
+        return True
+
     def finish_native(jobs, roots):
-        if not jobs.authored:
+        if not jobs.authored and families_unchanged(jobs):
             # The unchanged case keeps one recursive native call per root.
             for member, elapsed, recurse in roots:
                 member._update_native_mobject(elapsed, recurse)
             return
+        # A plain add_updater callback can change topology without overriding
+        # update(). Rewalking the live graph would skip removed children and
+        # tick newly added ones in this same pass, violating C-38. Validate all
+        # snapshots before executing any native slot; fallback must never
+        # replay work after a partly consumed native pass.
         # Child-first, path-wise; no recursive re-tick at every ancestor.
         # Check suspension at execution time, including ancestors suspended by
         # a later host callback or an earlier native updater in this phase.
@@ -173,6 +239,7 @@ def install_updater_dispatch(native):
             if not joined:
                 jobs.entries.clear()
                 jobs.roots.clear()
+                jobs.families.clear()
         return self
 
     for name, function in (("update", update), ("_update_python_family", python_family)):
@@ -200,6 +267,7 @@ def install_updater_dispatch(native):
             # native callbacks into another update or retain the scene graph.
             jobs.entries.clear()
             jobs.roots.clear()
+            jobs.families.clear()
 
     def should_update_mobjects(self):
         if self.always_update_mobjects:
@@ -326,8 +394,33 @@ def install_updater_dispatch(native):
         # decisions where the Python loop did and caching them per class for
         # this scan (fm-5wq.31: the loop itself cost ~3 us per member).
 
+        storage, class_changes = {}, {}
+
         def member_changed(member):
-            return _changed(member, object_protocols, memo)
+            # Ordinary callbacks can edit topology without overriding update.
+            # They need the same host/native snapshot boundary, including on
+            # zero-dt lifecycle passes. Inspect only plain stored lists; an
+            # opaque property/container needs the public path without running
+            # its getter, iterator, or truth conversion during admission.
+            updaters = _stored_attribute(member, "updaters", storage)
+            if type(updaters) is list:
+                if list.__len__(updaters):
+                    return True
+            elif type(updaters) is tuple:
+                if tuple.__len__(updaters):
+                    return True
+            else:
+                return True
+            # The augmented instance hook below asks this helper about every
+            # stored updater list. Keep class protocol comparisons cached;
+            # only actual instance method overrides need the per-object test.
+            own = object.__getattribute__(member, "__dict__")
+            if not dict.keys(own).isdisjoint(hook_names):
+                return _changed(member, object_protocols, memo)
+            key = id(type(member))
+            if key not in class_changes:
+                class_changes[key] = _changed(member, object_protocols, memo)
+            return class_changes[key]
 
         def submobjects_kept(cls):
             expected = next(child_descriptors[base] for base in cls.__mro__
@@ -338,10 +431,14 @@ def install_updater_dispatch(native):
             return any(_scan_implementation(children, name, memo) is not method
                        for name, method in methods.items())
 
+        # Adding the stored list name makes the existing native walk inspect
+        # it per instance, rather than caching the first member's callback
+        # presence for its class. No second Python graph traversal is needed.
         return public_update_scan(
             [*self.mobjects, *pending],
-            (Mobject, hook_names, child_protocols, _instance_dict, _plain_instance_dict,
-             member_changed, submobjects_kept, container_changed, _generic_getattr))
+            (Mobject, (*hook_names, "updaters"), child_protocols, _instance_dict,
+             _plain_instance_dict, member_changed, submobjects_kept,
+             container_changed, _generic_getattr))
 
     def dispatch_public_update(self, dt):
         # A true result means BOTH host and native slots have completed. The
