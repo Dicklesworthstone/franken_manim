@@ -352,7 +352,10 @@ mod tests {
         ] {
             assert_eq!(
                 data.select_ranges(&ranges),
-                ranges.into_iter().map(|r| data.select(r)).collect::<Vec<_>>()
+                ranges
+                    .into_iter()
+                    .map(|r| data.select(r))
+                    .collect::<Vec<_>>()
             );
         }
     }

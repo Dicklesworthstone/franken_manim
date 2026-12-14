@@ -830,6 +830,57 @@ impl Camera {
         user_planes: [[f64; 4]; 4],
         max_pieces: usize,
     ) -> Result<Vec<ClippedQuadratic>, CameraError> {
+        self.project_quadratic_with_margin(
+            world,
+            is_fixed_in_frame,
+            user_planes,
+            max_pieces,
+            Some(0.0),
+        )
+    }
+
+    /// Admit a stroke centerline wherever its screen-space surface can reach
+    /// the viewport. A missing finite bound disables only lateral clipping;
+    /// the original depth planes and rasterizer fragment checks still apply.
+    pub(crate) fn project_stroke_quadratic_with_limit(
+        &self,
+        world: [Vec3; 3],
+        is_fixed_in_frame: f64,
+        margin_pixels: Option<f64>,
+        max_pieces: usize,
+    ) -> Result<Vec<ClippedQuadratic>, CameraError> {
+        self.project_quadratic_with_margin(
+            world,
+            is_fixed_in_frame,
+            [[0.0; 4]; 4],
+            max_pieces,
+            margin_pixels,
+        )
+    }
+
+    fn project_quadratic_with_margin(
+        &self,
+        world: [Vec3; 3],
+        is_fixed_in_frame: f64,
+        user_planes: [[f64; 4]; 4],
+        max_pieces: usize,
+        margin_pixels: Option<f64>,
+    ) -> Result<Vec<ClippedQuadratic>, CameraError> {
+        if margin_pixels.is_some_and(|margin| !margin.is_finite() || margin < 0.0) {
+            return Err(CameraError::NonFinite);
+        }
+        // Expanding the homogeneous side inequalities by NDC * W admits
+        // every centerline point within the supplied pixel reach, including
+        // radial caps/joins under partial fixed-frame camera transforms.
+        let side_limits = margin_pixels.map(|margin| {
+            [
+                1.0 + 2.0 * margin / f64::from(self.pixel_width()),
+                1.0 + 2.0 * margin / f64::from(self.pixel_height()),
+            ]
+        });
+        // If finite inputs overflow the admission bound, retain the curve
+        // rather than making an unsafe culling decision.
+        let side_limits = side_limits.filter(|limits| limits.iter().all(|value| value.is_finite()));
         if !is_fixed_in_frame.is_finite()
             || world.iter().any(|point| !finite3(*point))
             || user_planes
@@ -866,17 +917,21 @@ impl Camera {
                 max_pieces,
             )?;
         }
+        let [side_x, side_y] = side_limits.unwrap_or([1.0; 2]);
         for plane in 0..6 {
+            if plane < 4 && side_limits.is_none() {
+                continue;
+            }
             pieces = clip_quadratics(
                 pieces,
                 |piece| {
                     piece.clip.map(|point| {
                         let [x, y, z, w] = point;
                         match plane {
-                            0 => x + w,
-                            1 => w - x,
-                            2 => y + w,
-                            3 => w - y,
+                            0 => x + side_x * w,
+                            1 => side_x * w - x,
+                            2 => y + side_y * w,
+                            3 => side_y * w - y,
                             4 => z + w,
                             _ => w - z,
                         }
@@ -899,8 +954,8 @@ impl Camera {
     /// corners follow both boundary planes instead of an interior chord.
     ///
     /// The generated boundary pieces belong to the fill only. Stroke
-    /// compilation continues to use [`Camera::project_quadratic`] so clipping
-    /// never invents a stroked edge.
+    /// compilation clips its centerline with a conservative lateral margin;
+    /// clipping never invents a stroked edge.
     pub(crate) fn project_fill_contour(
         &self,
         world: &[[Vec3; 3]],

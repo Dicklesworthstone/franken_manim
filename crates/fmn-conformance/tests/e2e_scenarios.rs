@@ -60,6 +60,8 @@
 //! regression drill (`RegressionKind`): the runner drives the scenario
 //! red, and the repro bundle plus log artifact must appear.
 
+#[path = "support/camera_edge_strokes.rs"]
+mod camera_edge_strokes;
 #[path = "../../fmn/tests/support/captured_packets.rs"]
 mod captured_packets;
 #[cfg(all(
@@ -20827,6 +20829,21 @@ fn circular_stroke_render_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioEr
 
 /// Untagged, almost straight native strokes select the bounded CPU route;
 /// profiles, visible curvature and sharp AA retain full curve distance.
+fn camera_edge_strokes_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    let (cases, frames, visible_pixels) = camera_edge_strokes::run().map_err(fail)?;
+    ctx.event(
+        LogEvent::new("e2e.render.camera_edge_strokes")
+            .field("cases", cases)
+            .field("frames", frames)
+            .field("visible_pixels", visible_pixels)
+            .field("thread_counts", 2_u64),
+    );
+    Ok(RunOutcome::ok()
+        .with_counter("camera_edge_cases", cases)
+        .with_counter("camera_edge_frames", frames)
+        .with_counter("camera_edge_visible_pixels", visible_pixels))
+}
+
 fn near_linear_stroke_render_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
     let (blank, _) =
         near_linear_strokes::render(&Stage::new(), EngineIdentity::fast(), 1).map_err(fail)?;
@@ -26308,6 +26325,25 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         )],
     ));
     specs.push(spec(
+        "render_matrix.camera_edge_strokes.v1",
+        ScenarioClass::RenderMatrix,
+        Surface::RustApi,
+        Invocation::new(camera_edge_strokes_run),
+        vec![
+            Assertion::ExitCode(0),
+            counter_eq("camera_edge_cases", 27),
+            counter_eq("camera_edge_frames", 102),
+        ],
+        vec![LogExpect::span_present(
+            "e2e.render.camera_edge_strokes",
+            vec![
+                FieldPred::u64_eq("cases", 27),
+                FieldPred::u64_eq("frames", 102),
+                FieldPred::u64_eq("thread_counts", 2),
+            ],
+        )],
+    ));
+    specs.push(spec(
         "render_matrix.near_linear_strokes.standard.v1",
         ScenarioClass::RenderMatrix,
         Surface::RustApi,
@@ -28721,6 +28757,16 @@ fn near_linear_stroke_render_scenario_passes() {
         .into_iter()
         .find(|scenario| scenario.name == "render_matrix.near_linear_strokes.standard.v1")
         .expect("bounded CPU stroke scenario is registered");
+    let report = Runner::from_env().run(scenario);
+    assert!(report.is_pass(), "{}", report.summary());
+}
+
+#[test]
+fn camera_edge_strokes_scenario_passes() {
+    let scenario = catalog()
+        .into_iter()
+        .find(|scenario| scenario.name == "render_matrix.camera_edge_strokes.v1")
+        .expect("viewport-edge stroke scenario is registered");
     let report = Runner::from_env().run(scenario);
     assert!(report.is_pass(), "{}", report.summary());
 }

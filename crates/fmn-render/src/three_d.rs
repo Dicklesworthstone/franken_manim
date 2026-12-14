@@ -863,11 +863,11 @@ impl SurfaceMesh {
             return Err(ThreeDError::ResolutionMismatch);
         }
         let mut indices = Vec::new();
-        indices
-            .try_reserve_exact(self.indices.len())
-            .map_err(|_| ThreeDError::AllocationFailed {
+        indices.try_reserve_exact(self.indices.len()).map_err(|_| {
+            ThreeDError::AllocationFailed {
                 indices: self.indices.len() as u64,
-            })?;
+            }
+        })?;
         for &face in order {
             indices.extend_from_slice(
                 triangles
@@ -3249,15 +3249,34 @@ fn compile_vector<'a>(
         let mut run_last_world: Option<Vec3> = None;
         for segment in subpath {
             let byte_clip_limit = budget.remaining_buffer_rows::<ClippedQuadratic>() / 2;
+            let world = [segment.p0, segment.p1, segment.p2];
+            let margin_pixels = if draws_stroke {
+                let join_extent = if style.joint_type == fmn_mobject::JointType::Miter {
+                    crate::stroke::MITER_LIMIT
+                } else {
+                    1.0
+                };
+                // Reuse the screen-space width bound used by vector bounds
+                // and curve bins. World-space plane padding is insufficient
+                // for radial caps under partial fixed-frame transforms.
+                perspective_stroke_reach_px(camera, &style, world)
+                    .map(|reach| {
+                        reach * join_extent
+                            + 0.5 * aa_ramp_width(&style)
+                            + PERSPECTIVE_VECTOR_TOLERANCE_PX
+                    })
+                    .filter(|margin| margin.is_finite())
+            } else {
+                Some(0.0)
+            };
             let projected = camera
-                .project_quadratic_with_limit(
-                    [segment.p0, segment.p1, segment.p2],
+                .project_stroke_quadratic_with_limit(
+                    world,
                     style.is_fixed_in_frame,
-                    // User planes clip the stroke *surface* below. Keeping the
-                    // full camera-visible centerline here matters at oblique
-                    // cuts: distance to a centerline point just outside the
-                    // plane can still define a legal fragment just inside it.
-                    [[0.0; 4]; 4],
+                    // Both user and camera-side planes clip the stroke
+                    // surface, not its centerline. An unbounded reach keeps
+                    // the centerline; depth and fragment clipping still apply.
+                    margin_pixels,
                     byte_clip_limit,
                 )
                 .map_err(|error| {
@@ -3829,9 +3848,10 @@ fn vector_bounds(
 ///
 /// `|(X+dX)/(W+dW) - X/W| <= (|dX| + max|X/W| |dW|) / (min W - |dW|)`.
 ///
-/// The piece has already been clipped into the camera volume, so its Bernstein
-/// weights are non-negative. When the offset can consume the lower `W` bound,
-/// no finite slab is honest and the caller retains the viewport fallback.
+/// Positive Bernstein weights bound each projected ratio by its control-point
+/// ratios, even before lateral clipping. If a control weight is non-positive
+/// or the offset can consume the lower `W` bound, there is no finite slab and
+/// the caller must retain its conservative fallback.
 fn perspective_stroke_reach_px(camera: &Camera, style: &Style, world: [Vec3; 3]) -> Option<f64> {
     const ROUNDING_MARGIN: f64 = 256.0 * f64::EPSILON;
 
@@ -10218,6 +10238,76 @@ mod tests {
         assert!(
             pixel(&frame, 17, 12)[0] > 0.9,
             "the retained side of the clipped stroke remains visible"
+        );
+    }
+
+    #[test]
+    fn camera_sides_keep_visible_strokes_with_offscreen_centerlines() {
+        let camera = camera();
+        for (corners, probe) in [
+            ([[-5.5, -2.0, 0.0], [-5.5, 2.0, 0.0]], (0, 12)),
+            ([[5.5, -2.0, 0.0], [5.5, 2.0, 0.0]], (31, 12)),
+            ([[-2.0, 4.25, 0.0], [2.0, 4.25, 0.0]], (16, 0)),
+            ([[-2.0, -4.25, 0.0], [2.0, -4.25, 0.0]], (16, 23)),
+        ] {
+            let line = path_points(&corners, false);
+            let plan = vector_plan(
+                &line,
+                [0.0; 4],
+                [1.0; 4],
+                200.0,
+                camera.revision(),
+                |uniforms| {
+                    uniforms.flat_stroke = true;
+                    uniforms.anti_alias_width = 0.0;
+                },
+            );
+            let draws = [ThreeDDraw::Vector(VectorDraw::new(&plan, 0))];
+            let job = ThreeDJob::new(&camera, &draws, Tiling::default())
+                .expect("offscreen-centerline stroke");
+            let single = job.render(1).expect("single-thread frame");
+            assert!(
+                pixel(&single, probe.0, probe.1)[0] > 0.99,
+                "visible stroke surface was clipped with its centerline: {corners:?}"
+            );
+            assert_eq!(
+                single.as_bytes(),
+                job.render(4).expect("four-thread frame").as_bytes(),
+            );
+        }
+    }
+
+    #[test]
+    fn camera_side_clipping_keeps_caps_under_partial_fixed_frame_projection() {
+        let mut camera = camera();
+        camera
+            .frame_mut()
+            .set_orientation([1.0, 0.0, 0.0, 0.0])
+            .expect("rotated camera");
+        let line = path_points(&[[0.0, -9.25, 0.0], [0.0, -10.25, 0.0]], false);
+        let plan = vector_plan(
+            &line,
+            [0.0; 4],
+            [1.0; 4],
+            200.0,
+            camera.revision(),
+            |uniforms| {
+                uniforms.flat_stroke = true;
+                uniforms.is_fixed_in_frame = 0.25;
+                uniforms.scale_stroke_with_zoom = true;
+                uniforms.anti_alias_width = 0.0;
+            },
+        );
+        let draws = [ThreeDDraw::Vector(VectorDraw::new(&plan, 0))];
+        let job = ThreeDJob::new(&camera, &draws, Tiling::default()).expect("mixed-frame stroke");
+        let single = job.render(1).expect("single-thread frame");
+        assert!(
+            pixel(&single, 16, 0)[0] > 0.99,
+            "anisotropic fixed-frame mixing clipped a visible round cap"
+        );
+        assert_eq!(
+            single.as_bytes(),
+            job.render(4).expect("four-thread frame").as_bytes(),
         );
     }
 
