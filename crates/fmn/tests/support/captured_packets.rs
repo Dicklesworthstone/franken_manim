@@ -133,7 +133,7 @@ fn delayed_camera_frames(threads: u32, window: usize) -> Result<Pixels, String> 
     let (mut pipeline, emitter, received) = pipeline(plan, config, Some(first_camera.clone()))?;
     let mut serial = RetainedFrameRenderer::new(config).map_err(message)?;
     let mut stage = Stage::new();
-    let mob = stage.add(fmn_library::Cube::new(1.4).into());
+    let mob = stage.add(fmn_library::Cube::new(1.4));
     stage.add_to_scene(mob).map_err(message)?;
     let mut clock = RationalFrameClock::new(10).map_err(message)?;
     let rng = RngRoot::from_seed(7);
