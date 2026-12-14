@@ -146,8 +146,49 @@ pub fn natural_quadratic_handle(a0: Vec3, h0: Vec3, h1: Vec3, a1: Vec3) -> Vec3 
     let mut q = [0.0; 3];
     for i in 0..3 {
         q[i] = (3.0 * h0[i] - a0[i] + 3.0 * h1[i] - a1[i]) * 0.25;
+        if !q[i].is_finite()
+            && [a0[i], h0[i], h1[i], a1[i]]
+                .iter()
+                .all(|value| value.is_finite())
+        {
+            // Cancel paired handles before changing units; an unrelated
+            // large pair must not erase a small surviving endpoint term.
+            let paired = 0.75 * (h0[i] + h1[i]) - 0.25 * (a0[i] + a1[i]);
+            if paired.is_finite() {
+                q[i] = paired;
+                continue;
+            }
+            let magnitude = a0[i]
+                .abs()
+                .max(h0[i].abs())
+                .max(h1[i].abs())
+                .max(a1[i].abs());
+            let scale = binary_scale(magnitude);
+            q[i] = ((3.0 * (h0[i] / scale) - a0[i] / scale + 3.0 * (h1[i] / scale)
+                - a1[i] / scale)
+                * 0.25)
+                * scale;
+        }
     }
     q
+}
+
+/// A finite power of two at the supplied positive, normal magnitude.
+/// Scaling by this value is exact unless a coordinate becomes subnormal.
+fn binary_scale(magnitude: f64) -> f64 {
+    f64::from_bits(magnitude.to_bits() & 0x7ff0_0000_0000_0000)
+}
+
+/// Ordinary coordinates keep their established arithmetic and certified bits.
+/// At larger magnitudes, the control differences and even the rounding guard's
+/// multiplication by 64 can overflow while the curve remains representable.
+fn large_coordinate_scale(p: [Vec3; 4]) -> Option<f64> {
+    let magnitude = p
+        .iter()
+        .flatten()
+        .map(|component| component.abs())
+        .fold(0.0, f64::max);
+    (magnitude.is_finite() && magnitude > f64::MAX / 128.0).then(|| binary_scale(magnitude))
 }
 
 /// A scale-safe Euclidean norm.
@@ -330,7 +371,42 @@ fn is_effectively_quadratic(p: [Vec3; 4]) -> bool {
 /// scalar function times one vector, so its maximum is closed-form.
 #[must_use]
 pub fn max_single_quadratic_deviation(a0: Vec3, h0: Vec3, h1: Vec3, a1: Vec3) -> f64 {
-    scaled_norm(third_difference([a0, h0, h1, a1])) * DEVIATION_CONSTANT
+    let p = [a0, h0, h1, a1];
+    if p.iter().flatten().any(|component| !component.is_finite()) {
+        return f64::INFINITY;
+    }
+    let mut delta = third_difference(p);
+    let magnitude = scaled_norm(delta);
+    if magnitude.is_finite() && delta.iter().all(|component| component.is_finite()) {
+        return magnitude * DEVIATION_CONSTANT;
+    }
+    let weighted: Vec3 = std::array::from_fn(|axis| {
+        if !delta[axis].is_finite() {
+            // Cancelling large handles must not erase a representable small
+            // endpoint difference on the same axis.
+            delta[axis] = (p[3][axis] - p[0][axis]) + 3.0 * (p[1][axis] - p[2][axis]);
+            if !delta[axis].is_finite() {
+                let magnitude = p.iter().map(|point| point[axis].abs()).fold(0.0, f64::max);
+                let scale = binary_scale(magnitude);
+                let coordinates = p.map(|point| point[axis] / scale);
+                let difference =
+                    coordinates[3] - 3.0 * coordinates[2] + 3.0 * coordinates[1] - coordinates[0];
+                delta[axis] = difference * scale;
+                // Apply the deviation constant before restoring source units:
+                // the third difference itself may exceed f64::MAX.
+                return (difference * DEVIATION_CONSTANT) * scale;
+            }
+        }
+        delta[axis] * DEVIATION_CONSTANT
+    });
+    let magnitude = scaled_norm(delta);
+    if magnitude.is_finite() {
+        // Retain tiny varying axes beside a huge constant coordinate. Scaling
+        // every axis by that unrelated coordinate would underflow their error.
+        magnitude * DEVIATION_CONSTANT
+    } else {
+        scaled_norm(weighted)
+    }
 }
 
 /// Build and validate the candidate retained by the public converter.
@@ -345,7 +421,84 @@ fn approximation_with_tolerance(
         return Err(GeomError::InvalidTolerance);
     }
     let p = [a0, h0, h1, a1];
-    let deviation = max_single_quadratic_deviation(a0, h0, h1, a1);
+    if p.iter().flatten().any(|component| !component.is_finite()) {
+        return Err(GeomError::ToleranceUnreachable { needed: usize::MAX });
+    }
+    if let Some(scale) = large_coordinate_scale(p) {
+        return approximation_at_large_scale(p, tolerance, scale);
+    }
+    approximation_in_coordinates(p, tolerance)
+}
+
+/// Normalize only arithmetic that cannot be performed safely in source units.
+/// The binary change of units must retain every input and output coordinate;
+/// a mixed-scale input that loses data is refused rather than silently flattened.
+fn approximation_at_large_scale(
+    p: [Vec3; 4],
+    tolerance: f64,
+    scale: f64,
+) -> Result<(usize, Vec<Vec3>), GeomError> {
+    if p.iter().all(|point| *point == p[0]) {
+        // This exact representation needs no subtraction or error allowance.
+        return Ok((1, vec![p[0], p[0], p[3]]));
+    }
+    let normalized = p.map(|point| point.map(|component| component / scale));
+    for (source, scaled) in p.iter().flatten().zip(normalized.iter().flatten()) {
+        if scaled * scale != *source {
+            return Err(GeomError::ToleranceUnreachable { needed: usize::MAX });
+        }
+    }
+    // A subnormal division can round upwards. One downward step makes this
+    // an inner budget in source units instead of weakening the user's bound.
+    let normalized_tolerance = (tolerance / scale).next_down();
+    if normalized_tolerance <= 0.0 {
+        return Err(GeomError::ToleranceUnreachable { needed: usize::MAX });
+    }
+    let (mut n, mut approximation) =
+        approximation_in_coordinates(normalized, normalized_tolerance)?;
+    loop {
+        let restored: Option<Vec<Vec3>> = approximation
+            .iter()
+            .map(|point| {
+                let source = point.map(|component| component * scale);
+                source
+                    .iter()
+                    .zip(point)
+                    .all(|(value, original)| value.is_finite() && value / scale == *original)
+                    .then_some(source)
+            })
+            .collect();
+        if let Some(mut restored) = restored {
+            restored[0] = p[0];
+            restored[2 * n] = p[3];
+            let reconstructed: Vec<Vec3> = restored
+                .iter()
+                .map(|point| point.map(|component| component / scale))
+                .collect();
+            if chain_holds_tolerance(normalized, &reconstructed, n, normalized_tolerance) {
+                return Ok((n, restored));
+            }
+        }
+        // A natural quadratic handle can lie beyond f64::MAX even when the
+        // curve and finer spline controls are finite. Keep the same bounded,
+        // C1 construction when another split can make those controls fit.
+        if n == MAX_SEGMENTS {
+            break;
+        }
+        n *= 2;
+        approximation = approximation_for_segments(normalized, n);
+    }
+    Err(GeomError::ToleranceUnreachable {
+        needed: MAX_SEGMENTS + 1,
+    })
+}
+
+/// The established bounded search, evaluated in an admitted coordinate system.
+fn approximation_in_coordinates(
+    p: [Vec3; 4],
+    tolerance: f64,
+) -> Result<(usize, Vec<Vec3>), GeomError> {
+    let deviation = scaled_norm(third_difference(p)) * DEVIATION_CONSTANT;
     if !deviation.is_finite() {
         // Non-finite control points. Refuse rather than size an allocation
         // from a NaN.
@@ -833,6 +986,179 @@ mod tests {
             }
         }
         assert!(worst <= tolerance, "{worst} exceeds {tolerance}");
+    }
+
+    fn verify_large_curve(p: [Vec3; 4], tolerance: f64) -> Vec<Vec3> {
+        let out = cubic_to_quadratics(p[0], p[1], p[2], p[3], tolerance).unwrap();
+        assert!(out.iter().flatten().all(|value| value.is_finite()));
+        assert_eq!(out[0], p[0]);
+        assert_eq!(*out.last().unwrap(), p[3]);
+        let n = (out.len() - 1) / 2;
+        assert_eq!(
+            segments_for_tolerance(p[0], p[1], p[2], p[3], tolerance).unwrap(),
+            n
+        );
+
+        // Evaluate the original cubic independently at moderate coordinates;
+        // evaluating 3*h in the original units would reproduce the old bug.
+        let scale = 1e308;
+        let original = p.map(|point| point.map(|value| value / scale));
+        let converted: Vec<Vec3> = out
+            .iter()
+            .map(|point| point.map(|value| value / scale))
+            .collect();
+        for piece in 0..n {
+            for sample in 0..=32 {
+                let u = sample as f64 / 32.0;
+                let t = (piece as f64 + u) / n as f64;
+                let source =
+                    bezier::cubic_point(original[0], original[1], original[2], original[3], t);
+                let reduced = bezier::quadratic_point(
+                    converted[2 * piece],
+                    converted[2 * piece + 1],
+                    converted[2 * piece + 2],
+                    u,
+                );
+                assert!(scaled_norm(vec::sub(source, reduced)) <= tolerance / scale);
+            }
+        }
+        for join in 1..n {
+            let left = vec::sub(converted[2 * join], converted[2 * join - 1]);
+            let right = vec::sub(converted[2 * join + 1], converted[2 * join]);
+            assert!(scaled_norm(vec::sub(left, right)) < 1e-13, "C1 join {join}");
+        }
+        for (source, reduced) in [
+            (
+                vec::sub(original[1], original[0]),
+                vec::sub(converted[1], converted[0]),
+            ),
+            (
+                vec::sub(original[3], original[2]),
+                vec::sub(converted[2 * n], converted[2 * n - 1]),
+            ),
+        ] {
+            let error = vec::sub(vec::scale(source, 3.0), vec::scale(reduced, 2.0 * n as f64));
+            assert!(scaled_norm(error) < 1e-11, "endpoint derivative {error:?}");
+        }
+        out
+    }
+
+    #[test]
+    fn huge_finite_cubics_preserve_bounds_endpoints_and_tangents() {
+        for p in [
+            [
+                [-1e308, 0.0, 0.0],
+                [-1e308, 1e308, 0.0],
+                [1e308, 1e308, 0.0],
+                [1e308, 0.0, 0.0],
+            ],
+            [
+                [7e307, 0.0, 0.0],
+                [7e307, 1e307, 0.0],
+                [8e307, 1e307, 0.0],
+                [8e307, 0.0, 0.0],
+            ],
+            [
+                [0.0, 0.0, 0.0],
+                [1e308, 0.0, 0.0],
+                [0.0, 0.0, 1e308],
+                [0.0, 1e308, 1e308],
+            ],
+            [
+                [1e308, 0.0, 0.0],
+                [1e308, 0.0, 0.0],
+                [1e308, 1e308, 0.0],
+                [0.0, 0.0, 0.0],
+            ],
+        ] {
+            verify_large_curve(p, 1e303);
+        }
+    }
+
+    #[test]
+    fn finite_large_deviation_and_natural_handle_do_not_overflow_their_intermediates() {
+        let p = [
+            [-1e308, 0.0, 0.0],
+            [-1e308, 1e308, 0.0],
+            [1e308, 1e308, 0.0],
+            [1e308, 0.0, 0.0],
+        ];
+        let expected = 4.0 * DEVIATION_CONSTANT * 1e308;
+        let actual = max_single_quadratic_deviation(p[0], p[1], p[2], p[3]);
+        assert!(actual.is_finite());
+        assert!((actual / expected - 1.0).abs() < 1e-14);
+        let huge = f64::from_bits(2046_u64 << 52);
+        let tiny = [1e-100, 0.0, 0.0];
+        let cancellation =
+            natural_quadratic_handle(tiny, [huge, 0.0, 0.0], [-huge, 0.0, 0.0], tiny);
+        assert_eq!(cancellation, [-5e-101, 0.0, 0.0]);
+        let q = natural_quadratic_handle(p[0], p[1], p[2], p[3]);
+        assert!(q.iter().all(|value| value.is_finite()));
+        assert!(q[0].abs() < 1e293);
+        assert!((q[1] / 1.5e308 - 1.0).abs() < 1e-14);
+
+        let mixed = [
+            [huge, 0.0, 0.0],
+            [huge, 1e-100, 0.0],
+            [huge, 0.0, 0.0],
+            [huge, 0.0, 0.0],
+        ];
+        let actual = max_single_quadratic_deviation(mixed[0], mixed[1], mixed[2], mixed[3]);
+        let expected = 3e-100 * DEVIATION_CONSTANT;
+        assert!(actual > 0.0);
+        assert!((actual / expected - 1.0).abs() < 1e-14);
+    }
+
+    #[test]
+    fn a_finite_curve_is_refined_when_its_single_quadratic_handle_would_overflow() {
+        let high = 0.9 * f64::MAX;
+        let p = [[0.0; 3], [high, high, 0.0], [high, high, 0.0], [0.0; 3]];
+        assert!(!natural_quadratic_handle(p[0], p[1], p[2], p[3])[0].is_finite());
+        let out = verify_large_curve(p, 1e296);
+        assert!(
+            out.len() > 3,
+            "a finite shared-anchor chain requires subdivision"
+        );
+    }
+
+    #[test]
+    fn large_constant_curves_are_exact_and_lossy_normalization_is_refused() {
+        let constant = [f64::MAX, 1e-100, -0.0];
+        let out =
+            cubic_to_quadratics(constant, constant, constant, constant, f64::from_bits(1)).unwrap();
+        assert_eq!(out, vec![constant; 3]);
+        assert_eq!(out[1][2].to_bits(), (-0.0_f64).to_bits());
+        let final_anchor = [f64::MAX, 1e-100, 0.0];
+        let out = cubic_to_quadratics(
+            constant,
+            constant,
+            final_anchor,
+            final_anchor,
+            f64::from_bits(1),
+        )
+        .unwrap();
+        assert_eq!(out[0][2].to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(out[2][2].to_bits(), 0.0_f64.to_bits());
+        let mixed = [
+            [-1e308, 1e-100, 0.0],
+            [-1e308, 1e308, 0.0],
+            [1e308, 1e308, 0.0],
+            [1e308, 0.0, 0.0],
+        ];
+        assert!(matches!(
+            cubic_to_quadratics(mixed[0], mixed[1], mixed[2], mixed[3], 1e303),
+            Err(GeomError::ToleranceUnreachable { .. })
+        ));
+        let arch = [
+            [-1e308, 0.0, 0.0],
+            [-1e308, 1e308, 0.0],
+            [1e308, 1e308, 0.0],
+            [1e308, 0.0, 0.0],
+        ];
+        assert!(matches!(
+            cubic_to_quadratics(arch[0], arch[1], arch[2], arch[3], 1e-300),
+            Err(GeomError::ToleranceUnreachable { .. })
+        ));
     }
 
     #[test]

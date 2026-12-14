@@ -757,19 +757,18 @@ impl Affine {
             .all(|v| v.is_finite())
     }
 
-    /// Convert a viewport error bound to an element-local bound. For a 2x2
-    /// matrix, the largest singular value is
+    /// For a 2x2 matrix, the largest singular value is
     /// `(hypot(a+d, b-c) + hypot(a-d, b+c)) / 2`. Scale the inputs first to
     /// avoid overflow, and round the result outwards. Diagonal maps have an
     /// exact maximum stretch, preserving identity/translation conversions.
-    fn local_tolerance(self, viewport_tolerance: f64, line: usize) -> Result<f64, SvgError> {
+    fn maximum_stretch(self, line: usize) -> Result<f64, SvgError> {
         if !self.is_finite() {
             return Err(SvgError::NonFinite {
                 line,
                 context: "transform cascade",
             });
         }
-        let stretch = if self.b == 0.0 && self.c == 0.0 {
+        Ok(if self.b == 0.0 && self.c == 0.0 {
             self.a.abs().max(self.d.abs())
         } else {
             let magnitude = self
@@ -785,7 +784,12 @@ impl Affine {
             let first = ((a + d) * (a + d) + (b - c) * (b - c)).sqrt();
             let second = ((a - d) * (a - d) + (b + c) * (b + c)).sqrt();
             magnitude * (0.5 * first + 0.5 * second) * (1.0 + 16.0 * f64::EPSILON)
-        };
+        })
+    }
+
+    /// Keep the established source-unit precision for successful imports.
+    fn local_tolerance(self, viewport_tolerance: f64, line: usize) -> Result<f64, SvgError> {
+        let stretch = self.maximum_stretch(line)?;
         // Never coarsen existing small/identity geometry. A collapsed map
         // needs no tighter bound; an unrepresentable bound refuses by name.
         // A nonidentity affine also rounds when its controls are published.
@@ -801,6 +805,41 @@ impl Affine {
             return Err(geom(GeomError::ToleranceUnreachable { needed: usize::MAX }));
         }
         Ok(tolerance)
+    }
+
+    /// A second, still viewport-bounded attempt for a previously refused path.
+    /// Minification can make representable source-coordinate error invisible
+    /// in the output. It must cover both axes, including shear, and reserve the
+    /// same half-budget for the separately checked published affine controls.
+    fn minified_tolerance(
+        self,
+        viewport_tolerance: f64,
+        line: usize,
+    ) -> Result<Option<f64>, SvgError> {
+        let stretch = self.maximum_stretch(line)?;
+        if !stretch.is_finite() || !(0.0 < stretch && stretch < 1.0) {
+            return Ok(None);
+        }
+        let magnitude = self
+            .a
+            .abs()
+            .max(self.b.abs())
+            .max(self.c.abs())
+            .max(self.d.abs());
+        let determinant = (self.a / magnitude) * (self.d / magnitude)
+            - (self.b / magnitude) * (self.c / magnitude);
+        if determinant == 0.0 {
+            // A collapsed transform does not justify discarding an authored
+            // curve that could not be represented by the ordinary parser.
+            return Ok(None);
+        }
+        // The extra outward ulp also covers a subnormal stretch estimate.
+        // Round the quotient inwards, including a finite cap when division
+        // overflows, so a retry cannot spend more than its viewport budget.
+        let tolerance = (0.5 * viewport_tolerance / stretch.next_up())
+            .min(f64::MAX)
+            .next_down();
+        Ok((tolerance > 0.0).then_some(tolerance))
     }
 
     /// Outward bound on the two multiply/add coordinate evaluations. The
@@ -3952,26 +3991,46 @@ impl<'a, 'tree> Interpreter<'a, 'tree> {
             "path" => {
                 let d = attr(el, "d").ok_or_else(|| malformed(line, "path element without `d`"))?;
                 let marked = style.markers.iter().any(Option::is_some);
-                let result = if marked {
-                    parse_path_data_with_markers(
-                        d,
-                        line,
-                        &mut self.commands,
-                        self.limits.max_path_commands,
-                        affine.local_tolerance(self.tolerance, line)?,
-                        self.limits.max_output_points.saturating_sub(self.points),
-                    )
-                } else {
-                    parse_path_data(
-                        d,
-                        line,
-                        &mut self.commands,
-                        self.limits.max_path_commands,
-                        affine.local_tolerance(self.tolerance, line)?,
-                        self.limits.max_output_points.saturating_sub(self.points),
-                    )
-                    .map(|path| (path, Vec::new()))
+                let parse = |tolerance, commands: &mut usize| {
+                    if marked {
+                        parse_path_data_with_markers(
+                            d,
+                            line,
+                            commands,
+                            self.limits.max_path_commands,
+                            tolerance,
+                            self.limits.max_output_points.saturating_sub(self.points),
+                        )
+                    } else {
+                        parse_path_data(
+                            d,
+                            line,
+                            commands,
+                            self.limits.max_path_commands,
+                            tolerance,
+                            self.limits.max_output_points.saturating_sub(self.points),
+                        )
+                        .map(|path| (path, Vec::new()))
+                    }
                 };
+                let commands_before = self.commands;
+                let tolerance = affine.local_tolerance(self.tolerance, line)?;
+                let mut result = parse(tolerance, &mut self.commands);
+                if matches!(
+                    result,
+                    Err(SvgError::Geometry {
+                        source: GeomError::ToleranceUnreachable { .. },
+                    })
+                ) && let Some(retry_tolerance) =
+                    affine.minified_tolerance(self.tolerance, line)?
+                    && retry_tolerance > tolerance
+                {
+                    // The failed attempt published neither geometry nor
+                    // marker sites. Count authored commands once, retaining
+                    // all original budgets for the single bounded retry.
+                    self.commands = commands_before;
+                    result = parse(retry_tolerance, &mut self.commands);
+                }
                 let (path, sites) = result.map_err(|error| match error {
                     SvgError::TooManyPoints { .. } => SvgError::TooManyPoints {
                         limit: self.limits.max_output_points,
@@ -4668,6 +4727,172 @@ fn emit_base64(out: &mut String, bytes: &[u8]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_cubic_viewport_bound(document: &SvgDocument, controls: [Vec3; 4]) {
+        assert_eq!(document.shapes.len(), 1);
+        let points = document.shapes[0].path.points();
+        assert!(points.iter().flatten().all(|value| value.is_finite()));
+        assert!(points.len() >= 5);
+        let pieces = (points.len() - 1) / 2;
+        let distance = |a: Vec3, b: Vec3| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt();
+        assert!(distance(points[0], controls[0]) < 1e-10);
+        assert!(distance(*points.last().unwrap(), controls[3]) < 1e-10);
+        for piece in 0..pieces {
+            for sample in 0..=32 {
+                let u = sample as f64 / 32.0;
+                let t = (piece as f64 + u) / pieces as f64;
+                let original = crate::bezier::cubic_point(
+                    controls[0],
+                    controls[1],
+                    controls[2],
+                    controls[3],
+                    t,
+                );
+                let reduced = crate::bezier::quadratic_point(
+                    points[2 * piece],
+                    points[2 * piece + 1],
+                    points[2 * piece + 2],
+                    u,
+                );
+                assert!(distance(original, reduced) <= DEFAULT_SVG_TOLERANCE);
+            }
+        }
+    }
+
+    #[test]
+    fn finite_huge_cubics_import_through_viewbox_minification_and_shear() {
+        // All authored coordinates and the viewBox width are finite. The
+        // old 3*h arithmetic overflowed before this visible 100px arch existed.
+        let path = "M7e307 0 C7e307 1e307 8e307 1e307 8e307 0";
+        for (attributes, transform, controls) in [
+            (
+                "viewBox=\"7e307 0 1e307 1e307\"",
+                "",
+                [
+                    [0.0, 0.0, 0.0],
+                    [0.0, 100.0, 0.0],
+                    [100.0, 100.0, 0.0],
+                    [100.0, 0.0, 0.0],
+                ],
+            ),
+            (
+                "",
+                "matrix(1e-305 0 0 5e-306 -700 0)",
+                [
+                    [0.0, 0.0, 0.0],
+                    [0.0, 50.0, 0.0],
+                    [100.0, 50.0, 0.0],
+                    [100.0, 0.0, 0.0],
+                ],
+            ),
+            (
+                "",
+                "matrix(1e-305 2e-306 3e-306 1e-305 -700 -140)",
+                [
+                    [0.0, 0.0, 0.0],
+                    [30.0, 100.0, 0.0],
+                    [130.0, 120.0, 0.0],
+                    [100.0, 20.0, 0.0],
+                ],
+            ),
+        ] {
+            let source = format!(
+                "<svg width=\"100\" height=\"100\" {attributes}><path transform=\"{transform}\" d=\"{path}\"/></svg>"
+            );
+            let limits = SvgLimits {
+                max_path_commands: 2,
+                ..SvgLimits::default()
+            };
+            let document = SvgDocument::parse_with_limits(source.as_bytes(), &limits).unwrap();
+            assert_cubic_viewport_bound(&document, controls);
+        }
+    }
+
+    #[test]
+    fn minification_retry_keeps_successful_imports_and_resource_refusals() {
+        let data = "M0 0 C0 1000 1000 1000 1000 0";
+        let source = format!(
+            "<svg width=\"100\" height=\"100\" viewBox=\"0 0 1000 1000\"><path d=\"{data}\"/></svg>"
+        );
+        let document = SvgDocument::parse(source.as_bytes()).unwrap();
+        let prior = parse_path_data(data, 1, &mut 0, 2, 0.05, 65536).unwrap();
+        let relaxed = parse_path_data(data, 1, &mut 0, 2, 0.5, 65536).unwrap();
+        assert_ne!(
+            prior.num_points(),
+            relaxed.num_points(),
+            "fixture distinguishes unconditional coarsening"
+        );
+        let expected: Vec<Vec3> = prior
+            .points()
+            .iter()
+            .map(|p| [0.1 * p[0], 0.1 * p[1], 0.0])
+            .collect();
+        assert_eq!(document.shapes[0].path.points(), expected);
+
+        let huge = b"<svg width=\"100\" height=\"100\" viewBox=\"7e307 0 1e307 1e307\"><path d=\"M7e307 0 C7e307 1e307 8e307 1e307 8e307 0\"/></svg>";
+        for (commands, points) in [(1, 65536), (2, 5)] {
+            let limits = SvgLimits {
+                max_path_commands: commands,
+                max_output_points: points,
+                ..SvgLimits::default()
+            };
+            let error = SvgDocument::parse_with_limits(huge, &limits).unwrap_err();
+            assert!(matches!(
+                error,
+                SvgError::TooManyCommands { .. } | SvgError::TooManyPoints { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn minification_retry_requires_a_finite_nonsingular_contracting_map() {
+        for affine in [
+            Affine {
+                a: 1e-305,
+                b: 0.0,
+                c: 0.0,
+                d: 0.0,
+                e: 0.0,
+                f: 0.0,
+            },
+            Affine {
+                a: 1e-305,
+                b: 0.0,
+                c: 0.0,
+                d: 2.0,
+                e: 0.0,
+                f: 0.0,
+            },
+            Affine {
+                a: 1e-305,
+                b: 2.0,
+                c: 0.0,
+                d: 1e-305,
+                e: 0.0,
+                f: 0.0,
+            },
+        ] {
+            assert_eq!(
+                affine.minified_tolerance(DEFAULT_SVG_TOLERANCE, 1).unwrap(),
+                None
+            );
+        }
+        let source = b"<svg><path transform=\"matrix(1e-305 0 0 0 -700 0)\" d=\"M7e307 0 C7e307 1e307 8e307 1e307 8e307 0\"/></svg>";
+        assert!(matches!(
+            SvgDocument::parse(source),
+            Err(SvgError::Geometry {
+                source: GeomError::ToleranceUnreachable { .. }
+            })
+        ));
+        let nonfinite = Affine {
+            a: f64::INFINITY,
+            ..Affine::IDENTITY
+        };
+        assert!(matches!(
+            nonfinite.minified_tolerance(DEFAULT_SVG_TOLERANCE, 1),
+            Err(SvgError::NonFinite { .. })
+        ));
+    }
 
     #[test]
     fn embedded_image_base64_matches_known_padding_vectors() {
