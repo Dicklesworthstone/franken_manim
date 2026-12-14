@@ -20,6 +20,19 @@ axis applies to `ReplacementTransform`, `TransformFromCopy`, `MoveToTarget`,
 `Restore`, and deferred method transforms such as `.animate.become(other)`.
 Scene removal/replacement follows each animation's established contract.
 
+Image and texture setters can share an ordinary `.animate` chain with placement,
+shape or opacity changes, in either order:
+
+```python
+self.play(start.animate(rate_func=linear).set_pixel_array(blue_rgba).shift((2, 0, 0)).set_opacity(.5))
+```
+
+The builder freezes the raster input once, then uses this same Transform path.
+Its starting material and geometry come from the live object at begin. Without
+another chained method, the setter retains its geometry-independent
+`RasterTransition` behavior. Arbitrary authored animation overrides still
+require their existing explicit composition rather than method chaining.
+
 The direct `Mobject.interpolate(mobject1, mobject2, alpha, path_func=None)` route
 also interpolates images. Native resource identity is authoritative, including
 for a base `Mobject` with an image-compatible record schema. Python class names,

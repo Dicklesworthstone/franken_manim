@@ -206,8 +206,20 @@ missing dark side uses that endpoint's light image during the transition, then
 is truly absent again at its endpoint. Geometry, UV coordinates, placement and
 per-vertex opacity do not interpolate as a side effect of changing pixels.
 Native placement and a `RasterTransition` may share a `Scene.play` invocation.
-Method chaining on a raster builder still follows the existing override rule
-and refuses; this feature does not change other custom animation overrides.
+The shipped raster setters also support ordinary `.animate` method chains:
+
+```python
+scene.play(image.animate(run_time=1).set_pixel_array(next_rgba).shift(RIGHT).set_opacity(.5))
+scene.play(material.animate(run_time=1).shift(UP).set_textures(next_light, next_dark))
+```
+
+A chain uses the existing `Transform` material and geometry interpolation, with
+one path, time span and eased alpha for both. Raster inputs are prepared once;
+the starting material is sampled when the animation begins. The default keeps
+the source's updaters suspended, and an explicit `suspend_mobject_updating`
+option takes precedence. Transform's ordinary target-updater semantics remain
+live. A standalone setter still changes only the material. Other authored
+animation overrides keep their existing method-chaining refusal.
 
 `rate_func`, `time_span`, `final_alpha_value`, `remover`, suspension and composition
 use the existing Animation protocol. A there-and-back rate ends on the starting
@@ -223,8 +235,8 @@ existing 16,777,216-pixel limit. Endpoint samplers must agree. These are per-pla
 limits, not a global history or process memory budget. Raster interpolation is
 standard image animation, not certification of arbitrary Python inputs. Generic
 `Transform` also interpolates compatible native image materials alongside its
-record/path fields; see `raster_transforms.md`. Dedicated setter overrides or
-`RasterTransition` change only the image axis without moving geometry.
+record/path fields; see `raster_transforms.md`. A standalone setter override or
+explicit `RasterTransition` changes only the image axis without moving geometry.
 
 The updater path above remains appropriate for externally generated sequences;
 `demo/python/raster_transition.py` demonstrates native interpolation instead.

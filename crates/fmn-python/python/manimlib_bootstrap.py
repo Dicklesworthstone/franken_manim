@@ -719,6 +719,8 @@ class _AnimationBuilder:
     def __init__(self, mobject):
         self.mobject = mobject
         self.overridden_animation = None
+        self._override_target_applier = None
+        self._method_animation_defaults = {}
         self.mobject.generate_target()
         self.is_chaining = False
         self.methods = []
@@ -729,20 +731,57 @@ class _AnimationBuilder:
         method = getattr(self.mobject.target, method_name)
         self.methods.append(method)
         has_overridden_animation = hasattr(method, "_override_animate")
+        override = method._override_animate if has_overridden_animation else None
+        apply_to_target = getattr(override, "_fmn_apply_to_target", None)
+        chaining = self.is_chaining
 
-        if (self.is_chaining and has_overridden_animation) or self.overridden_animation:
+        if ((chaining and has_overridden_animation and not callable(apply_to_target))
+                or (self.overridden_animation is not None
+                    and not callable(self._override_target_applier))):
             raise NotImplementedError(
                 "Method chaining is currently not supported for "
                 "overridden animations"
             )
 
         def update_target(*method_args, **method_kwargs):
-            if has_overridden_animation:
-                self.overridden_animation = method._override_animate(
+            current_override = method._override_animate if has_overridden_animation else None
+            current_applier = getattr(current_override, "_fmn_apply_to_target", None)
+            if chaining and (
+                (has_overridden_animation and not callable(current_applier))
+                or (self.overridden_animation is not None
+                    and not callable(self._override_target_applier))
+            ):
+                raise NotImplementedError(
+                    "Method chaining is currently not supported for "
+                    "overridden animations"
+                )
+            if chaining and self.overridden_animation is not None:
+                # A shipped override may expose its already-frozen endpoint
+                # for ordinary Transform chaining. Publish it only when the
+                # next method is actually called, never on attribute lookup.
+                # Other authored overrides retain the Reference's refusal.
+                self._override_target_applier(
+                    self.overridden_animation, self.mobject.target,
+                )
+                self.overridden_animation = None
+                self._override_target_applier = None
+            if has_overridden_animation and not chaining:
+                self.overridden_animation = current_override(
                     self.mobject, *method_args, **method_kwargs
                 )
+                self._override_target_applier = current_applier
+            elif has_overridden_animation:
+                # Keep the override's input and reentry boundary even when
+                # placement came first. Only its frozen endpoint is copied
+                # onto the existing target; the live mobject stays untouched.
+                prepared = current_override(self.mobject, *method_args, **method_kwargs)
+                current_applier(prepared, self.mobject.target)
             else:
                 method(*method_args, **method_kwargs)
+            if callable(current_applier):
+                self._method_animation_defaults.update(
+                    getattr(current_override, "_fmn_method_animation_defaults", {}),
+                )
             return self
 
         self.is_chaining = True
@@ -766,7 +805,10 @@ class _AnimationBuilder:
             if self.anim_args:
                 self._configure_override(self.overridden_animation, self.anim_args)
             return self.overridden_animation
-        return _MethodAnimation(self.mobject, self.methods, **self.anim_args)
+        return _MethodAnimation(
+            self.mobject, self.methods,
+            **{**self._method_animation_defaults, **self.anim_args},
+        )
 
     @staticmethod
     def _configure_override(animation, options):

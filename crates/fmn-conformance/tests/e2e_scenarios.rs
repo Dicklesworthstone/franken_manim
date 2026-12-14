@@ -2828,6 +2828,126 @@ fn native_svg_stylesheets_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioEr
         .with_counter("svg_stylesheet_thread_counts", 3))
 }
 
+/// Finite source coordinates survive minification into ordinary SVG viewports.
+/// Independently authored viewport cubics check the shared quadratic converter.
+fn native_svg_minification_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    ctx.record_asset(
+        "native-svg-minification/cubic.rs",
+        include_bytes!("../../fmn-geom/src/cubic.rs"),
+    );
+    ctx.record_asset(
+        "native-svg-minification/svg.rs",
+        include_bytes!("../../fmn-geom/src/svg.rs"),
+    );
+    let path = "M7e307 0 C7e307 1e307 8e307 1e307 8e307 0";
+    let cases = [
+        (
+            "viewbox",
+            "viewBox=\"7e307 0 1e307 1e307\"",
+            "",
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 100.0, 0.0],
+                [100.0, 100.0, 0.0],
+                [100.0, 0.0, 0.0],
+            ],
+        ),
+        (
+            "anisotropic",
+            "",
+            "matrix(1e-305 0 0 5e-306 -700 0)",
+            [
+                [0.0, 0.0, 0.0],
+                [0.0, 50.0, 0.0],
+                [100.0, 50.0, 0.0],
+                [100.0, 0.0, 0.0],
+            ],
+        ),
+        (
+            "shear",
+            "",
+            "matrix(1e-305 2e-306 3e-306 1e-305 -700 -140)",
+            [
+                [0.0, 0.0, 0.0],
+                [30.0, 100.0, 0.0],
+                [130.0, 120.0, 0.0],
+                [100.0, 20.0, 0.0],
+            ],
+        ),
+    ];
+    let distance = |a: [f64; 3], b: [f64; 3]| {
+        let x = a[0] - b[0];
+        let y = a[1] - b[1];
+        fmn_dmath::sqrt(x * x + y * y)
+    };
+    let mut checked_cases = 0_u64;
+    let mut checked_samples = 0_u64;
+    for (name, attributes, transform, controls) in cases {
+        let source = format!(
+            "<svg width=\"100\" height=\"100\" {attributes}><path transform=\"{transform}\" d=\"{path}\"/></svg>"
+        );
+        ctx.record_asset(
+            &format!("native-svg-minification/{name}.svg"),
+            source.as_bytes(),
+        );
+        let document = fmn_geom::SvgDocument::parse(source.as_bytes())
+            .map_err(|error| fail(format!("minified SVG {name}: {error}")))?;
+        if document.shapes.len() != 1 {
+            return Err(fail(format!(
+                "minified SVG {name} lost its one visible arch"
+            )));
+        }
+        let points = document.shapes[0].path.points();
+        if points.len() < 5
+            || points.len() % 2 != 1
+            || points.iter().flatten().any(|value| !value.is_finite())
+        {
+            return Err(fail(format!(
+                "minified SVG {name} has no finite quadratic chain"
+            )));
+        }
+        let end = points[points.len() - 1];
+        if distance(points[0], controls[0]) > 1e-10 || distance(end, controls[3]) > 1e-10 {
+            return Err(fail(format!("minified SVG {name} moved its endpoints")));
+        }
+        let pieces = (points.len() - 1) / 2;
+        for sample in 0..=256 {
+            let t = f64::from(sample) / 256.0;
+            let position = t * pieces as f64;
+            let piece = (position as usize).min(pieces - 1);
+            let u = position - piece as f64;
+            let expected = fmn_geom::bezier::cubic_point(
+                controls[0],
+                controls[1],
+                controls[2],
+                controls[3],
+                t,
+            );
+            let actual = fmn_geom::bezier::quadratic_point(
+                points[2 * piece],
+                points[2 * piece + 1],
+                points[2 * piece + 2],
+                u,
+            );
+            if distance(actual, expected) > 0.1 {
+                return Err(fail(format!(
+                    "minified SVG {name} exceeded its viewport tolerance at sample {sample}"
+                )));
+            }
+            checked_samples += 1;
+        }
+        checked_cases += 1;
+    }
+    ctx.event(
+        LogEvent::new("e2e.lifecycle.native_svg_minification")
+            .field("cases", checked_cases)
+            .field("samples", checked_samples),
+    );
+    Ok(RunOutcome::ok()
+        .with_counter("native_svg_minification_cases", checked_cases)
+        .with_counter("native_svg_minification_samples", checked_samples))
+}
+
 /// The native still-image route executes every updater tick and captures
 /// construction's final edits. An independently authored static scene rendered
 /// through the existing sequence route supplies the expected artifact.
@@ -7747,6 +7867,19 @@ fn python_control_panel_frame_run(ctx: &mut RunCtx) -> Result<RunOutcome, Scenar
         .map_err(|error| fail(format!("Python control panel frame scopes: {error}")))?;
     ctx.event(LogEvent::new("e2e.python.control_panel_frame").field("cases", cases));
     Ok(RunOutcome::ok().with_counter("control_panel_frame_cases", cases))
+}
+
+/// Image and texture setters share Transform's geometry clock in either
+/// method order, including independently checked pixels and output frames.
+fn python_raster_chaining_run(ctx: &mut RunCtx) -> Result<RunOutcome, ScenarioError> {
+    ctx.record_asset(
+        "python/raster_animation.py",
+        include_bytes!("../../fmn-python/tests/raster_animation.py"),
+    );
+    let cases = manimlib::run_portal_gauntlet_raster_chaining()
+        .map_err(|error| fail(format!("Python raster method chaining: {error}")))?;
+    ctx.event(LogEvent::new("e2e.python.raster_chaining").field("cases", cases));
+    Ok(RunOutcome::ok().with_counter("raster_chaining_cases", cases))
 }
 
 /// Standard CPU rectangle recovery observes live NumPy writes and frozen
@@ -21454,6 +21587,24 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         )],
     ));
     specs.push(spec(
+        "lifecycle.native_svg_minification.v1",
+        ScenarioClass::LifecycleDrill,
+        Surface::RustApi,
+        Invocation::new(native_svg_minification_run),
+        vec![
+            Assertion::ExitCode(0),
+            counter_eq("native_svg_minification_cases", 3),
+            counter_eq("native_svg_minification_samples", 771),
+        ],
+        vec![LogExpect::span_present(
+            "e2e.lifecycle.native_svg_minification",
+            vec![
+                FieldPred::u64_eq("cases", 3),
+                FieldPred::u64_eq("samples", 771),
+            ],
+        )],
+    ));
+    specs.push(spec(
         "render_matrix.native_complex_readouts.v1",
         ScenarioClass::RenderMatrix,
         Surface::RustApi,
@@ -23926,6 +24077,20 @@ pub fn catalog() -> Vec<ScenarioSpec> {
         vec![LogExpect::span_present(
             "e2e.python.control_panel_frame",
             vec![FieldPred::u64_eq("cases", 2)],
+        )],
+    ));
+    specs.push(spec(
+        "lifecycle.python_raster_chaining.v1",
+        ScenarioClass::LifecycleDrill,
+        Surface::PythonInProcess,
+        Invocation::new(python_raster_chaining_run),
+        vec![
+            Assertion::ExitCode(0),
+            counter_eq("raster_chaining_cases", 10),
+        ],
+        vec![LogExpect::span_present(
+            "e2e.python.raster_chaining",
+            vec![FieldPred::u64_eq("cases", 10)],
         )],
     ));
     specs.push(spec(
@@ -26891,6 +27056,16 @@ fn native_svg_stylesheets_scenario_passes() {
 }
 
 #[test]
+fn native_svg_minification_scenario_passes() {
+    let scenario = catalog()
+        .into_iter()
+        .find(|scenario| scenario.name == "lifecycle.native_svg_minification.v1")
+        .expect("native SVG minification scenario is registered");
+    let report = Runner::from_env().run(scenario);
+    assert!(report.is_pass(), "{}", report.summary());
+}
+
+#[test]
 fn native_final_png_scenario_passes() {
     let scenario = catalog()
         .into_iter()
@@ -27897,6 +28072,16 @@ fn python_control_panel_frame_scenario_passes() {
         .into_iter()
         .find(|scenario| scenario.name == "lifecycle.python_control_panel_frame.v1")
         .expect("frame-aware Python control panel scenario is registered");
+    let report = Runner::from_env().run(scenario);
+    assert!(report.is_pass(), "{}", report.summary());
+}
+
+#[test]
+fn python_raster_chaining_scenario_passes() {
+    let scenario = catalog()
+        .into_iter()
+        .find(|scenario| scenario.name == "lifecycle.python_raster_chaining.v1")
+        .expect("Python raster method chaining scenario is registered");
     let report = Runner::from_env().run(scenario);
     assert!(report.is_pass(), "{}", report.summary());
 }

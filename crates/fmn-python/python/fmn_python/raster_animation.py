@@ -215,6 +215,21 @@ def install_raster_animation(native):
             dark = None if dark_pixels is None else g["_RasterImage"](*_pixels(g["_np"], dark_pixels))
         return RasterTransition(self, light, dark)
 
+    def apply_to_method_target(animation, target):
+        # A single setter remains a geometry-independent RasterTransition.
+        # Once an ordinary target method is chained, Transform owns both axes.
+        # Reuse the prepared resource: never decode a file or sample an input
+        # array again when promoting an already-constructed override.
+        if getattr(animation, "_movement_active", False):
+            raise RuntimeError("cannot chain an active raster animation")
+        with _editing(target):
+            g["_replace_raster_image"](target, animation._raster_end, animation._raster_dark)
+            vars(target).update(animation._raster_destination)
+
+    for override in (image_override, pixels_override, textures_override, texture_pixels_override):
+        override._fmn_apply_to_target = apply_to_method_target
+        override._fmn_method_animation_defaults = {"suspend_mobject_updating": True}
+
     Image.set_image._override_animate = image_override
     Image.set_pixel_array._override_animate = pixels_override
     Textured.set_textures._override_animate = textures_override

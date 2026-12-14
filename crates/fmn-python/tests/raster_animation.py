@@ -136,6 +136,120 @@ class RasterAnimationTests(unittest.TestCase):
         self.assertIs(type(self.obj.animate.set_image(pixels(BLUE)).build()), RasterTransition)
         self.assertIs(type(self.obj.animate.set_pixel_array(pixels(BLUE)).build()), RasterTransition)
 
+    def test_material_setters_chain_with_geometry_and_opacity_in_both_orders(self):
+        for setter in ('set_image', 'set_pixel_array'):
+            for material_first in (True, False):
+                with self.subTest(setter=setter, material_first=material_first):
+                    obj = m.ImageMobject(pixels(RED), height=2).shift(m.LEFT)
+                    original = obj.data.copy()
+                    builder = obj.animate(rate_func='linear' if material_first else m.linear)
+                    if material_first:
+                        getattr(builder, setter)(pixels(BLUE)).shift(2 * m.RIGHT).set_opacity(.5)
+                    else:
+                        getattr(builder.shift(2 * m.RIGHT).set_opacity(.5), setter)(pixels(BLUE))
+                    np.testing.assert_array_equal(obj.data, original)
+                    np.testing.assert_array_equal(obj.get_pixel_array(), pixels(RED))
+                    animation = builder.build()
+                    self.assertIsInstance(animation, m.Transform)
+                    self.assertTrue(animation.suspend_mobject_updating)
+                    self.assertTrue(m._requires_python_animation(animation))
+                    animation.begin()
+                    animation.interpolate(.5)
+                    expected = m.ImageMobject(pixels(PURPLE), height=2).set_opacity(.75)
+                    np.testing.assert_array_equal(obj.get_pixel_array(), pixels(PURPLE))
+                    np.testing.assert_allclose(obj.get_points(), expected.get_points(), atol=1e-7)
+                    self.assertEqual(capture(obj).png(), capture(expected).png())
+                    animation.finish()
+                    np.testing.assert_array_equal(obj.get_pixel_array(), pixels(BLUE))
+                    np.testing.assert_allclose(obj.get_center(), m.RIGHT, atol=1e-7)
+                    np.testing.assert_allclose(obj.data['opacity'], .5, atol=1e-7)
+                    self.assertFalse(obj._is_updating_suspended())
+
+        # Later setters replace the authored endpoint, without becoming a
+        # second animation or reverting the placement already on the target.
+        obj = m.ImageMobject(pixels(RED), height=2)
+        animation = obj.animate(rate_func=m.linear).set_pixel_array(pixels(GREEN)).shift(m.RIGHT)
+        animation = animation.set_image(pixels(BLUE)).set_opacity(.5).build()
+        animation.begin()
+        animation.interpolate(.5)
+        expected = m.ImageMobject(pixels(PURPLE), height=2).shift(.5 * m.RIGHT).set_opacity(.75)
+        self.assertEqual(capture(obj).png(), capture(expected).png())
+        animation.finish()
+        np.testing.assert_array_equal(obj.get_pixel_array(), pixels(BLUE))
+        np.testing.assert_allclose(obj.get_center(), m.RIGHT, atol=1e-7)
+
+    def test_chaining_freezes_input_once_and_captures_current_start_at_begin(self):
+        for material_first in (True, False):
+            obj = m.ImageMobject(pixels(RED), height=2).shift(m.LEFT)
+            data, conversions = pixels(BLUE), []
+
+            class Input:
+                def __array__(self, *args, **kwargs):
+                    conversions.append('array')
+                    return data
+
+            builder = obj.animate(rate_func=m.linear)
+            if material_first:
+                builder.set_pixel_array(Input()).shift(2 * m.RIGHT)
+            else:
+                builder.shift(2 * m.RIGHT).set_pixel_array(Input())
+            data[:] = RED
+            obj.set_pixel_array(pixels(GREEN)).shift(m.UP)
+            animation = builder.build()
+            animation.begin()
+            animation.interpolate(.5)
+            expected = m.ImageMobject(pixels(CYAN), height=2).shift(.5 * m.UP)
+            self.assertEqual(conversions, ['array'])
+            self.assertEqual(capture(obj).png(), capture(expected).png())
+            animation.finish()
+            np.testing.assert_array_equal(obj.get_pixel_array(), pixels(BLUE))
+            np.testing.assert_allclose(obj.get_center(), m.RIGHT, atol=1e-7)
+
+    def test_chained_path_easing_time_span_and_final_alpha_share_transform_clock(self):
+        obj = m.ImageMobject(pixels(RED), height=2).shift(m.LEFT)
+        seen = []
+
+        def rate(alpha):
+            seen.append(alpha)
+            return alpha
+
+        animation = obj.animate(
+            run_time=2, time_span=(.5, 1.5), path_arc=m.PI,
+            rate_func=rate, final_alpha_value=.5,
+            suspend_mobject_updating=False,
+        ).set_pixel_array(pixels(BLUE)).shift(2 * m.RIGHT).build()
+        self.assertFalse(animation.suspend_mobject_updating)
+        animation.begin()
+        animation.interpolate(.25)
+        np.testing.assert_array_equal(obj.get_pixel_array(), pixels(RED))
+        animation.interpolate(.5)
+        expected = m.ImageMobject(pixels(PURPLE), height=2).shift(m.DOWN)
+        self.assertEqual(capture(obj).png(), capture(expected).png())
+        self.assertEqual(seen, [0, 0, .5])
+        animation.finish()
+        np.testing.assert_array_equal(obj.get_pixel_array(), pixels(PURPLE))
+        np.testing.assert_allclose(obj.get_center(), m.DOWN, atol=1e-6)
+
+    def test_textured_surface_and_mesh_chains_keep_light_dark_materials(self):
+        for obj in (m.TexturedSurface(m.Surface(resolution=(2, 2)), pixels(RED), pixels(GREEN)),
+                    m.TexturedGeometry(mesh(), pixels(RED))):
+            for setter in ('set_textures', 'set_pixel_array'):
+                obj.set_pixel_array(pixels(RED), pixels(GREEN))
+                before = obj.get_points().copy()
+                builder = obj.animate(rate_func=m.linear)
+                getattr(builder, setter)(pixels(BLUE)).shift(m.RIGHT)
+                animation = builder.build()
+                animation.begin()
+                animation.interpolate(.5)
+                np.testing.assert_array_equal(obj.get_pixel_array(), pixels(PURPLE))
+                np.testing.assert_array_equal(obj.get_pixel_array(dark=True), pixels(CYAN))
+                np.testing.assert_allclose(obj.get_points(), before + .5 * m.RIGHT, atol=1e-6)
+                animation.finish()
+                np.testing.assert_array_equal(obj.get_pixel_array(), pixels(BLUE))
+                with self.assertRaises(ValueError):
+                    obj.get_pixel_array(dark=True)
+                self.assertEqual(obj.num_textures, 1)
+
     def test_direct_begin_middle_finish_has_independent_expected_colors(self):
         before = self.obj.data.copy()
         animation = self.animation()
@@ -337,6 +451,12 @@ class RasterAnimationTests(unittest.TestCase):
                 obj.set_pixel_array(pixels(GREEN))
                 return pixels(BLUE)
         with self.assertRaisesRegex(RuntimeError,'reenter'): RasterTransition(obj,Reenter())
+        for material_first in (True, False):
+            with self.assertRaisesRegex(RuntimeError, 'reenter'):
+                if material_first:
+                    obj.animate.set_pixel_array(Reenter()).shift(m.RIGHT)
+                else:
+                    obj.animate.shift(m.RIGHT).set_pixel_array(Reenter())
         np.testing.assert_array_equal(obj.get_pixel_array(),pixels(RED))
 
     def test_copy_before_and_during_play_owns_independent_objects_and_frozen_materials(self):
@@ -403,7 +523,36 @@ class RasterAnimationTests(unittest.TestCase):
         self.assertIs(instance.animate(run_time=.5).custom().build(), owned)
         self.assertEqual(owned.run_time, .5)
         with self.assertRaises(NotImplementedError):
-            self.obj.animate.set_pixel_array(pixels(BLUE)).shift((1,0,0))
+            instance.animate.custom().shift((1, 0, 0))
+        with self.assertRaises(NotImplementedError):
+            instance.animate.shift((1, 0, 0)).custom()
+        with self.assertRaises(NotImplementedError):
+            instance.animate.set_pixel_array(pixels(BLUE)).custom()
+
+    def test_authored_raster_override_is_not_replaced_by_method_chaining(self):
+        class Custom(m.ImageMobject):
+            def set_pixel_array(self, value):
+                return super().set_pixel_array(value)
+
+        calls = []
+        owned = m.Animation(self.obj, run_time=7)
+
+        def override(obj, value):
+            calls.append((obj, value))
+            return owned
+
+        Custom.set_pixel_array._override_animate = override
+        obj = Custom(pixels(RED))
+        data = pixels(BLUE)
+        builder = obj.animate.set_pixel_array(data)
+        self.assertIs(builder.build(), owned)
+        self.assertIs(calls[0][0], obj)
+        self.assertIs(calls[0][1], data)
+        with self.assertRaises(NotImplementedError):
+            builder.shift(m.RIGHT)
+        with self.assertRaises(NotImplementedError):
+            obj.animate.shift(m.RIGHT).set_pixel_array(data)
+        self.assertEqual(len(calls), 1)
 
     def test_rebuilding_active_raster_refuses_before_options_or_plan_change(self):
         builder = self.obj.animate(run_time_frames=4, rate_func=m.linear).set_pixel_array(pixels(BLUE))
@@ -411,6 +560,13 @@ class RasterAnimationTests(unittest.TestCase):
         animation.token = token = object()
         animation.begin(); animation.interpolate(.5)
         plan = animation._raster_plan
+        target = self.obj.target
+        target_records, target_pixels = target.data.copy(), target.get_pixel_array()
+        with self.assertRaisesRegex(RuntimeError, "active raster"):
+            builder.shift(m.RIGHT)
+        self.assertIs(builder.overridden_animation, animation)
+        np.testing.assert_array_equal(target.data, target_records)
+        np.testing.assert_array_equal(target.get_pixel_array(), target_pixels)
         builder.anim_args["run_time_frames"] = 9
         with self.assertRaisesRegex(RuntimeError, "active raster"):
             builder.build()
@@ -422,6 +578,36 @@ class RasterAnimationTests(unittest.TestCase):
         self.assertIs(builder.build(), animation)
         self.assertEqual(animation.run_time_frames, 9)
         self.assertIs(animation.token, token)
+
+    def test_chained_material_and_motion_render_exact_frames_across_worker_counts(self):
+        all_frames = []
+        colors = ((225, 0, 137, 255), PURPLE, (137, 0, 225, 255), BLUE)
+        with tempfile.TemporaryDirectory() as directory:
+            for threads, material_first in ((1, True), (4, False)):
+                obj = m.ImageMobject(pixels(RED), height=2).shift(m.LEFT)
+                scene = m.Scene()
+                with scene.render_session(Path(directory) / str(threads), format='png_sequence',
+                                          resolution=(48, 32), fps=8, threads=threads) as session:
+                    expected = []
+                    for index, color in enumerate(colors, 1):
+                        alpha = index / 4
+                        witness = m.ImageMobject(pixels(color), height=2)
+                        witness.shift((-1 + 2 * alpha) * m.RIGHT).set_opacity(1 - .5 * alpha)
+                        expected.append(scene.camera.capture_snapshot(witness).pixels())
+                    scene.add(obj)
+                    builder = obj.animate(run_time_frames=4, rate_func=m.linear, remover=True)
+                    if material_first:
+                        builder.set_pixel_array(pixels(BLUE)).shift(2 * m.RIGHT).set_opacity(.5)
+                    else:
+                        builder.shift(2 * m.RIGHT).set_opacity(.5).set_pixel_array(pixels(BLUE))
+                    scene.play(builder)
+                    self.assertNotIn(obj, scene.mobjects)
+                    self.assertEqual(scene.time, .5)
+                frames = [path.read_bytes() for path in sorted(session.result.destination.glob('*.png'))]
+                self.assertEqual(session.result.frame_count, 4)
+                self.assertEqual([m._RasterImage.decode(data).pixels() for data in frames], expected)
+                all_frames.append(frames)
+        self.assertEqual(all_frames[0], all_frames[1])
 
     def test_pixel_frames_match_frozen_captures_at_one_four_and_sixteen_threads(self):
         all_frames=[]
@@ -443,9 +629,25 @@ class RasterAnimationTests(unittest.TestCase):
         self.assertEqual(all_frames[0],all_frames[1]);self.assertEqual(all_frames[1],all_frames[2])
 
 
-result=unittest.TextTestRunner(verbosity=2).run(unittest.TestSuite(
-    unittest.defaultTestLoader.loadTestsFromTestCase(case)
-    for case in (RasterAnimationTests, GifPlaybackTests)
-))
+if globals().get('_fmn_raster_chaining_only', False):
+    suite = unittest.TestSuite(RasterAnimationTests(name) for name in (
+        'test_public_type_and_builder_preserve_native_class_and_alias_identity',
+        'test_material_setters_chain_with_geometry_and_opacity_in_both_orders',
+        'test_chaining_freezes_input_once_and_captures_current_start_at_begin',
+        'test_chained_path_easing_time_span_and_final_alpha_share_transform_clock',
+        'test_textured_surface_and_mesh_chains_keep_light_dark_materials',
+        'test_input_failure_and_reentry_preserve_live_material_before_begin',
+        'test_other_animation_overrides_share_options_without_reconstruction',
+        'test_authored_raster_override_is_not_replaced_by_method_chaining',
+        'test_rebuilding_active_raster_refuses_before_options_or_plan_change',
+        'test_chained_material_and_motion_render_exact_frames_across_worker_counts',
+    ))
+else:
+    suite = unittest.TestSuite(
+        unittest.defaultTestLoader.loadTestsFromTestCase(case)
+        for case in (RasterAnimationTests, GifPlaybackTests)
+    )
+result = unittest.TextTestRunner(verbosity=2).run(suite)
 if not result.wasSuccessful():
     raise AssertionError('native raster animation acceptance failed')
+_fmn_raster_chaining_checks = result.testsRun

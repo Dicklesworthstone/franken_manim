@@ -15108,6 +15108,29 @@ pub fn run_portal_gauntlet_control_panel_frames() -> Result<u64, String> {
     })
 }
 
+/// Exercise chained raster setters and geometry through the ordinary Transform
+/// owner, including decoded output pixels at independent worker counts.
+/// Returns the number of completed shared acceptance cases.
+#[cfg(any(test, feature = "gauntlet"))]
+pub fn run_portal_gauntlet_raster_chaining() -> Result<u64, String> {
+    with_python_test_module("raster chaining Gauntlet", |py, _module, globals| {
+        globals
+            .set_item("_fmn_raster_chaining_only", true)
+            .map_err(|error| error.to_string())?;
+        let source = CString::new(include_str!("../tests/raster_animation.py"))
+            .expect("raster animation suite contains no NUL");
+        py.run(source.as_c_str(), Some(globals), Some(globals))
+            .inspect_err(|error| error.print(py))
+            .map_err(|error| error.to_string())?;
+        globals
+            .get_item("_fmn_raster_chaining_checks")
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "raster chaining suite emitted no case count".to_owned())?
+            .extract::<u64>()
+            .map_err(|error| error.to_string())
+    })
+}
+
 /// Exercise standalone SceneFileWriter inserts through the production native
 /// recording owner, checking decoded motion, ownership and no-clobber failure.
 /// Returns the number of completed acceptance cases; no ffmpeg is required.
@@ -16512,6 +16535,11 @@ mod tests {
     #[test]
     fn control_panels_follow_scoped_frame_defaults_and_placement() {
         assert_eq!(run_portal_gauntlet_control_panel_frames().unwrap(), 2);
+    }
+
+    #[test]
+    fn raster_setter_chains_match_native_material_frames() {
+        assert_eq!(run_portal_gauntlet_raster_chaining().unwrap(), 10);
     }
 
     /// A suite owns the modules imported from the import roots it added, even

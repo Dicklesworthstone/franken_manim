@@ -116,6 +116,145 @@ class BuilderPlaybackTests(unittest.TestCase):
         self.scene, self.mob = self.native.Scene(), self.native.Mobject()
     def builder(self, **kwargs):
         return self.native._AnimationBuilder(self.mob)(**kwargs).shift(4)
+
+    def prepared_override(self):
+        # The extension protocol carries an opaque, frozen resource. This
+        # fixture does not model image interpolation or native publication.
+        state = types.SimpleNamespace(
+            products=[], sources=[], attempts=[], applications=[],
+            active_error=RuntimeError("active prepared animation"),
+        )
+
+        def set_material(source, payload):
+            raise AssertionError("the opted-in override must prepare its own input")
+
+        @self.native.override_animate(set_material)
+        def prepare(source, payload):
+            state.sources.append(source)
+            product = self.native.Animation(source, run_time=7, suspend_mobject_updating=True)
+            product.prepared_resource = bytes(payload)
+            product.active = False
+            state.products.append(product)
+            return product
+
+        def apply(product, target):
+            state.attempts.append((product, target))
+            if product.active:
+                raise state.active_error
+            target.material = product.prepared_resource
+            state.applications.append((product, target))
+
+        prepare._fmn_apply_to_target = apply
+        prepare._fmn_method_animation_defaults = {"suspend_mobject_updating": True}
+        self.native.Mobject.set_material = set_material
+        self.mob.material = b"red"
+        return state
+
+    def test_prepared_override_keeps_identity_until_target_method_is_called(self):
+        state = self.prepared_override()
+        rate = lambda alpha: alpha * alpha
+        builder = self.native._AnimationBuilder(self.mob)(
+            run_time=2, rate_func=rate, lag_ratio=.2, time_span=(.25, .75),
+            final_alpha_value=.5, remover=True, suspend_mobject_updating=False,
+            name="material and motion",
+        ).set_material(bytearray(b"blue"))
+        owned, = state.products
+        self.assertIs(builder.build(), owned)
+        self.assertIs(builder.build(), owned)
+        self.assertEqual(state.sources, [self.mob])
+        self.assertEqual(state.applications, [])
+
+        shift = builder.shift
+        self.assertIs(builder.overridden_animation, owned)
+        self.assertEqual(state.applications, [])
+        self.assertEqual((self.mob.x, self.mob.material), (0, b"red"))
+        self.assertEqual((self.mob.target.x, self.mob.target.material), (0, b"red"))
+        shift(4)
+        animation = self.scene.play(builder)[0][0]
+        self.assertIsInstance(animation, self.native._MethodAnimation)
+        self.assertIsNot(animation, owned)
+        self.assertIs(animation.mobject, self.mob)
+        self.assertIs(animation.target_mobject, self.mob.target)
+        self.assertEqual((self.mob.x, self.mob.material), (0, b"red"))
+        self.assertEqual((self.mob.target.x, self.mob.target.material), (4, b"blue"))
+        self.assertEqual(state.applications, [(owned, self.mob.target)])
+        self.assertEqual(len(state.products), 1)
+        self.assertEqual((animation.run_time, animation.lag_ratio), (2, .2))
+        self.assertIs(animation.rate_func, rate)
+        self.assertEqual(animation.time_span, (.25, .75))
+        self.assertEqual((animation.final_alpha_value, animation.remover), (.5, True))
+        self.assertFalse(animation.suspend_mobject_updating)
+        self.assertEqual(animation.name, "material and motion")
+
+    def test_prepared_override_after_geometry_uses_source_factory_and_target_defaults(self):
+        state = self.prepared_override()
+        builder = self.native._AnimationBuilder(self.mob).shift(4).set_material(b"blue")
+        owned, = state.products
+        self.assertIs(owned.mobject, self.mob)
+        self.assertEqual(state.sources, [self.mob])
+        self.assertEqual(state.applications, [(owned, self.mob.target)])
+        self.assertEqual((self.mob.x, self.mob.material), (0, b"red"))
+        self.assertEqual((self.mob.target.x, self.mob.target.material), (4, b"blue"))
+        rate = lambda alpha: alpha
+        builder.set_anim_args(run_time_frames=3, rate_func=rate, path_arc=.7)
+        animation = self.scene.play(builder)[0][0]
+        self.assertIsInstance(animation, self.native._MethodAnimation)
+        self.assertIs(animation.target_mobject, self.mob.target)
+        self.assertEqual(animation.run_time_frames, 3)
+        self.assertIs(animation.rate_func, rate)
+        self.assertEqual(animation.path_arc, .7)
+        self.assertTrue(animation.suspend_mobject_updating)
+        self.assertEqual((owned.run_time, owned.run_time_frames), (7, None))
+        self.assertEqual(len(state.products), 1)
+
+    def test_prepared_inputs_freeze_once_and_later_setters_replace_only_the_resource(self):
+        state = self.prepared_override()
+        first, last = bytearray(b"one"), bytearray(b"two")
+        builder = self.native._AnimationBuilder(self.mob).set_material(first)
+        first[:] = b"bad"
+        builder.shift(4)
+        self.assertEqual(self.mob.target.material, b"one")
+        builder.set_material(last)
+        last[:] = b"bad"
+        builder.shift(2)
+        animation = self.scene.play(builder)[0][0]
+        self.assertEqual((self.mob.x, self.mob.material), (0, b"red"))
+        self.assertEqual((animation.target_mobject.x, animation.target_mobject.material), (6, b"two"))
+        self.assertEqual([product.prepared_resource for product in state.products], [b"one", b"two"])
+        self.assertEqual(state.sources, [self.mob, self.mob])
+        self.assertEqual(state.applications, [(product, self.mob.target) for product in state.products])
+        self.assertEqual(len(animation.methods), 4)
+        self.assertIs(builder.build().target_mobject, animation.target_mobject)
+        self.assertEqual(len(state.products), 2)
+        self.assertEqual(len(state.applications), 2)
+
+    def test_failed_active_promotion_preserves_pending_override_and_target(self):
+        state = self.prepared_override()
+        builder = self.native._AnimationBuilder(self.mob).set_material(b"blue")
+        owned = builder.build()
+        owned.active = True
+        target = self.mob.target
+        with self.assertRaises(RuntimeError) as raised:
+            builder.shift(4)
+        self.assertIs(raised.exception, state.active_error)
+        self.assertIs(builder.overridden_animation, owned)
+        self.assertIs(builder.build(), owned)
+        self.assertIs(self.mob.target, target)
+        self.assertEqual((target.x, target.material), (0, b"red"))
+        self.assertEqual((self.mob.x, self.mob.material), (0, b"red"))
+        self.assertEqual(owned.prepared_resource, b"blue")
+        self.assertEqual(len(state.products), 1)
+        self.assertEqual(state.applications, [])
+
+        owned.active = False
+        builder.shift(4)
+        animation = self.scene.play(builder)[0][0]
+        self.assertIsInstance(animation, self.native._MethodAnimation)
+        self.assertEqual((target.x, target.material), (4, b"blue"))
+        self.assertEqual(len(state.products), 1)
+        self.assertEqual(state.applications, [(owned, target)])
+        self.assertEqual(len(state.attempts), 2)
+
     def test_production_builder_builds_method_animation(self):
         builder = self.builder(time_span=(.2, .8), suspend_mobject_updating=True, name="move")
         result = self.scene.play(builder)
