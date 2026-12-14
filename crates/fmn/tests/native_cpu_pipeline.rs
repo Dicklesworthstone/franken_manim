@@ -1,5 +1,8 @@
 //! Shared front-door adapter: all negotiated CPU formats and real render teams.
 
+#[path = "support/captured_packets.rs"]
+mod captured_packets;
+
 use fmn::rendering::{NativeFramePipeline, RenderError};
 use fmn_core::color::LinearRgba;
 use fmn_frame::convert::{rgba_to_nv12, rgba16f_to_p010, rgba16f_to_rgba8, swap_rb8};
@@ -368,6 +371,11 @@ fn drain_barriers_never_grant_artifact_publication() {
 // The same real Lumen/output fixture for the callback-free packet handoff.
 type CapturedFrames = Arc<Mutex<Vec<(u64, Vec<u8>)>>>;
 
+#[test]
+fn delayed_packets_keep_camera_light_geometry_and_origin() {
+    assert_eq!(captured_packets::verify_captured_packets().unwrap(), 26);
+}
+
 fn packet_pipeline() -> (NativeFramePipeline, OrderedEmitter, CapturedFrames) {
     let plan = plan(OutputPixelFormat::Rgba8);
     let received = Arc::new(Mutex::new(Vec::new()));
@@ -423,6 +431,7 @@ fn owned_and_journal_shared_packets_match_the_serial_renderer_after_later_edits(
             if shared {
                 journal.push(packet.clone());
             }
+            let packet = pipeline.freeze_packet(packet);
             pipeline.capture_packet(packet, sequence).unwrap();
             stage.shift(mob, [0.15, 0.0, 0.0]);
         }
@@ -564,6 +573,7 @@ fn rooted_capture_keeps_shared_placements_and_pixels_without_hidden_history() {
                     if sequence % 3 == 2 {
                         journal.push(packet.clone());
                     }
+                    let packet = pipeline.freeze_packet(packet);
                     pipeline.capture_packet(packet, sequence).unwrap();
                 }
                 stage.shift(shared, [0.15, 0.05, 0.0]);
@@ -642,6 +652,7 @@ fn packet_handoff_releases_non_send_updater_captures_only_on_the_scene_owner() {
         let saved = shared.then(|| packet.clone());
         drop(stage);
         assert_eq!(dropped.get(), 0);
+        let packet = pipeline.freeze_packet(packet);
         pipeline.capture_packet(packet, 0).unwrap();
         assert_eq!(dropped.get(), usize::from(!shared));
         drop(saved);

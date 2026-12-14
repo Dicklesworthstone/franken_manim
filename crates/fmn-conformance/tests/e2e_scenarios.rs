@@ -60,6 +60,8 @@
 //! regression drill (`RegressionKind`): the runner drives the scenario
 //! red, and the repro bundle plus log artifact must appear.
 
+#[path = "../../fmn/tests/support/captured_packets.rs"]
+mod captured_packets;
 #[cfg(all(
     any(target_os = "linux", target_os = "macos"),
     any(target_arch = "x86_64", target_arch = "aarch64")
@@ -20484,6 +20486,13 @@ fn frozen_render_packet_pipeline_run(ctx: &mut RunCtx) -> Result<RunOutcome, Sce
         }
         direct_capture_frames += 3;
     }
+    ctx.record_asset(
+        "native/captured_packets.rs",
+        include_bytes!("../../fmn/tests/support/captured_packets.rs"),
+    );
+    let delayed_capture_frames = captured_packets::verify_captured_packets()
+        .map_err(|error| fail(format!("delayed camera capture: {error}")))?
+        as u64;
     ctx.event(
         LogEvent::new("e2e.render.frozen_retained_pipeline")
             .field("frozen_equal", truth(frozen_equal))
@@ -20494,7 +20503,8 @@ fn frozen_render_packet_pipeline_run(ctx: &mut RunCtx) -> Result<RunOutcome, Sce
             .field("visible_payloads", visible_payloads)
             .field("omitted_history_objects", history.len())
             .field("rooted_capture_frames", projection_frames)
-            .field("direct_capture_frames", direct_capture_frames),
+            .field("direct_capture_frames", direct_capture_frames)
+            .field("delayed_capture_frames", delayed_capture_frames),
     );
     if !frozen_equal || !steady_clean || !history_omitted || !journal_complete {
         return Err(fail(format!(
@@ -20507,12 +20517,14 @@ fn frozen_render_packet_pipeline_run(ctx: &mut RunCtx) -> Result<RunOutcome, Sce
     ctx.counter("omitted_history_objects", history.len() as u64);
     ctx.counter("journal_complete", u64::from(journal_complete));
     ctx.counter("direct_capture_frames", direct_capture_frames);
+    ctx.counter("delayed_capture_frames", delayed_capture_frames);
     Ok(RunOutcome::ok()
         .with_counter("frozen_equal", 1)
         .with_counter("steady_clean", 1)
         .with_counter("rooted_capture_frames", projection_frames)
         .with_counter("omitted_history_objects", history.len() as u64)
         .with_counter("direct_capture_frames", direct_capture_frames)
+        .with_counter("delayed_capture_frames", delayed_capture_frames)
         .with_counter("journal_complete", 1))
 }
 
@@ -26089,6 +26101,7 @@ pub fn catalog() -> Vec<ScenarioSpec> {
                 counter_eq("rooted_capture_frames", 9),
                 counter_eq("omitted_history_objects", 512),
                 counter_eq("direct_capture_frames", 9),
+                counter_eq("delayed_capture_frames", 26),
                 counter_eq("journal_complete", 1),
             ],
             vec![LogExpect::span_present(
@@ -26101,6 +26114,7 @@ pub fn catalog() -> Vec<ScenarioSpec> {
                     FieldPred::str_eq("journal_complete", "true"),
                     FieldPred::u64_eq("rooted_capture_frames", 9),
                     FieldPred::u64_eq("direct_capture_frames", 9),
+                    FieldPred::u64_eq("delayed_capture_frames", 26),
                 ],
             )],
         )

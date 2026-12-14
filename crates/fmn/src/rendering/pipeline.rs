@@ -845,11 +845,37 @@ fn convert_into(
 pub struct NativeFramePipeline {
     workers: Arc<[Mutex<RenderWorker>]>,
     camera: Option<Camera>,
+    packet_origin: Arc<()>,
     stream: Option<FrameStream<NativeFrameJob, NativeFrameError>>,
     output: EmitterHandle,
     output_format: PixelFormat,
     viewport: Viewport,
     renderer_config: RetainedFrameRendererConfig,
+}
+
+/// A scene packet with the camera and light observed at its capture boundary.
+///
+/// Create this through [`NativeFramePipeline::freeze_packet`] while observing
+/// the scene capture. Later camera updates cannot change these pixels. The
+/// packet belongs to that pipeline; another pipeline refuses it before any
+/// output sequence or capacity is reserved.
+///
+/// This owner-thread value retains the ordinary replay packet, including any
+/// journal-shared snapshot. Its callback-free render projection is made only
+/// after [`NativeFramePipeline::capture_packet`] admits bounded output capacity.
+#[derive(Clone)]
+pub struct NativeFramePacket {
+    packet: fmn_anim::FramePacket,
+    camera: Option<Camera>,
+    origin: Arc<()>,
+}
+
+impl NativeFramePacket {
+    /// The original frame timing and keyed RNG identity.
+    #[must_use]
+    pub fn metadata(&self) -> fmn_anim::FrameMetadata {
+        self.packet.metadata()
+    }
 }
 
 enum NativeCompiler {
@@ -1208,6 +1234,7 @@ impl NativeFramePipeline {
         Ok(Self {
             workers,
             camera,
+            packet_origin: Arc::new(()),
             stream: Some(stream),
             output,
             output_format,
@@ -1290,7 +1317,26 @@ impl NativeFramePipeline {
         stage: &fmn_mobject::Stage,
         sequence: u64,
     ) -> Result<(), RenderError> {
-        self.capture_with(sequence, || stage.freeze_visible_render_state())
+        self.capture_with(sequence, self.camera.clone(), || {
+            stage.freeze_visible_render_state()
+        })
+    }
+
+    /// Bind the current camera and light to an observed scene packet.
+    ///
+    /// Call at the capture boundary, before advancing or editing the camera.
+    /// The returned packet may be retained while scene and camera state change,
+    /// then submitted to this same pipeline with [`Self::capture_packet`]. No
+    /// output sequence or pipeline slot is reserved here, and no scene is
+    /// materialized or projected. Caller-retained packets have their own memory
+    /// lifetime, like replay-journal snapshots.
+    #[must_use]
+    pub fn freeze_packet(&self, packet: fmn_anim::FramePacket) -> NativeFramePacket {
+        NativeFramePacket {
+            packet,
+            camera: self.camera.clone(),
+            origin: Arc::clone(&self.packet_origin),
+        }
     }
 
     /// Consume an already observed frame without materializing another arena
@@ -1301,22 +1347,32 @@ impl NativeFramePipeline {
     /// thread. A packet retained by a journal keeps its full replay state.
     /// The worker receives only the rooted picture, so detached targets and
     /// saved states do not multiply the in-flight record payload.
-    /// The packet's exact capture time, records and handle domain survive;
+    /// The packet's exact capture time, records, camera, light and handle domain survive;
     /// `sequence` is the independent ordered output index.
     ///
     /// # Errors
-    /// As [`Self::capture`]. Compilation errors are recovered by `finish`.
+    /// As [`Self::capture`]. A packet frozen by another pipeline is refused
+    /// before capacity or sequence admission. Compilation errors are recovered
+    /// by `finish`.
     pub fn capture_packet(
         &mut self,
-        packet: fmn_anim::FramePacket,
+        packet: NativeFramePacket,
         sequence: u64,
     ) -> Result<(), RenderError> {
-        self.capture_with(sequence, || packet.into_visible_render_state())
+        if !Arc::ptr_eq(&packet.origin, &self.packet_origin) {
+            return Err(RenderError::InvalidOptions(
+                "captured packet belongs to a different frame pipeline",
+            ));
+        }
+        self.capture_with(sequence, packet.camera, || {
+            packet.packet.into_visible_render_state()
+        })
     }
 
     fn capture_with(
         &mut self,
         sequence: u64,
+        camera: Option<Camera>,
         freeze: impl FnOnce() -> FrozenRenderState,
     ) -> Result<(), RenderError> {
         let stream = self
@@ -1339,7 +1395,7 @@ impl NativeFramePipeline {
         }
         let frame = NativeFrameInput::Frozen {
             state: freeze(),
-            camera: self.camera.clone(),
+            camera,
         };
         permit
             .submit(sequence, NativeFrameJob { frame, output })

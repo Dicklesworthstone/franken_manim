@@ -73,8 +73,9 @@ pub use ffmpeg_limits::{
     default_render_ffmpeg_limits,
 };
 pub use pipeline::{
-    NativeAdaptiveCamera, NativeAdaptiveRoutes, NativeFrameError, NativeFramePipeline,
-    NativeTileStats, PlanarCapturePolicy, YuvConversionPolicy, planar_stage_refusal,
+    NativeAdaptiveCamera, NativeAdaptiveRoutes, NativeFrameError, NativeFramePacket,
+    NativeFramePipeline, NativeTileStats, PlanarCapturePolicy, YuvConversionPolicy,
+    planar_stage_refusal,
 };
 pub use soundtrack::{
     PreparedSceneSoundtrack, SoundtrackInput, SoundtrackPreparationLimits, SoundtrackRenderOptions,
@@ -1766,7 +1767,10 @@ impl SceneSink for RenderSink {
             self.pipeline
                 .as_mut()
                 .ok_or(RenderError::Pipeline(FrameStreamError::Closed))
-                .and_then(|pipeline| pipeline.capture_packet(packet, self.next_sequence))
+                .and_then(|pipeline| {
+                    let packet = pipeline.freeze_packet(packet);
+                    pipeline.capture_packet(packet, self.next_sequence)
+                })
         };
         if result.is_ok() && !deferred {
             self.next_sequence += 1;

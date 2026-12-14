@@ -77,6 +77,7 @@ impl CpuRenderer {
         let pipeline = self.pipeline.as_mut().ok_or_else(|| {
             IntegrationError::new("lumen", "CPU frame pipeline was already finalized")
         })?;
+        let packet = pipeline.freeze_packet(packet);
         let result = pipeline.capture_packet(packet, sequence);
         self.capture_result(result)
     }
